@@ -87,6 +87,8 @@ typedef void (ABI *PlaySound)(void *, const char *, void **, void **);
 int runtime_replay_spectate(void *kart);  /* runtime_replay_play.c */
 int runtime_replay_spectate_wide(int on);  /* L3: the wide view, 1 = on */
 float rr_race_clock(void);                /* runtime_replay.c: the race clock, seconds (0 none) */
+void *rr_world(void);                     /* runtime_replay.c: the world entity, 0 none */
+void *rr_find_component(void *entity, void *meta);   /* 0x3dbf90 */
 void runtime_replay_timer_warning(int red);
 void runtime_replay_hide_lap_total(int hide);
 void runtime_replay_hud_racer(void *racer);
@@ -872,9 +874,21 @@ void runtime_elimination_tick(void) {
         printf("Elimination: low time alarm, sound %s (%.0f s to the cut)\n", sound ? "playing" : "not found", to_cut);
     }
     runtime_replay_hide_lap_total(1);   /* the "/" before the empty lap total */
+    /* the race rules: the game's lap call gives them only once someone ends a lap, and a cut before that (a long
+     * track, a short time between cuts) waited for it: the alarm went off and nobody was out. The game's own lap
+     * check (0xf9f4da) takes them from the world entity: its component of meta [0x2ae2bd0]. */
+    if (!rules) {
+        void *w = rr_world(), *meta = ptr(game_image, 0x2ae2bd0);
+        if (w && meta) rules = rr_find_component(w, meta);
+        if (rules) printf("Elimination: the race rules from the world (%.1f s)\n", race_clock);
+    }
     net_tick(items, count);
     keep_out_still(items, count);
-    if (!rules) return;
+    if (!rules) {
+        static unsigned long long told;
+        if (race_clock >= next_cut && now_ms() - told > 3000) told = now_ms(), puts("Elimination: a cut waits for the race rules");
+        return;
+    }
 
     const int left = still_racing();
     /* racers still in, finished or not (a player who left the race is not in the list any more) */

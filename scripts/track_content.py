@@ -760,6 +760,54 @@ def prepare(game, out, config, env, base):
     return patches
 
 
+# Archives every level can read: the files a track's level asks for must be in one of them (track_needs.py).
+GLOBAL_ARCHIVE = re.compile(r'(update[^/]*|shaders_[^/]*|permanent|juicedomain_[^/]*)\.pak')
+
+
+def edition_files(game, m):
+    """{logical (lower case): (full, logical, bytes)}: the files the track's level asks for (track_needs.NEEDS) that
+    this game keeps in no archive every level reads, from its other archives (the track's source level first).
+    28/11: the European 1.21 game keeps 9 of Neo Bowser City's (gangster rat and factory textures...) only in
+    t114_sewer_speedway.pak, where the USA one has them in update2.pak: its level stopped loading ("Required file
+    ... failed to load"). The player's own files, put in the port's update3.pak; the USA game gets none."""
+    import archive_patch
+    from track_needs import NEEDS
+    wanted = set(NEEDS.get(m['id'], ()))
+    if not wanted:
+        return {}
+    paks = [pak for pak in sorted((Path(game) / 'archives').glob('*.pak')) if not archive_patch.encrypted(pak)]
+    others = []
+    for pak in paks:
+        if not GLOBAL_ARCHIVE.fullmatch(pak.name.lower()):
+            others.append(pak)
+            continue
+        archive = Archive(pak)
+        try:
+            wanted -= {archive.logical(i).lower() for i in range(len(archive.names))}
+        finally:
+            archive.f.close()
+    if not wanted:
+        return {}
+    source = f"{m.get('name_source', '')}.pak".lower()
+    found, sources = {}, set()
+    for pak in sorted(others, key=lambda q: (q.name.lower() != source, q.name.lower())):
+        if not wanted - set(found):
+            break
+        archive = Archive(pak)
+        try:
+            for i in range(len(archive.names)):
+                low = archive.logical(i).lower()
+                if low in wanted and low not in found:
+                    found[low] = (*archive.names[i], archive.read(i))
+                    sources.add(pak.name)
+        finally:
+            archive.f.close()
+    missing = len(wanted) - len(found)
+    print(f'Tracks: {m["id"]}: {len(found)} file(s) this edition keeps only in level archives, from '
+          f'{", ".join(sorted(sources)) or "none"}' + (f'; {missing} not found in the game' if missing else ''))
+    return found
+
+
 def entries(game, root=None):
     """[(full, logical, bytes)] for the port's update3.pak: the game's track lists with every
     package's track, and the packages' own files; [] without packages."""
@@ -784,6 +832,9 @@ def entries(game, root=None):
             items[path].append(copy_level(menus[path], reg[path][2], level, item))
         mine, texts = own_files(game, m, reg, folder)
         files.update(mine)
+        # what this edition lacks of the files the level asks for (not in the global package: the level loads them)
+        for low, entry in edition_files(game, m).items():
+            files.setdefault(low, entry)
         own = set(mine)
         # The global package: the pairs of its registration for its own files, then its texts.
         _g, _c, reg_pairs = chunk_pairs(reg[CHUNKS][2])
@@ -814,6 +865,7 @@ def digest(root=None):
             st = (folder / path).stat()
             h.update(f'{path}:{st.st_size}:{st.st_mtime_ns}'.encode())
     h.update(Path(__file__).read_bytes())
+    h.update(Path(__file__).with_name('track_needs.py').read_bytes())
     return h.hexdigest()[:16]
 
 
