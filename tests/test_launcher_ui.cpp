@@ -399,7 +399,10 @@ sys.modules['discord_ipc'] = types.SimpleNamespace(Presence=Client, Activity=typ
         g_app.game_running = false;
         DestroyTray();
     } else assert(!EnsureTray());
-    g_renderer = SDL_CreateRenderer(g_app.hwnd, "vulkan,opengl,opengles2");
+    const auto render_driver = Env("SDL_RENDER_DRIVER");
+    g_renderer = SDL_CreateRenderer(g_app.hwnd,
+        render_driver.empty() ? "vulkan,opengl,opengles2" : render_driver.c_str());
+    if (!g_renderer) std::fprintf(stderr, "SDL renderer creation failed: %s\n", SDL_GetError());
     assert(g_renderer);
     ImGui::CreateContext();
     ImGui::GetIO().IniFilename = nullptr;
@@ -433,15 +436,16 @@ sys.modules['discord_ipc'] = types.SimpleNamespace(Presence=Client, Activity=typ
                 for (const auto& column : table->Columns) {
                     const float content_right = std::max(column.ContentMaxXUnfrozen, column.ContentMaxXHeadersUsed);
                     if (content_right > column.WorkMaxX + 1)
-                        std::fprintf(stderr, "Table %08x column overflows by %.1f pixels\n", table->ID,
-                                     content_right - column.WorkMaxX);
+                        std::fprintf(stderr, "Table %08x in %s, column %td, page %d (%s) overflows by %.1f pixels\n",
+                                     table->ID, table->OuterWindow->Name, &column - table->Columns.Data,
+                                     g_app.active_page, g_language.c_str(), content_right - column.WorkMaxX);
                     assert(content_right <= column.WorkMaxX + 1);
                 }
             }
         };
         for (int page = 0; page < 10; ++page) {
             g_app.active_page = page;
-            RenderFrame(); RenderFrame();
+            RenderFrame(); RenderFrame(false); // Read the backbuffer before presentation invalidates it.
             check_tables();
             SDL_Surface* surface = SDL_RenderReadPixels(g_renderer, nullptr);
             assert(surface && surface->w == 1120 && surface->h == 840);
@@ -466,7 +470,7 @@ sys.modules['discord_ipc'] = types.SimpleNamespace(Presence=Client, Activity=typ
             ImGui::GetIO().AddMousePosEvent(900, 700);
             RenderFrame();
             ImGui::GetIO().AddMouseWheelEvent(0, -1000);
-            RenderFrame(); RenderFrame();
+            RenderFrame(); RenderFrame(false);
             SDL_Surface* surface = SDL_RenderReadPixels(g_renderer, nullptr);
             assert(surface && SDL_SaveBMP(surface, (g_app.data / ("bottom-" + std::to_string(page) + ".bmp")).c_str()));
             SDL_DestroySurface(surface);
@@ -486,13 +490,16 @@ sys.modules['discord_ipc'] = types.SimpleNamespace(Presence=Client, Activity=typ
                 g_language = language; ApplyLauncherLanguage();
                 for (int page : {0, 3, 4, 6, 8}) {
                     g_app.active_page = page;
-                    for (int frame = 0; frame < 4; ++frame) RenderFrame();
+                    for (int frame = 0; frame < 4; ++frame) RenderFrame(frame != 3);
                     assert(ImGui::GetIO().DisplaySize.x == size.x && ImGui::GetIO().DisplaySize.y == size.y);
                     check_tables();
                     if (page != 3 && page != 4) continue;
                     ImGuiWindow* content = nullptr;
                     for (ImGuiWindow* window : GImGui->Windows) {
                         if (std::strstr(window->Name, "menu_navigation")) {
+                            if (window->ScrollMax.x >= 1)
+                                std::fprintf(stderr, "Navigation overflows: %s page %d %.0fx%.0f by %.1f pixels\n",
+                                             language, page, size.x, size.y, window->ScrollMax.x);
                             assert(window->ScrollMax.x < 1);
                             assert(window->ContentSize.y >= 10 * 44.0f * g_ui_scale);
                         }
@@ -502,6 +509,11 @@ sys.modules['discord_ipc'] = types.SimpleNamespace(Presence=Client, Activity=typ
                     if (!content || content->ScrollMax.x >= 1)
                         std::fprintf(stderr, "Overflow: %s page %d %.0fx%.0f, scroll %.1f\n", language, page, size.x, size.y,
                                      content ? content->ScrollMax.x : -1);
+                    if (content && content->ScrollMax.x >= 1) {
+                        auto* surface = SDL_RenderReadPixels(g_renderer, nullptr);
+                        if (surface) SDL_SaveBMP(surface, (g_app.data / "overflow.bmp").c_str());
+                        SDL_DestroySurface(surface);
+                    }
                     assert(content && content->ScrollMax.x < 1);
                     const auto* table = ImGui::TableFindByID(content->GetID(page == 3 ? "pad_table" : "keys"));
                     assert(table);

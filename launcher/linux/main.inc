@@ -57,7 +57,7 @@ void HandleEvent(const SDL_Event& event) {
     if ((event.type >= SDL_EVENT_KEY_DOWN && event.type <= SDL_EVENT_MOUSE_WHEEL) || event.type == SDL_EVENT_WINDOW_EXPOSED || event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
         KeepAnimating(1.0);
 }
-void RenderFrame() {
+void RenderFrame(bool present = true) {
     auto& io = ImGui::GetIO();
     if (SDL_GetWindowFlags(g_app.hwnd) & SDL_WINDOW_INPUT_FOCUS) io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;
     else io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableGamepad;
@@ -75,7 +75,7 @@ void RenderFrame() {
     SDL_SetRenderDrawColor(g_renderer, 20, 20, 26, 255);
     SDL_RenderClear(g_renderer);
     ImGui_ImplSDLRenderer3_RenderDrawData(ImGui::GetDrawData(), g_renderer);
-    SDL_RenderPresent(g_renderer);
+    if (present) SDL_RenderPresent(g_renderer);
 }
 void FinishWorkers() {
     if (g_app.worker.joinable()) g_app.worker.join();

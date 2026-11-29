@@ -12,7 +12,8 @@ class RuntimeModFileTests(unittest.TestCase):
         cls.temp=tempfile.TemporaryDirectory();cls.folder=Path(cls.temp.name)
         cls.binary=cls.folder/('runtime-files.exe' if os.name=='nt' else 'runtime-files')
         result=subprocess.run([compiler,'-std=gnu11','-ffunction-sections','-fdata-sections',
-            str(ROOT/'tests/runtime_mod_files.c'),'-Wl,--gc-sections','-pthread',*(['-static'] if os.name=='nt' else []),'-o',str(cls.binary)],capture_output=True,text=True)
+            str(ROOT/'tests/runtime_mod_files.c'),str(ROOT/'src/runtime_content_crypt.c'),
+            '-Wl,--gc-sections','-pthread',*(['-static'] if os.name=='nt' else []),'-o',str(cls.binary)],capture_output=True,text=True)
         if result.returncode:raise AssertionError(result.stderr)
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()

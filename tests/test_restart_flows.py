@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -20,7 +21,7 @@ class RestartTests(unittest.TestCase):
         import native_shaders
         settings = {'renderer': 'native', 'temporal': 'fsr3'}
         env = {'USER_OVERRIDE': 'kept'}
-        scope = dict(env=env, renderer_changes={}, ini_value=lambda _, key: settings.get(key),
+        scope = dict(env=env, os=SimpleNamespace(name='posix'), renderer_changes={}, ini_value=lambda _, key: settings.get(key),
                      config=None, title_id='CUSA13795', app_version='01.21', data=Path('/data'), game=Path('/game'),
                      native_shaders=native_shaders, say=lambda _: None, out=Path('/out'))
         exec(compile(ast.Module(body=[renderer], type_ignores=[]), 'run', 'exec'), scope)

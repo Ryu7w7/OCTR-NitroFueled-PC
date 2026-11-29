@@ -72,7 +72,7 @@ class CacheCleanupTests(unittest.TestCase):
             root=Path(temp);game=root/'game';(game/'archives').mkdir(parents=True)
             archive=game/'archives/update2.pak';archive.write_bytes(b'AAA')
             out=root/'out'
-            def build(game,dest,dump):
+            def build(game,dest,dump,*,tracks=None):
                 dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(b'generated')
             with (patch.object(sys,'argv',['graphics_tab.py',str(game),'--out',str(out)]),
                   patch.object(graphics_tab,'enabled',return_value=True),
