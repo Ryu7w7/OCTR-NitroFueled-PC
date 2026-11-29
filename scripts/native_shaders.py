@@ -133,6 +133,29 @@ def _percent(line):
     return None
 
 
+def _publish(work, folder, say, attempts=30):
+    """The finished build (work, "<folder>.building") in its place. Windows can hold a just-written folder for a
+    moment (an antivirus scanning the 3000 new files, OneDrive or the search indexer in Documents): the rename
+    then fails with access denied (28/11, a player: "Launch failed: Windows did not let SacredFire write
+    ...native-shaders\\CUSA13795-01.21-g4.building (Acceso denegado)", after a complete build). Tried again for
+    about 15 s, then copied instead of renamed."""
+    for attempt in range(attempts):
+        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            work.rename(folder)
+            return
+        except OSError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) and not isinstance(error, PermissionError):
+                raise
+            if attempt == 0:
+                say('Native Vulkan: waiting for Windows to release the new shader folder (an antivirus or OneDrive?)')
+            time.sleep(0.5)
+    say('Native Vulkan: the new shader folder stays locked; copying it instead')
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(work, folder)
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def build(port, game, folder, say, python=None, progress=None):
     """Builds the shaders into `folder`; True when they are ready. `say` gets a few progress lines,
     `progress(percent, stage)` every step (stage: extract, export, translate, compile, finish)."""
@@ -192,8 +215,7 @@ def build(port, game, folder, say, python=None, progress=None):
             f.unlink()
     (work / 'complete.json').write_text(json.dumps({'generation': GENERATION, 'sources': source_stamp(game), 'shaders': good,
                                                     'seconds': round(time.time() - started)}), encoding='utf-8')
-    shutil.rmtree(folder, ignore_errors=True)
-    work.rename(folder)
+    _publish(work, folder, say)
     ready(folder, game)  # Remove superseded generations only after publishing a complete build.
     say(f'Native Vulkan: {good} shaders ready in {time.time() - started:.0f} s')
     return True
