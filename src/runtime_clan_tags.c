@@ -6,7 +6,8 @@
  * (runtime_online_mode.c clan_name). Only shown: the nickname stays the player's identity, so whatever looks a
  * player up by the text on screen (rank badges, colors, the host's crown, voice) takes the tag off first
  * (runtime_clan_identity). A tag is 2 or 3 letters or digits, so "(XX) " never belongs to a nickname (they have
- * no parentheses or spaces). SPDX-License-Identifier: GPL-2.0-or-later */
+ * no parentheses or spaces). Clans and clan tags in the game were venvs's idea and first version (PR #285, the
+ * reference for this module). SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime_clan_tags.h"
 #include "runtime_http.h"
 #include "runtime_np_online.h"

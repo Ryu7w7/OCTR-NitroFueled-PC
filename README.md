@@ -375,6 +375,8 @@ This fork stands on the work of:
 - [Ryu7w7](https://github.com/Ryu7w7): online play in this fork and the RyuNET server, with Claude
   (Anthropic).
 - [leomoon](https://github.com/leomoon): Linux crash diagnostics.
+- [venvs](https://github.com/venvs): clans, the idea and the first version of clan tags in the game
+  ([#285](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/pull/285)), which the clans are built on.
 - Camiloop: the "Unlock Everything" patch.
 
 ### License
@@ -399,6 +401,10 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.5](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.5): new track Neo Bowser
+  City (downloaded on the first start); clans on the website, their tag in front of names in the game
+  (idea by venvs, #285); Elimination private mode; Pack Tacho drift bar; Neo Bowser City crashes
+  fixed; Windows zip down to 47 MB.
 - [v0.9.4](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.4): Ranked results no
   longer stolen by a late finish (every game reports its own result; finishes recovered from the
   laps); custom FPS limit (#272); Linux launcher platform settings and KDE 125% scaling.
