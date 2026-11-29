@@ -641,15 +641,29 @@ static void handle_guard_start(unsigned char *image, size_t size) {
     native_handle_release = (HandleRelease)function;
     int slots = 0;
     const uint64_t want = (uint64_t)(uintptr_t)function;
-    const size_t end = size < 0x2b00000 ? size : 0x2b00000;
-    for (size_t at = 0x2600000; at + 8 <= end && slots < 4; at += 8) {
+    const uint64_t ours = (uint64_t)(uintptr_t)handle_release_guard;
+    /* The slots: 0x27e3138 and 0x27e3410 in the USA 1.21 game; elsewhere looked for near them, one page at a
+     * time and only in pages that can be read. 28/11 (Cloven, test9): the first version read on up to
+     * 0x2b00000, past the game's data (0x2808fd7), and stopped the game at start on a player's PC where the
+     * memory after it is not readable (guest 0x2809000). */
+    static const size_t known[] = {0x27e3138, 0x27e3410};
+    for (int i = 0; i < 2; ++i) {
         uint64_t v;
-        memcpy(&v, image + at, sizeof v);
-        if (v != want) continue;
-        if (!writable(image + at, 8)) continue;
-        const uint64_t ours = (uint64_t)(uintptr_t)handle_release_guard;
-        memcpy(image + at, &ours, sizeof ours);
+        if (known[i] + 8 > size || !runtime_host_readable(image + known[i], 8)) continue;
+        memcpy(&v, image + known[i], sizeof v);
+        if (v != want || !writable(image + known[i], 8)) continue;
+        memcpy(image + known[i], &ours, sizeof ours);
         ++slots;
+    }
+    for (size_t page = 0x27c0000; !slots && page < 0x2800000 && page + 4096 <= size; page += 4096) {
+        if (!runtime_host_readable(image + page, 4096)) continue;
+        for (size_t at = page; at < page + 4096 && slots < 4; at += 8) {
+            uint64_t v;
+            memcpy(&v, image + at, sizeof v);
+            if (v != want || !writable(image + at, 8)) continue;
+            memcpy(image + at, &ours, sizeof ours);
+            ++slots;
+        }
     }
     printf("Handle guard: %d meta field release(s) at guest %#llx checked for values that are not handles" "\n",
            slots, (unsigned long long)(function - image));
