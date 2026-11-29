@@ -11,6 +11,10 @@ Each file is pinned here by size and SHA-256 and taken from the port's mirror (t
 the tracks: <mirror>components/<sha256>/<name>); a file that does not match is never used. A package that still
 has a file (an older one, or a build with --bundle-components) downloads nothing.
 
+On Linux (the AppImage, 27/11: 513 MB) DLSS's runtime too (bin/libnvidia-ngx-dlss.so.310.9.16, 59 MB), into the
+data folder (--root: the AppImage itself is read-only); run.sh then points the DLSS bridge at it
+(BB_DLSS_RUNTIME_DIR). The AppImage has its own DXC (BB_DXC).
+
     components.py ensure dlss|dxc [--root PORT]      what the game does; exit 0 when the part is there
 """
 import argparse
@@ -29,6 +33,13 @@ COMPONENTS = {
     'dxc': [('bin/dxc/dxc.exe', 1359640, 'aa7965b3763d9c710baaa5a28cedcc633449962a75d1391d161a85304a41b3e2'),
             ('bin/dxc/dxcompiler.dll', 22274872, '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59')],
 }
+# Linux's own (the same names): only DLSS.
+LINUX_COMPONENTS = {
+    'dlss': [('bin/libnvidia-ngx-dlss.so.310.9.16', 59481944,
+              '30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6')],
+}
+if os.name != 'nt':
+    COMPONENTS = LINUX_COMPONENTS
 TITLES = {'dlss': 'NVIDIA DLSS', 'dxc': 'the shader compiler (DXC)'}
 
 
@@ -84,11 +95,6 @@ def ensure(name, root=ROOT, log=print, tries=2):
         return False
     if present(name, root):
         return True
-    # Windows files: the Linux package (the AppImage) has its own DXC (BB_DXC) and no DLSS DLL to fetch.
-    if os.name != 'nt':
-        return False
-    if present(name, root):
-        return True
     title = TITLES.get(name, name)
     total = sum(size for _p, size, _s in COMPONENTS[name])
     log(f'Components: downloading {title} ({total / 1e6:.0f} MB, once)')
@@ -114,7 +120,7 @@ def ensure(name, root=ROOT, log=print, tries=2):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('action', choices=('ensure',))
-    p.add_argument('name', choices=sorted(COMPONENTS))
+    p.add_argument('name', choices=sorted(set(COMPONENTS) | {'dlss', 'dxc'}))
     p.add_argument('--root', type=Path, default=ROOT)
     a = p.parse_args()
     sys.exit(0 if ensure(a.name, a.root, log=lambda s: print(s, flush=True)) else 1)

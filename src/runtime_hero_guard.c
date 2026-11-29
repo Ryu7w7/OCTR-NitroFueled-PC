@@ -34,6 +34,7 @@ static HeroName native_hero_name;
 static void jump(unsigned char *at, const void *target);
 static int writable(void *address, size_t length);
 void runtime_type_name_guard_start(unsigned char *image, size_t size);
+static void handle_guard_start(unsigned char *image, size_t size);
 static SystemData system_data;
 static int told;
 
@@ -70,6 +71,7 @@ int runtime_hero_guard_start(unsigned char *image, size_t size) {
     /* its own check, whatever the hero guard finds (26/11: the hero guard left itself out on players' games
      * and took this one with it) */
     runtime_type_name_guard_start(image, size);
+    handle_guard_start(image, size);   /* the same: its own check */
     /* push rbp; mov rbp,rsp; push r15; push r14; push r12; push rbx; sub rsp,0xd0 (18 bytes, no
      * RIP-relative operand), then mov r12,[rip+...] */
     static const unsigned char prologue[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
@@ -573,4 +575,82 @@ void runtime_type_name_guard_start(unsigned char *image, size_t size) {
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif
     puts("Type guard: type lookups skip registered types whose names are gone");
+}
+
+/* ---- A handle field that never held a handle (28/11, a Linux player's logs, Neo Bowser City) ----
+ * Leaving Neo for the main menu, the streaming thread clears an igComponentDataTable's list (0x14c4300 ->
+ * 0x3ea730, each element released) and an element's release (0x149d260) releases its handle fields through
+ * their meta field's +0x160 (0x14d7200: lock xadd -1 on the handle, freed at its last reference). One field
+ * held 0x8000002c, not a handle (an igz reference never fixed up, by its shape: the high bit and a small
+ * index), and the decrement wrote there: guest fault 0x14d721c, every time on that player's game. A value
+ * below 4 GB is never a guest object (they are all above 0x800000000), so such a field is only emptied and
+ * told once per object type, as the game does after a release; any other value goes to the game's function.
+ * The function is found by its bytes near 0x14d7200 and the meta fields' vtable slots holding it in the
+ * game's data (two, in the USA 1.21 game). BB_HANDLE_GUARD=0 leaves it out. */
+typedef void (ABI *HandleRelease)(const unsigned char *field, unsigned char *object);
+static HandleRelease native_handle_release;
+static int handle_guard_told;
+static const void *handle_guard_told_meta[8];
+
+static void ABI handle_release_guard(const unsigned char *field, unsigned char *object) {
+    uint16_t at;
+    memcpy(&at, field + 0x14, sizeof at);
+    uint64_t value;
+    memcpy(&value, object + at, sizeof value);
+    if (!value || value >= 0x100000000ull) {
+        native_handle_release(field, object);
+        return;
+    }
+    memset(object + at, 0, sizeof value);
+    void *meta = NULL;
+    void **vtable = NULL;
+    memcpy(&vtable, object, sizeof vtable);
+    if (vtable && runtime_host_readable(vtable, sizeof(void *))) {
+        typedef void *(ABI *GetMeta)(void *);
+        meta = ((GetMeta)vtable[0])(object);
+    }
+    if (handle_guard_told >= 8) return;
+    for (int i = 0; i < handle_guard_told; ++i)
+        if (handle_guard_told_meta[i] == meta) return;
+    handle_guard_told_meta[handle_guard_told++] = meta;
+    const char *name = NULL;
+    if (meta && runtime_host_readable((char *)meta + 0x10, sizeof(char *))) memcpy(&name, (char *)meta + 0x10, sizeof name);
+    char shown[72] = "?";
+    if (name && runtime_host_readable(name, 1)) {
+        size_t i = 0;
+        for (; i + 1 < sizeof shown && runtime_host_readable(name + i, 1) && name[i]; ++i)
+            shown[i] = name[i] >= 0x20 && name[i] < 0x7f ? name[i] : '?';
+        shown[i] = 0;
+    }
+    printf("Handle guard: a %s (%p) held 0x%llx at +0x%x, not a handle; emptied, not released" "\n",
+           shown, (void *)object, (unsigned long long)value, (unsigned)at);
+}
+
+static void handle_guard_start(unsigned char *image, size_t size) {
+    const char *setting = getenv("BB_HANDLE_GUARD");
+    if (setting && setting[0] == '0') { puts("Handle guard: off (BB_HANDLE_GUARD=0)"); return; }
+    /* push rbp; mov rbp,rsp; push r14; push rbx; movzx ebx,word [rdi+0x14]; mov r14,rsi; mov rcx,[r14+rbx];
+     * test rcx,rcx; jz +0x24; mov eax,-1; lock xadd [rcx],eax */
+    static const unsigned char body[] = {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x0f,0xb7,0x5f,0x14,0x49,0x89,0xf6,
+                                         0x49,0x8b,0x0c,0x1e,0x48,0x85,0xc9,0x74,0x24,0xb8,0xff,0xff,0xff,0xff,
+                                         0xf0,0x0f,0xc1,0x01};
+    const unsigned char *function = NULL;
+    for (size_t at = 0x14d6e00; at < 0x14d7600 && at + sizeof body <= size; at += 0x10)
+        if (!memcmp(image + at, body, sizeof body)) { function = image + at; break; }
+    if (!function) { puts("Handle guard: not this game's code; left out"); return; }
+    native_handle_release = (HandleRelease)function;
+    int slots = 0;
+    const uint64_t want = (uint64_t)(uintptr_t)function;
+    const size_t end = size < 0x2b00000 ? size : 0x2b00000;
+    for (size_t at = 0x2600000; at + 8 <= end && slots < 4; at += 8) {
+        uint64_t v;
+        memcpy(&v, image + at, sizeof v);
+        if (v != want) continue;
+        if (!writable(image + at, 8)) continue;
+        const uint64_t ours = (uint64_t)(uintptr_t)handle_release_guard;
+        memcpy(image + at, &ours, sizeof ours);
+        ++slots;
+    }
+    printf("Handle guard: %d meta field release(s) at guest %#llx checked for values that are not handles" "\n",
+           slots, (unsigned long long)(function - image));
 }

@@ -30,12 +30,15 @@ Usage (run.py and run.sh, after scripts/patches.py; prints class=<...> then the 
 import argparse
 import hashlib
 import json
+import lzma
 import os
 import struct
 import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
 
 from archive_reader import Archive
+import archive_patch
 
 CLEAN, CHARACTERS, MODIFIED = 'clean', 'characters', 'modified'
 
@@ -99,6 +102,10 @@ APPROVED_TRACK_FILES = {
 
 
 def approved_track_file(relative, path):
+    # Since 1.3.2 (27/11) the official tracks' files ship encrypted (tools/content_crypt.py): only the port's
+    # key makes one, so an encrypted file is the port's own content (a fake one is garbage to the game).
+    if archive_patch.encrypted(path):
+        return True
     want = APPROVED_TRACK_FILES.get(relative.lower())
     if not want:
         return False
@@ -352,13 +359,22 @@ def entry_reasons(path, data, game, depth=0):
 
 
 def archive_reasons(path, game, label):
+    # The port's own encrypted content (tools/content_crypt.py; the official tracks since 1.3.2, 27/11): only
+    # the port's key makes one, and its data cannot be read here (read as a plain archive it failed: LZMAError,
+    # "Online content: could not be checked", 28/11). Anything else made to look like one is garbage to the game.
+    if archive_patch.encrypted(path):
+        return []
     try:
         archive = Archive(path)
     except (ValueError, OSError) as error:
         return [f'{label}: cannot be read ({error})']
     out = []
     for f in archive.files:
-        for reason in entry_reasons(f['path'], archive.extract(f), game):
+        try:
+            data = archive.extract(f)
+        except (ValueError, OSError, AssertionError, IndexError, lzma.LZMAError, zlib.error) as error:
+            return out + [f'{label}: cannot be read ({type(error).__name__} in {f["path"]})']
+        for reason in entry_reasons(f['path'], data, game):
             out.append(f'{label}: {reason}')
             if len(out) >= 4:
                 return out

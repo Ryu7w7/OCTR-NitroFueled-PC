@@ -154,9 +154,11 @@
   "SEARCHING FOR A RANKED MATCH": "SUCHE NACH RANGLISTEN-SPIEL",
   "RANKED MATCH READY!": "RANGLISTEN-SPIEL BEREIT!",
   "Waiting for players": "Warte auf Spieler",
-  "Open Online > Ranked": "Öffne Online > Rangliste",
   "Normal": "Normal",
   "Itemless": "Ohne Items",
   "Drift bar": "Driftleiste",
-  "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Ja: zeigt die Driftleiste neben deinem Kart (grün, gelb Turbo, orange perfekt). Nein: blendet sie aus."
+  "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Ja: zeigt die Driftleiste neben deinem Kart (grün, gelb Turbo, orange perfekt). Nein: blendet sie aus.",
+  "Entering the room in %d s": "Betritt den Raum in %d s",
+  "Entering the Ranked room...": "Betritt den Ranglisten-Raum...",
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Der Ranglisten-Raum konnte nicht betreten werden. Öffne Online > Rangliste, um beizutreten."
 }

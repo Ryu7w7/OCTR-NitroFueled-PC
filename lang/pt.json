@@ -154,9 +154,11 @@
   "SEARCHING FOR A RANKED MATCH": "BUSCANDO PARTIDA RANQUEADA",
   "RANKED MATCH READY!": "PARTIDA RANQUEADA PRONTA!",
   "Waiting for players": "Aguardando jogadores",
-  "Open Online > Ranked": "Abra Online > Ranqueada",
   "Normal": "Normal",
   "Itemless": "Sem itens",
   "Drift bar": "Barra de derrapagem",
-  "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Sim: mostra a barra de derrapagem ao lado do seu kart (verde, amarelo turbo, laranja perfeito). Não: oculta."
+  "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Sim: mostra a barra de derrapagem ao lado do seu kart (verde, amarelo turbo, laranja perfeito). Não: oculta.",
+  "Entering the room in %d s": "Entrando na sala em %d s",
+  "Entering the Ranked room...": "Entrando na sala Ranqueada...",
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Não foi possível entrar na sala Ranqueada. Abra Online > Ranqueada para entrar."
 }

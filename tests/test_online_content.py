@@ -115,6 +115,25 @@ class OnlineContentTests(unittest.TestCase):
             reasons, looked = oc.mod_reasons(game, game, fm, None, None)     # elsewhere: a mod
             self.assertTrue(reasons and looked == 1)
 
+    def test_the_ports_encrypted_tracks_are_not_mods(self):
+        """the official tracks ship encrypted (tools/content_crypt.py): not read as archives (28/11: LZMAError,
+        "could not be checked"); a damaged archive is a reason, not a stop"""
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / 'content'
+            src.mkdir()
+            body = b'\x5a' * 4096
+            track = src / 't929_neo_bowser_city.pak'
+            track.write_bytes(body + b'OCTRENC1' + b'\0' * 32 + struct.pack('<Q', len(body)))
+            a, b = b'archives/t929_neo_bowser_city.pak', str(track).encode()
+            fm = Path(d) / 'files.map'
+            fm.write_bytes(b'BBFILE01' + struct.pack('<I', 1) + struct.pack('<II', len(a), len(b)) + a + b)
+            game = Path(d) / 'game'
+            (game / 'archives').mkdir(parents=True)
+            self.assertEqual(oc.mod_reasons(game, game, fm, None, None), ([], 1))
+            track.write_bytes(body)                                          # not encrypted: looked at
+            reasons, looked = oc.mod_reasons(game, game, fm, None, None)
+            self.assertTrue(reasons and 'cannot be read' in reasons[0] and looked == 1, reasons)
+
     def test_file_map_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'map.bin'

@@ -4,8 +4,10 @@
  * server's queue (ryunet-server-eos ranked_queue.go, /ryunet/ranked-queue): a thread of its own asks every few
  * seconds, the overlay shows "BUSCANDO PARTIDA RANKED · 5/6" on top (bbport_overlay.cpp RankedQueueBanner), and
  * when the mode's players (in rooms, searching or waiting here) reach its minimum the server says "go" with the
- * fullest room. Then the Online menu opens on Ranked and the search goes to that room (as the Discord Join:
- * runtime_public_itemless_ranked_go); the move out of what the player is doing is the next step.
+ * fullest room (or a searching player). After a 10 s countdown on the banner the game starts the Ranked search for
+ * that room by itself, from whatever the player is doing (runtime_public_itemless_ranked_direct: the match manager's
+ * own matchmaking; 28/11, the user: "que cargue directamente a la sala", not a script through the menus; an
+ * invitation to the room's host is refused for public rooms).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
 #include "runtime_http.h"
@@ -17,12 +19,15 @@
 #include <time.h>
 
 void runtime_public_itemless_ranked_go(int mode, uint64_t room);   /* runtime_public_itemless.c */
+void runtime_public_itemless_ranked_direct(int mode, uint64_t room);   /* runtime_public_itemless.c */
 int runtime_public_match_active(void);
 int runtime_ranked_selected(void);
 
 enum { QUEUE_OFF, QUEUE_WAITING, QUEUE_GO };
 static int queue_state, queue_mode, queue_count, queue_needed, queue_thread_running, queue_joined;
 static uint64_t queue_room, queue_go_ms, queue_started_ms;
+static char queue_host[17];   /* the room's host (go), joined as an accepted invitation */
+#define QUEUE_COUNTDOWN_MS 10000u
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static int queue_generation;   /* a leave or a new join: an older thread's answers are dropped */
 
@@ -64,6 +69,17 @@ static void *queue_worker(void *arg) {
             if (strstr(body, "state=go")) {
                 const char *room = strstr(body, "room=");
                 queue_room = room ? strtoull(room + 5, NULL, 10) : 0;
+                queue_host[0] = 0;
+                const char *host = strstr(body, "host=");
+                if (host) {
+                    size_t n = 0;
+                    host += 5;
+                    while (n < sizeof queue_host - 1 && host[n] && host[n] != '\n' && host[n] != '\r') {
+                        queue_host[n] = host[n];
+                        ++n;
+                    }
+                    queue_host[n] = 0;
+                }
                 queue_state = QUEUE_GO;
                 queue_go_ms = queue_clock_ms();
                 printf("Ranked queue: the server says go (%d/%d, room %llu)\n", queue_count, queue_needed,
@@ -109,8 +125,20 @@ static void detached(void *(*fn)(void *), void *arg) {
     pthread_attr_destroy(&attr);
 }
 
+/* Still in development (28/11, the user: "lo de entrar en cola de ranked excluirlo tambien"): off unless
+ * BB_RANKED_QUEUE=1 (the server's RYUNET_RANKED_QUEUE too); the overlay hides its Ranked page when it is off. */
+int runtime_ranked_queue_available(void) {
+    static int known = -1;
+    if (known < 0) {
+        const char *env = getenv("BB_RANKED_QUEUE");
+        known = env && env[0] == '1';
+    }
+    return known;
+}
+
 /* The Ranked mode chosen after the Online menu's background button (0 Normal, 1 Itemless). */
 void runtime_ranked_queue_join(int mode) {
+    if (!runtime_ranked_queue_available()) return;
     pthread_mutex_lock(&queue_lock);
     ++queue_generation;
     queue_state = QUEUE_WAITING;
@@ -156,9 +184,14 @@ void runtime_ranked_queue_tick(void) {
         return;
     }
     if (state != QUEUE_GO) { steered = 0; return; }
-    if (!steered) {   /* the Online menu opens on Ranked, the next Ranked search of that mode goes to the room */
+    if (!steered && queue_clock_ms() - go >= QUEUE_COUNTDOWN_MS) {
         steered = 1;
-        runtime_public_itemless_ranked_go(mode, room);
+        char host[sizeof queue_host];
+        pthread_mutex_lock(&queue_lock);
+        memcpy(host, queue_host, sizeof host);
+        pthread_mutex_unlock(&queue_lock);
+        printf("Ranked queue: going into room %llu (host %s)" "\n", (unsigned long long)room, host[0] ? host : "-");
+        runtime_public_itemless_ranked_direct(mode, room);
     }
     if (queue_clock_ms() - go > 120000) runtime_ranked_queue_leave("the match was not joined within 2 minutes");
 }
@@ -173,7 +206,9 @@ int runtime_ranked_queue_banner_text(char *title, size_t title_size, char *detai
     const char *kind = runtime_text(mode ? "Itemless" : "Normal");
     if (state == QUEUE_GO) {
         snprintf(title, title_size, "%s", runtime_text("RANKED MATCH READY!"));
-        snprintf(detail, detail_size, "%s", runtime_text("Open Online > Ranked"));
+        const int left = (int)((QUEUE_COUNTDOWN_MS / 1000) - (unsigned)seconds);
+        if (left > 0) snprintf(detail, detail_size, runtime_text("Entering the room in %d s"), left);
+        else snprintf(detail, detail_size, "%s", runtime_text("Entering the Ranked room..."));
     } else {
         snprintf(title, title_size, "%s", runtime_text("SEARCHING FOR A RANKED MATCH"));
         if (needed > 0)

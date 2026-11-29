@@ -2832,6 +2832,15 @@ static void ABI private_race_timer_done(void) {
 static int room_host(void);
 static QuitToMainMenu original_quit_to_main_menu;
 static unsigned char *quit_image;   /* for the log's caller offsets */
+/* The background Ranked search's direct entry (runtime_public_itemless.c ranked_direct): the race the player is in
+ * (time trial, a race with bots) quit as its pause menu's Quit does, without the party. 1 when asked. */
+int runtime_online_mode_quit_race(void) {
+    QuitToMainMenu quit = original_quit_to_main_menu ? original_quit_to_main_menu : quit_to_main_menu;
+    if (!quit || !race_manager || !*race_manager) return 0;
+    quit(*race_manager, 0, 0, 0, 0);
+    return 1;
+}
+
 static void ABI quit_to_main_menu_hook(void *manager, int a, int b, int with_party, int d) {
     /* In a race the game's private flag (is_private) does not hold: the private race/Cup state and the
      * party's own private flag say it (19/11: is_private() was 0 at this quit). */

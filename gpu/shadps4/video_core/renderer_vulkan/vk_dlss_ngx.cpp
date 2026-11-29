@@ -143,11 +143,15 @@ DlssNgx::DlssNgx() : impl{std::make_unique<Impl>()} {
     std::error_code error;
     std::filesystem::create_directories(data, error);
     if (error) { impl->Disable("cannot create the DLSS cache directory"); return; }
+    // Where NVIDIA's DLSS runtime is: beside the bridge, or BB_DLSS_RUNTIME_DIR (Linux: downloaded into the data
+    // folder the first time DLSS is chosen, scripts/components.py; the AppImage is read-only).
+    auto runtime = directory;
+    if (const char* dir = std::getenv("BB_DLSS_RUNTIME_DIR"); dir && *dir) runtime = dir;
 #ifdef _WIN32
-    const auto library_path = directory.wstring(), data_path = data.wstring();
+    const auto library_path = runtime.wstring(), data_path = data.wstring();
 #else
     std::wstring_convert<std::codecvt_utf8<wchar_t>> utf8;
-    const auto library_path = utf8.from_bytes(directory.string()), data_path = utf8.from_bytes(data.string());
+    const auto library_path = utf8.from_bytes(runtime.string()), data_path = utf8.from_bytes(data.string());
 #endif
     if (!impl->api->Configure(library_path.c_str(), data_path.c_str(), BridgeLog)) {
         impl->Disable("the bridge could not be configured");

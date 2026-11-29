@@ -154,9 +154,11 @@
   "SEARCHING FOR A RANKED MATCH": "BUSCANDO PARTIDA CLASIFICATORIA",
   "RANKED MATCH READY!": "¡PARTIDA CLASIFICATORIA LISTA!",
   "Waiting for players": "Esperando jugadores",
-  "Open Online > Ranked": "Abre Online > Clasificatoria",
   "Normal": "Normal",
   "Itemless": "Sin ítems",
   "Drift bar": "Barra de derrape",
-  "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Sí: muestra la barra de derrape junto a tu kart (verde, amarillo turbo, naranja perfecto). No: la oculta."
+  "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Sí: muestra la barra de derrape junto a tu kart (verde, amarillo turbo, naranja perfecto). No: la oculta.",
+  "Entering the room in %d s": "Entrando a la sala en %d s",
+  "Entering the Ranked room...": "Entrando a la sala Clasificatoria...",
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "No se pudo entrar a la sala Clasificatoria. Abre Online > Clasificatoria para unirte."
 }

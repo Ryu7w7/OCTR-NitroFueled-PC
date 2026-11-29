@@ -94,6 +94,7 @@ extern "C" void runtime_online_team_text(int which, int team, char* out, size_t 
 extern "C" int runtime_ranked_queue_banner(int* state, int* mode, int* count, int* needed, int* seconds);
 extern "C" int runtime_ranked_queue_banner_text(char* title, size_t title_size, char* detail, size_t detail_size);
 extern "C" void runtime_ranked_queue_request(int what);   // 0/1 search Normal/Itemless, 2 cancel (game thread)
+extern "C" int runtime_ranked_queue_available(void);      // 0 (the default): the search and its page are off
 extern "C" int runtime_net_is_online(void);
 extern "C" int runtime_public_match_active(void);
 extern "C" int runtime_replay_race_active(void);   // a race running (time trial, bots, online), not a replay
@@ -2154,7 +2155,9 @@ void Menu() {
     g_show_report_tab = false;
     const bool friends_page = SideTab("\xE2\x98\xBA", BbSettings::MenuText("Friends", "Друзья"));       // carita
     const bool room_page = SideTab("\xE2\x9A\x91", BbSettings::MenuText("Room", "Комната"));            // bandera
-    const bool ranked_page = SideTab("\xE2\x98\x85", BbSettings::MenuText("Ranked", "Рейтинг"));          // estrella
+    // estrella; the background search is still in development: no page unless BB_RANKED_QUEUE=1
+    const bool ranked_page = runtime_ranked_queue_available() &&
+                             SideTab("\xE2\x98\x85", BbSettings::MenuText("Ranked", "Рейтинг"));
     const bool voice_page = SideTab("\xE2\x99\xAA", BbSettings::MenuText("Voice", "Голос"));             // nota
     const bool replays_page = SideTab("\xE2\x96\xB6", BbSettings::MenuText("Replays", "Повторы"));      // play
     const bool report_page = SideTab("\xE2\x9A\xA0", report_label);                                     // aviso

@@ -511,6 +511,13 @@ if [[ -z ${BB_VBLANK_HZ:-} ]]; then
     case $fps in uncap) export BB_VBLANK_HZ=480 ;; 90) export BB_VBLANK_HZ=90 ;; *) export BB_VBLANK_HZ=60 ;; esac
 fi
 echo "SacredFire ${version:-unknown version}"
+# NVIDIA DLSS's runtime (59 MB) is not in the package since 27/11, as on Windows (scripts/components.py): the
+# first launch with DLSS chosen downloads it into the data folder and the DLSS bridge loads it from there.
+if [[ -f $BB_CONFIG ]] && [[ $(sed -n 's/^temporal=//p' "$BB_CONFIG" | tail -n 1) == dlss ]]; then
+    if startup_python scripts/components.py ensure dlss --root "$data"; then
+        export BB_DLSS_RUNTIME_DIR=$(cd "$data/bin" && pwd)
+    fi
+fi
 # The graphics engine (bbport.ini renderer), as run.py: the native Vulkan renderer is experimental;
 # its shaders are built from this game the first time (scripts/native_shaders.py, a few minutes;
 # "@progress" lines for the launcher's window). Anything that stops it leaves shadPS4's Vulkan.

@@ -71,6 +71,7 @@ static int installed, selected, ranked_selected, searching, allow_party;
  * puts the player in the server's Ranked queue instead of searching. */
 static int background_choice;
 void runtime_ranked_queue_join(int mode);
+int runtime_ranked_queue_available(void);   /* runtime_ranked_queue.c: 0 unless BB_RANKED_QUEUE=1 */
 void runtime_ranked_queue_leave(const char *why);
 int runtime_ranked_queue_state(void);
 void runtime_ranked_queue_tick(void);
@@ -2732,10 +2733,109 @@ static void ranked_request_apply(int mode, uint64_t room, uint64_t now, const ch
            (unsigned long long)room, from);
 }
 
+/* The background queue's "go", straight into the Ranked room (28/11, the user: "que cargue directamente a la sala",
+ * not a script through the menus; joining the host's session as an invitation fails for public rooms: "Failed to
+ * join host"). Matchmaking needs the online lobby (its party session and async matchmaking: called from the main
+ * menu, the party went to state 2 and stayed there, test 28/11), so the game's own functions, in turn:
+ *   1. a race (time trial, bots): quit to the main menu (runtime_online_mode_quit_race, the pause menu's Quit);
+ *   2. the main menu: the online lobby loaded as its Online button does (loadMap2_VSC's level load, 0x1043dd0,
+ *      EU 0x10 lower: the zone by name, "Octane/Octane_OnlineLobby/Octane_OnlineLobby");
+ *   3. the online menu on screen: the Ranked choice made as the mode select would (ranked, the mode, the chosen
+ *      room for the search's document: extend) and "Go to lobby"'s own function called (startMatchMaking_VSC,
+ *      0x104ba40, EU 0x10 lower: manager +0x33, party to state 2; the party registers, searches and joins).
+ * Each step and the manager's/party's state are logged; 60 s at most. */
+enum { DIRECT_OFF, DIRECT_LEAVE, DIRECT_LOBBY, DIRECT_MENU, DIRECT_SEARCH };
+static int direct_phase, direct_mode, direct_quit_sent, direct_load_sent;
+static uint64_t direct_room, direct_until, direct_next_log, direct_lobby_at, online_root_seen_ms;
+static void (ABI *native_start_matchmaking)(void);       /* startMatchMaking_VSC */
+static void (ABI *native_load_level)(const char *, void *); /* the zone loaded by name (0x1043dd0) */
+int runtime_online_mode_quit_race(void);                  /* runtime_online_mode.c */
+const char *rr_current_level(void);                       /* runtime_replay.c */
+
+void runtime_public_itemless_ranked_direct(int mode, uint64_t room) {
+    direct_mode = mode & 1;
+    direct_room = room;
+    direct_phase = DIRECT_LEAVE;
+    direct_quit_sent = direct_load_sent = 0;
+    direct_lobby_at = 0;
+    direct_until = check_clock() + 60000;
+    direct_next_log = 0;
+    printf("Ranked direct: into Ranked %s, room %llu (load %s, start %s)" "\n", direct_mode ? "Itemless" : "Normal",
+           (unsigned long long)room, native_load_level ? "found" : "missing", native_start_matchmaking ? "found" : "missing");
+}
+
+static void ranked_direct_stop(const char *why) {
+    printf("Ranked direct: %s" "\n", why);
+    direct_phase = DIRECT_OFF;
+}
+
+static void ranked_direct_watch(void) {
+    if (direct_phase == DIRECT_OFF) return;
+    const uint64_t now = check_clock();
+    if (runtime_public_match_active() && ranked_selected) { ranked_direct_stop("the Ranked search started"); return; }
+    if (now > direct_until) {
+        ranked_direct_stop("not in within 60 s");
+        notice("Could not enter the Ranked room. Open Online > Ranked to join it.");
+        return;
+    }
+    const char *level = rr_current_level();
+    const int lobby = level && strstr(level, "octane_onlinelobby") != NULL;
+    const int menu = level && strstr(level, "octane_startscreen") != NULL;
+    if (now >= direct_next_log) {
+        direct_next_log = now + 2000;
+        unsigned char *manager = match_session_manager ? *match_session_manager : NULL;
+        unsigned char *party = party_manager ? *party_manager : NULL;
+        printf("Ranked direct: step %d level %s race %d private %d manager +28=%p +30=%d party+54=%d" "\n", direct_phase,
+               level ? level : "-", runtime_replay_race_active(), runtime_online_mode_in_private(),
+               manager ? *(void **)(manager + 0x28) : NULL, manager ? manager[0x30] : -1, party ? *(int *)(party + 0x54) : -1);
+    }
+    switch (direct_phase) {
+    case DIRECT_LEAVE:
+        if (runtime_replay_race_active()) {
+            if (!direct_quit_sent) {
+                direct_quit_sent = 1;
+                printf("Ranked direct: quitting the race (%d)" "\n", runtime_online_mode_quit_race());
+            }
+            return;
+        }
+        direct_phase = DIRECT_LOBBY;
+        /* fall through */
+    case DIRECT_LOBBY:
+        if (lobby) {
+            direct_phase = DIRECT_MENU;
+            direct_lobby_at = now;
+            return;
+        }
+        if (menu && !direct_load_sent && native_load_level) {
+            direct_load_sent = 1;
+            puts("Ranked direct: loading the online lobby");
+            native_load_level("Octane/Octane_OnlineLobby/Octane_OnlineLobby", NULL);
+        }
+        return;
+    case DIRECT_MENU:
+        if (runtime_online_mode_in_private()) return;   /* a private room: its player leaves it first (for now) */
+        /* the online menu on screen (its root took the focus since we got here, or it was there already) */
+        if (!online_root_seen_ms || now - direct_lobby_at < 1500 ||
+            (online_root_seen_ms < direct_lobby_at && now - direct_lobby_at < 6000))
+            return;
+        ranked_request_apply(direct_mode, direct_room, now, "the background search (direct)");
+        __atomic_store_n(&ranked_request_notice, 0, __ATOMIC_SEQ_CST);
+        selected = direct_mode == 1;
+        ranked_selected = 1;
+        direct_phase = DIRECT_SEARCH;
+        printf("Ranked direct: the online menu is up: Go to lobby (startMatchMaking_VSC)" "\n");
+        if (native_start_matchmaking) native_start_matchmaking();
+        return;
+    default:
+        return;
+    }
+}
+
 void runtime_public_itemless_poll_ranked_request(void) {
     static uint64_t next_check;
     const uint64_t now = check_clock();
     runtime_ranked_queue_tick();
+    ranked_direct_watch();
     const int queue_want = __atomic_exchange_n(&queue_request, -1, __ATOMIC_SEQ_CST);
     if (queue_want == 2 && runtime_ranked_queue_state()) {
         runtime_ranked_queue_leave("cancelled from the menu");
@@ -2893,6 +2993,7 @@ static void native_return_focus(void *node, int ancestors) {
                 return;
             }
             if (!name || strcmp(name, "Scripts.Graph.Octane_Lobby_Main_Root")) continue;
+            online_root_seen_ms = check_clock();   /* the online menu on screen (ranked_direct_watch) */
             __atomic_store_n(&private_lobby_open,0,__ATOMIC_SEQ_CST);
             if (!ancestors && !__atomic_load_n(&menu_party_returned,__ATOMIC_SEQ_CST)) {
                 runtime_public_itemless_menu_return();
@@ -3080,7 +3181,7 @@ static void ABI placeable_event(void *self, void *event) {
                     arm_private_room();
                     __atomic_store_n(&private_lobby_open,1,__ATOMIC_SEQ_CST);
                 }
-                if (confirm && ranked_selected && background_choice && !private_room && name &&
+                if (confirm && ranked_selected && background_choice && runtime_ranked_queue_available() && !private_room && name &&
                     !strcmp(name, "Scripts.Graph.Octane_Lobby_ModeSelect_GoToLobbyButton")) {
                     /* the background search's mode: into the queue, no search; Back returns to the menu */
                     if (!ranked_entry_allowed() || !ranked_account_allowed()) return;
@@ -4121,6 +4222,15 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
     native_close_party_lobby=(void (ABI *)(int))(image+0xa5d550);
     native_stop_matchmaking=stop_search_keep_party;
     native_party_return=(void (ABI *)(void *))(image+0xaa06a0);
+    {   /* startMatchMaking_VSC (the background search's direct entry): push rbp; mov rbp,rsp; call; test al,al */
+        const unsigned char *node = image + (0x104ba40 - shift);
+        if (!memcmp(node, "\x55\x48\x89\xe5\xe8", 5) && node[9] == 0x84 && node[10] == 0xc0)
+            native_start_matchmaking = (void (ABI *)(void))node;
+        /* the level load (0x1043dd0): push rbp; mov rbp,rsp; push rbx; push rax; mov rax,rdi */
+        const unsigned char *load = image + (0x1043dd0 - shift);
+        if (!memcmp(load, "\x55\x48\x89\xe5\x53\x50\x48\x89\xf8", 9))
+            native_load_level = (void (ABI *)(const char *, void *))load;
+    }
     native_return_to_lobby=(void (ABI *)(void))(image+0xa9cbe0);
     native_notice=(Notice)(image+0xa548e0);
     if (native_bind_race_connection &&
