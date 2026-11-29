@@ -401,6 +401,9 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.6](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.6): hotfix: Neo Bowser
+  City loads on the European game; Elimination cuts on time before the first lap; the native renderer's
+  first shader build survives an antivirus or OneDrive holding its folder.
 - [v0.9.5](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.5): new track Neo Bowser
   City (downloaded on the first start); clans on the website, their tag in front of names in the game
   (idea by venvs, #285); Elimination private mode; Pack Tacho drift bar; Neo Bowser City crashes
