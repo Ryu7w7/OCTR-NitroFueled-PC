@@ -99,11 +99,14 @@ def steam():
         (grid / f"{appid}_icon.jpg").unlink(missing_ok=True)
         if artwork is None:
             continue
-        for name, suffix in [("portada.png", "p.png"), ("fondo.png", "_hero.png"), ("logo.png", "_logo.png"),
-                             ("portada_ancha.png", ".png")]:
-            image = artwork / name
-            if image.is_file():
-                shutil.copyfile(image, grid / f"{appid}{suffix}")
+        for name, suffix in [("portada", "p"), ("fondo", "_hero"), ("logo", "_logo"), ("portada_ancha", "")]:
+            for extension in (".jpg", ".png"):
+                image = artwork / (name + extension)
+                if image.is_file():
+                    shutil.copyfile(image, grid / f"{appid}{suffix}{extension}")
+                    other = ".png" if extension == ".jpg" else ".jpg"
+                    (grid / f"{appid}{suffix}{other}").unlink(missing_ok=True)
+                    break
     return {"ok": True, "message": "Added to Steam. Restart Steam to see the shortcut."}
 
 

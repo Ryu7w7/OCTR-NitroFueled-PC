@@ -3471,6 +3471,7 @@ void AspectRatioSettings() {
 /// Player 1's controller, the buttons the game shows, and split screen (Gamepad page).
 void ControllerSettings() {
     App& a = g_app;
+    const char* refresh_label = T("Buscar mandos", "Refresh");
     {
         std::scoped_lock lock{a.mutex};
         const std::string current = a.launcher.Get("gamepad");
@@ -3482,8 +3483,11 @@ void ControllerSettings() {
                 listed = true;
             }
         if (!listed) preview = a.launcher.Get("gamepad_name", current) + T(" (no conectado)", " (not connected)");
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22.0f);
-        if (ImGui::BeginCombo(FormLabel(T("Mando", "Controller")), preview.c_str())) {
+        const char* label = FormLabel(T("Mando", "Controller"));
+        const float available = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x -
+                                LauncherUI::Table::ButtonWidth(refresh_label);
+        ImGui::SetNextItemWidth(std::max(1.0f, std::min(FormControlWidth(), available)));
+        if (ImGui::BeginCombo(label, preview.c_str())) {
             if (ImGui::Selectable(T("El primero conectado", "First connected"), current.empty())) {
                 a.launcher.Set("gamepad", "");
                 a.launcher.Set("gamepad_name", "");
@@ -3503,7 +3507,7 @@ void ControllerSettings() {
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(!a.probe_done && a.probe.joinable());
-    if (ImGui::Button(T("Buscar mandos", "Refresh"))) {
+    if (ImGui::Button(refresh_label)) {
         if (a.probe.joinable()) a.probe.join();
         StartProbe();
     }
@@ -6495,7 +6499,7 @@ void KeyboardTab() {    App& a = g_app;
         ImGui::TableSetupColumn(T("Acción", "Action"), ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableSetupColumn(T("Teclas", "Keys"), ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, RowButtonsWidth());
-        ImGui::TableHeadersRow();
+        table.Headers();
         for (int i = 0; i < int(std::size(kKeyInputs)); ++i) {
             const KeyInput& in = kKeyInputs[i];
             const std::string key = std::string("key.") + in.id;
@@ -6552,8 +6556,8 @@ void KeyboardTab() {    App& a = g_app;
         SaveGameIni();
     }
     ImGui::EndDisabled();
-    ImGui::TextColored(kGrey, "%s", T("Gris: tecla original. Las teclas van por su posición en el teclado.",
-                                      "Grey: default key. Keys go by their place on the keyboard."));
+    FormNote(T("Gris: tecla original. Las teclas van por su posición en el teclado.",
+               "Grey: default key. Keys go by their place on the keyboard."));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7288,7 +7292,9 @@ void GamepadTab() {
         const PadInput& in = kPadInputs[capturing];
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Border, kYellow);
-        ImGui::BeginChild("pad_assign_box", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+        // Measure the chooser even when it starts below the viewport.
+        ImGui::BeginChild("pad_assign_box", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                         ImGuiChildFlags_AlwaysAutoResize | ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(kYellow, "%s: %s", T("ASIGNAR BOTÓN PARA", "ASSIGN BUTTON FOR"), T(in.es, in.en));
         ImGui::TextColored(kGrey, "%s", T("Presiona cualquier botón o gatillo en tu mando, o haz clic en uno de abajo:",
@@ -7300,7 +7306,8 @@ void GamepadTab() {
         auto AddBtn = [&](const char* id, const char* label) {
             const float next_right = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x +
                                      ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
-            if (have_button && next_right <= ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x)
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            if (have_button && next_right <= right)
                 ImGui::SameLine();
             have_button = true;
             if (ImGui::Button(label)) {
@@ -7341,7 +7348,7 @@ void GamepadTab() {
         ImGui::TableSetupColumn(T("Acción", "Action"), ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableSetupColumn(T("Botón asignado", "Assigned button"), ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, RowButtonsWidth());
-        ImGui::TableHeadersRow();
+        table.Headers();
 
         for (int i = 0; i < int(std::size(kPadInputs)); ++i) {
             const PadInput& in = kPadInputs[i];
@@ -8832,9 +8839,13 @@ void Frame() {
     ImGui::PushStyleColor(ImGuiCol_TextLink, ImVec4(0.55f, 0.88f, 1.0f, 1.0f));
     if (ImGui::TextLink(T("Web oficial", "Official site"))) OpenInShell(fs::path(Widen(kSiteUrl)));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kSiteUrl);
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::TextColored(ImVec4(0.77f, 0.91f, 1.0f, 0.5f), "•");
-    ImGui::SameLine(0.0f, 6.0f);
+    const float links_right = ImGui::GetItemRectMax().x + 12.0f + ImGui::CalcTextSize("•").x +
+                              ImGui::CalcTextSize("GitHub").x;
+    if (links_right <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) {
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::TextColored(ImVec4(0.77f, 0.91f, 1.0f, 0.5f), "•");
+        ImGui::SameLine(0.0f, 6.0f);
+    }
     if (ImGui::TextLink("GitHub")) OpenInShell(fs::path(Widen(kPortRepoUrl)));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kPortRepoUrl);
     ImGui::PopStyleColor();

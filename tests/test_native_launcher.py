@@ -96,6 +96,10 @@ class NativeLauncherTests(unittest.TestCase):
             path = root / "steam/config/shortcuts.vdf"
             old = steam_shortcuts.make_entry("/old/SacredFire.AppImage", "/old")
             steam_shortcuts.add_shortcut(path, old)
+            grid = path.parent / "grid"
+            grid.mkdir()
+            stale_hero = grid / f'{old["appid"] & 0xffffffff}_hero.png'
+            stale_hero.write_bytes(b"old artwork")
             with mock.patch.dict(os.environ, {"XDG_DATA_HOME": str(root / "data")}), \
                  mock.patch.object(steam_shortcuts, "steam_running", return_value=False), \
                  mock.patch.object(steam_shortcuts, "shortcut_files", return_value=[path]), \
@@ -107,8 +111,11 @@ class NativeLauncherTests(unittest.TestCase):
             self.assertTrue(Path(saved["icon"]).is_file())
             self.assertEqual(Path(saved["icon"]).read_bytes(),
                              (ROOT / "launcher/io.github.sacredfire.Launcher.png").read_bytes())
-            for suffix in ("p.png", "_hero.png", "_logo.png", ".png", "_icon.png"):
+            for suffix in ("p.png", "_hero.jpg", "_logo.png", ".png", "_icon.png"):
                 self.assertTrue((path.parent / "grid" / f'{old["appid"] & 0xffffffff}{suffix}').is_file())
+            self.assertEqual((grid / f'{old["appid"] & 0xffffffff}_hero.jpg').read_bytes(),
+                             (ROOT / "packaging/windows/steamgrid/fondo.jpg").read_bytes())
+            self.assertFalse(stale_hero.exists())
 
     def test_desktop_icon_survives_appimage_unmount(self):
         import steam_shortcuts
