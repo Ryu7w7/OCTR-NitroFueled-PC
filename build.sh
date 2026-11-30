@@ -135,6 +135,8 @@ if [[ ${1:-} == --test ]]; then
     out/ai-catchup-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror tests/test_tt_reference.c -lm -o out/tt-reference-test
     out/tt-reference-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc tests/test_hud_skin.c -Wl,--gc-sections -o out/hud-skin-test
+    out/hud-skin-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_itemless.c -o out/itemless-test
     out/itemless-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_public_itemless.c src/runtime_party_server.c -o out/public-itemless-test

@@ -14,6 +14,7 @@ ENTRY = 'loosedata/systemdata.igz'
 MATERIAL_ENTRY = 'materialinstances/ui/racerportraits_materials.igz'
 MATERIAL_DIR = 'materialinstances/ui/skinsportraitmaterials/'
 MATERIAL_NAMESPACE = 'RacerPortraits_materials'
+PAIR_PREFIX = 'SkinPortraitPair_'
 OVERRIDES = {
     'Crash_Blue': 'Skin_Crash_BlueHyena',
     'KomodoJoe_Yellow': 'Skin_KomodoJoe_Default',
@@ -108,11 +109,11 @@ def apply(blob, portraits):
             continue
         drivers.append((base, data))
     changed = 0
-    for suffix, (_namespace, hud, _minimap) in sorted(portraits.items()):
+    for suffix, (_namespace, _hud, _minimap) in sorted(portraits.items()):
         skin = choose_skin(system, suffix, roots, drivers)
         if skin is None:
             continue
-        portrait_handle = system.handle_of(hud, MATERIAL_NAMESPACE, True)
+        portrait_handle = system.handle_of(PAIR_PREFIX + suffix, MATERIAL_NAMESPACE, True)
         modified = system.u32(skin + 0x78) != portrait_handle
         if modified:
             system.set_u32(skin + 0x78, portrait_handle)
@@ -127,6 +128,7 @@ def merge_materials(blob, portraits):
     root, names, existing = target.roots()
     objects = dict(existing)
     added = []
+    material_count = 0
     for suffix, (_namespace, hud, minimap, source_blob) in sorted(portraits.items()):
         source = File(source_blob)
         source_roots = dict(source.roots()[2])
@@ -136,10 +138,26 @@ def merge_materials(blob, portraits):
             if name not in objects:
                 objects[name] = copier.object(source_roots[name])
                 added.append((name, objects[name]))
+                material_count += 1
             materials.append(objects[name])
+        pair_name = PAIR_PREFIX + suffix
+        if pair_name not in objects:
+            pair = target.append(bytes(target.data[root:root + 0x28]))
+            target.add_site('RVTB', pair)
+            items = target.append(bytes(16))
+            for i, material in enumerate(materials):
+                target.set_u64(items + 8 * i, material)
+                target.add_site('ROFS', items + 8 * i)
+            target.set_u32(pair + 0x0c, 2)
+            target.set_u32(pair + 0x10, 2)
+            target.set_u64(pair + 0x18, (target.u64(pair + 0x18) & ~0xFFFFFFFF) | 16)
+            target.set_u64(pair + 0x20, items)
+            target.add_site('ROFS', pair + 0x20)
+            objects[pair_name] = pair
+            added.append((pair_name, pair))
     target.grow(root, [obj for _, obj in added])
     target.grow(names, [name for name, _ in added], 16)
-    return target.build(), len(added)
+    return target.build(), material_count
 
 
 def prepare(game, out, base, log=print):

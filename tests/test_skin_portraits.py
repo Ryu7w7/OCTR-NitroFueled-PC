@@ -35,7 +35,8 @@ class SkinPortraitTests(unittest.TestCase):
         handles = [system.handle(system.u32(skin + 0x78)) for skin in system.typed
                    if system.typed[skin] == 'CDriverSkinData' and skin + 0x78 in system.sites['RHND']]
         self.assertEqual(len(handles), len(portraits))
-        self.assertIn(('RacerHud_Pura_Musketeer', skin_portraits.MATERIAL_NAMESPACE), handles)
+        self.assertIn((skin_portraits.PAIR_PREFIX + 'Pura_Musketeer',
+                       skin_portraits.MATERIAL_NAMESPACE), handles)
         self.assertTrue(all(system.u32(skin + 0x70) == value for skin, value in base_handles.items()))
         merged, material_count = skin_portraits.merge_materials(original_materials, sources)
         self.assertEqual(material_count, len(portraits) * 2)
@@ -43,3 +44,7 @@ class SkinPortraitTests(unittest.TestCase):
         roots = dict(material.roots()[2])
         self.assertIn('RacerHud_Pura_Musketeer', roots)
         self.assertIn('Minimap_Pura_Musketeer', roots)
+        pair = roots[skin_portraits.PAIR_PREFIX + 'Pura_Musketeer']
+        self.assertEqual(material.typed[pair], 'igObjectList')
+        self.assertEqual(material.items(pair), [roots['RacerHud_Pura_Musketeer'],
+                                                roots['Minimap_Pura_Musketeer']])
