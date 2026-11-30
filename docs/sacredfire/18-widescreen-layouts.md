@@ -31,8 +31,13 @@ and the boost gauge. Choosing one turns that ultrawide off, since the layout set
   the same bytes for all 24 variants (checked against the data's SHA-256).
 - **Render settings**: scripts/patches.py and the render path read `out/widescreen/bbport.ini`,
   the player's settings with the ones the layouts were made for: render_res 1080 plus
-  `layout_internal` (the variant's height), no FSR or DLSS (`BB_TEMPORAL=off`), ultrawide off.
+  `layout_internal` (the variant's height), no FSR (`BB_TEMPORAL=off`), ultrawide off.
   The player's bbport.ini, saves and shader cache are the usual ones.
+- **DLSS (experimental)**: with `temporal=dlss` the layout keeps `BB_TEMPORAL=dlss`. The scene
+  is 16:9 and the display wider, so `CtrFsr3::Upscale` sets its output to the scene's shape at
+  the display height (vk_ctr_fsr3.cpp) instead of refusing the frame; the display pass stretches
+  that output as it stretches the scene. When render_res is the display height (1440 at
+  3440x1440) the input and output sizes match: DLAA (`DLSS: 2560x1440 -> 2560x1440, quality 0`).
 - **Scene size**: the variant's lines set the display buffers (for example 5160x2160), but the
   game sizes its 3D targets as 1920x1080 times the render-scale getter (0x13e2eb0 in the 6.72+
   build), which returns 1.0 on the base PS4 path. At internal 1080 the scene is therefore
