@@ -27,24 +27,22 @@ class SkinPortraitTests(unittest.TestCase):
         sources = skin_portraits.portrait_files(GAME)
         portraits = {suffix: values[:3] for suffix, values in sources.items()}
         before = File(original)
-        base_handles = {skin: before.u32(skin + 0x70) for skin in before.typed
-                        if before.typed[skin] == 'CDriverSkinData'}
+        skins = [skin for skin in before.typed if before.typed[skin] == 'CDriverSkinData']
+        self.assertTrue(all(before.u64(skin + offset) == 0
+                            for skin in skins for offset in (0x70, 0x78)))
         patched, count = skin_portraits.apply(original, portraits)
         self.assertEqual(count, len(portraits))
         system = File(patched)
-        handles = [system.handle(system.u32(skin + 0x78)) for skin in system.typed
-                   if system.typed[skin] == 'CDriverSkinData' and skin + 0x78 in system.sites['RHND']]
-        self.assertEqual(len(handles), len(portraits))
-        self.assertIn((skin_portraits.PAIR_PREFIX + 'Pura_Musketeer',
-                       skin_portraits.MATERIAL_NAMESPACE), handles)
-        self.assertTrue(all(system.u32(skin + 0x70) == value for skin, value in base_handles.items()))
+        handles = {offset: [system.handle(system.u32(skin + offset)) for skin in system.typed
+                            if system.typed[skin] == 'CDriverSkinData'
+                            and skin + offset in system.sites['RHND']]
+                   for offset in (0x70, 0x78)}
+        self.assertTrue(all(len(values) == len(portraits) for values in handles.values()))
+        self.assertIn(('RacerHud_Pura_Musketeer', skin_portraits.MATERIAL_NAMESPACE), handles[0x78])
+        self.assertIn(('Minimap_Pura_Musketeer', skin_portraits.MATERIAL_NAMESPACE), handles[0x70])
         merged, material_count = skin_portraits.merge_materials(original_materials, sources)
         self.assertEqual(material_count, len(portraits) * 2)
         material = File(merged)
         roots = dict(material.roots()[2])
         self.assertIn('RacerHud_Pura_Musketeer', roots)
         self.assertIn('Minimap_Pura_Musketeer', roots)
-        pair = roots[skin_portraits.PAIR_PREFIX + 'Pura_Musketeer']
-        self.assertEqual(material.typed[pair], 'igObjectList')
-        self.assertEqual(material.items(pair), [roots['RacerHud_Pura_Musketeer'],
-                                                roots['Minimap_Pura_Musketeer']])

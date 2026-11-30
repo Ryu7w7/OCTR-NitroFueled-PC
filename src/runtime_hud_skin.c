@@ -1,6 +1,6 @@
 /* Skin-specific race and Time Trial portraits (issue #203).
  *
- * scripts/skin_portraits.py puts an optional RacerHud/Minimap pair handle in
+ * scripts/skin_portraits.py puts optional RacerHud/Minimap handles in
  * CDriverSkinData. Native UI binders then use the active skin's matching
  * material; racers and local scores without one keep native behavior.
  * SPDX-License-Identifier: GPL-2.0-or-later */
@@ -71,14 +71,13 @@ static void racer_look(void *racer, const char **driver, void **outfit) {
 }
 
 static void *look_portrait(const char *driver, void *outfit, int index) {
+    if (index < 0 || index > 1) return NULL;
     void *data = driver ? rr_game_data(RR_DRIVERS, driver) : NULL;
     void *skins = data ? RR_AT(data, 0x98, void *) : NULL;
     for (int i = 0; outfit && i < rr_count(skins); ++i) {
         void *skin = rr_item(skins, i);
-        if (skin && RR_AT(skin, 0x68, void *) == outfit) {
-            void *pair = rr_handle_object(&RR_AT(skin, 0x78, void *));
-            return index >= 0 && index < rr_count(pair) ? rr_item(pair, index) : NULL;
-        }
+        if (skin && RR_AT(skin, 0x68, void *) == outfit)
+            return rr_handle_object(&RR_AT(skin, index ? 0x70 : 0x78, void *));
     }
     return NULL;
 }
