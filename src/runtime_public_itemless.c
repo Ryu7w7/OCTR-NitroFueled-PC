@@ -128,6 +128,8 @@ static char *copy_text(const char *s, unsigned n) {
 }
 static uint64_t race_handoff_departed_pid;
 static int handoff_host_lost;   /* the race connection is held after a host loss; the next bind is a handoff */
+static uint64_t handoff_sync_until;
+static int handoff_sync_role;
 static int confirmed_itemless, confirmed_ranked;
 static uint64_t request_nonce, registration_nonce, confirmed_room;
 static unsigned char *room_owner;
@@ -278,6 +280,8 @@ static void reset_locked(void) {
     host_attempt_until = 0;
     race_handoff_departed_pid = 0;
     handoff_host_lost = 0;
+    handoff_sync_until = 0;
+    handoff_sync_role = 0;
     prepare_requeue_host = 0;
     free(pending_lobby_create);
     pending_lobby_create = NULL;
@@ -1129,8 +1133,8 @@ static int ABI remove_race_player(void *manager,void *player) {
  *   guest_sync  a guest's first sync to the new host: 0 everything, 1 not its stale copy of the new host's
  *               kart (given to it), 2 also not the other karts it does not drive, 3 those given to it too
  *               (the new host relays them: without an owner they stayed still on every guest)
- *   host_sync   the new host's first sync to a guest: 0 everything, 1 not its owner-less copies of racing
- *               players' karts (handoff3 froze everyone with guest_sync 1, when those karts had no owner on
+ *   host_sync   the new host's syncs to surviving guests: 0 everything, 1 not owner-less racing-player karts
+ *               or the target guest's own kart (handoff3 froze everyone with guest_sync 1, when those karts had no owner on
  *               the guests either; with guest_sync 3 they are the new host's there. 1 since 27/11: the new host's
  *               stale copy of TachoGHC's kart reached him before his own sync reached the host, took his kart
  *               from him and threw it 9000 units back)
@@ -1237,7 +1241,7 @@ static unsigned char *racer_of_entity(void *entity, unsigned char **player_out) 
  * record +0x48 -> peer +0x10 -> net peer +0x10 key), its laps, place and how far it moved. Also the
  * replication manager's records by owner, every peer added, and each kart record of a new peer's sync.
  * Replication manager (0x432710): +0x28 record count, +0x38 records; record: +0x10 object (+0x18 entity),
- * +0x48 owner (0: none / this game). Before a host loss, one snapshot every 15 s of a matchmaking race. */
+ * +0x48 owner (0: none, manager: this game, peer: that peer). Before a host loss, one snapshot every 15 s. */
 static void *diag_manager;            /* the replication manager the last peer was added to */
 static uint64_t diag_start, diag_until, diag_next, diag_baseline_next;
 static int diag_phase;                /* 0 none, 1 host lost (no new host yet), 2 bound */
@@ -1268,6 +1272,7 @@ static const char *diag_name_of(uint64_t pid) {   /* a racer's name by pid, "" i
 
 static void diag_owner_text(void *owner, char *out, size_t cap) {
     if (!owner) { snprintf(out,cap,"none"); return; }
+    if (owner==diag_manager) { snprintf(out,cap,"this game"); return; }
     const uint64_t key=diag_key(owner);
     const char *name=diag_name_of(key);
     snprintf(out,cap,"peer %p key %" PRIx64 "%s%s",owner,key,*name ? " = " : "",name);
@@ -1300,18 +1305,19 @@ static void diag_records_by_owner(char *out, size_t cap) {
     void **records=ptr(m,0x38);
     if (count<0 || count>4096 || !records || !runtime_host_readable(records,(size_t)count*8)) return;
     void *owners[8]={0};
-    int counts[8]={0}, owners_n=0, none=0, other=0;
+    int counts[8]={0}, owners_n=0, none=0, here=0, other=0;
     for (int i=0;i<count;++i) {
         void *rec=records[i];
         if (!rec || !runtime_host_readable(rec,0x50)) { ++other; continue; }
         void *owner=ptr(rec,0x48);
         if (!owner) { ++none; continue; }
+        if (owner==m) { ++here; continue; }
         int k=0;
         while (k<owners_n && owners[k]!=owner) ++k;
         if (k==owners_n) { if (owners_n==8) { ++other; continue; } owners[owners_n++]=owner; }
         ++counts[k];
     }
-    size_t used=(size_t)snprintf(out,cap,"%d records: %d none/here",count,none);
+    size_t used=(size_t)snprintf(out,cap,"%d records: %d none, %d here",count,none,here);
     for (int k=0;k<owners_n && used<cap;++k) {
         const uint64_t key=diag_key(owners[k]);
         const char *name=diag_name_of(key);
@@ -1462,8 +1468,8 @@ static void *sync_held_records[8];
  * for good: the new host relays them, so it is their owner). */
 static void *sync_other_records[16];
 static int sync_other_count;
-static uint64_t handoff_sync_until, sync_host_pid;
-static int handoff_sync_role, sync_sent, sync_held, sync_held_other;
+static uint64_t sync_host_pid;
+static int sync_sent, sync_held, sync_held_other;
 
 /* Test 26/11 with players (S_97, TachoGHC, new host Ryu7w7): each guest also sent the new host its stale copy
  * of the OTHER guest's kart; the new host kept the first copy it got and gave that kart to its sender, so ~2.5 s
@@ -1488,14 +1494,17 @@ static void diag_sync_record(void *peer, void *record, const char *what) {
             player ? diag_name_of(pid) : "(AI)",record,owner,entity ? (((unsigned char *)entity)[0x3b]&1) : -1,what);
 }
 static void handoff_queue_record_inner(void *peer, void *record, int sender) {
-    if (sync_manager && sync_host_level && record && !ptr(record,0x48)) {   /* the new host's sync to a guest */
+    if (sync_manager && sync_host_level && record) {   /* the new host's sync to a guest */
+        void *owner=ptr(record,0x48);
         void *object=ptr(record,0x10);
         void *entity=object ? resolve_private_target((void **)((char *)object+0x18)) : NULL;
         unsigned char *player=NULL;
         unsigned char *racer=entity ? racer_of_entity(entity,&player) : NULL;
         unsigned slot=UINT32_MAX;
         if (player) memcpy(&slot,player+0x20,sizeof slot);
-        if (racer && player && slot>7) {   /* a racing player's kart, not this PC's, not the AI's */
+        /* Receiving a full-sync record makes its sender the owner. Do not send a guest its own kart,
+         * or a kart for which the promoted host has not received an authoritative owner yet. */
+        if (racer && player && slot>7 && (!owner || owner==peer)) {
             ++sync_held_other;
             return;
         }
@@ -1540,13 +1549,17 @@ static void ABI handoff_queue_record(void *peer, void *record, int sender) {
 
 static void ABI handoff_add_peer(void *manager, void *net_peer) {
     diag_manager=manager;
+    const uint64_t now=check_clock();
+    /* A promoted host can receive surviving guests in any order or after sync_ms. The filter is safe for
+     * every later peer too, and reset_locked ends it with the matchmaking session. */
+    const int filtered=handoff_sync_until && (handoff_sync_role==1 || now<=handoff_sync_until);
     if (diag_phase || diag_baseline_next) {
         const uint64_t key=net_peer && runtime_host_readable(net_peer,0x18) ? (uint64_t)ptr(net_peer,0x10) : 0;
         fprintf(stderr,"HO diag +%" PRIu64 " ms: peer added to replication %p: net peer %p key %" PRIx64 " %s; sync %s\n",
                 diag_start ? check_clock()-diag_start : 0,manager,net_peer,key,diag_name_of(key),
-                handoff_sync_until && check_clock()<=handoff_sync_until ? "filtered (handoff)" : "native");
+                filtered ? "filtered (handoff)" : "native");
     }
-    if (!handoff_sync_until || check_clock()>handoff_sync_until) {
+    if (!filtered) {
         add_peer_original(manager,net_peer);
         return;
     }
@@ -1568,7 +1581,8 @@ static void ABI handoff_add_peer(void *manager, void *net_peer) {
             "given to the new host\n",
             handoff_sync_role==2 ? "guest" : "host",sync_sent,sync_held,sync_host_pid,sync_held_other,
             sync_peer ? sync_other_count : 0);
-    if (sync_held || sync_other_count) handoff_sync_until=0;   /* once: the host peer is in */
+    /* A guest adds one replacement host. A promoted host adds every surviving guest. */
+    if (handoff_sync_role==2 && (sync_held || sync_other_count)) handoff_sync_until=0;
     sync_guest_level=sync_host_level=0;
 }
 
