@@ -46,6 +46,11 @@ static void wrap_format(void) {
     uint16_t port;
     CHECK(tun_unwrap(out, n, &flags, &ip, &port) && flags == 1 && ip == peer && port == 3074);
     CHECK(tun_wrap(out, 10, 0, peer, 1, payload, sizeof(payload)) == 0);
+    uint8_t max_payload[2048], max_wrapped[TUN_HEADER_LEN + sizeof(max_payload)];
+    memset(max_payload, 0xA5, sizeof(max_payload));
+    n = tun_wrap(max_wrapped, sizeof(max_wrapped), 0, peer, 3074, max_payload, sizeof(max_payload));
+    CHECK(n == sizeof(max_wrapped));
+    CHECK(memcmp(max_wrapped + TUN_HEADER_LEN, max_payload, sizeof(max_payload)) == 0);
     const uint8_t nat_reply[] = {0x15, 0x02, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
     CHECK(!tun_unwrap(nat_reply, sizeof(nat_reply), &flags, &ip, &port));
 }

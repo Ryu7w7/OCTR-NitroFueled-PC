@@ -15,13 +15,12 @@
  * still had it, in seconds of its speed (the network's delay plus the game's smoothing, ~0.1 s more
  * than the round trip in tests) — and before the first hit, the round trip to the thrower (the RyuNET
  * ping, runtime_net_ping.c) plus BB_ITEM_LEAD_EXTRA ms (default 100). A missile chasing this PC's kart
- * goes toward it and stops just behind it until the hit comes. Only the drawing: the copy decides
- * nothing, and nothing goes over the network. The position the network gave is put back at the start
- * of the next frame (the pad read, runtime_replay_tick), so the game's own smoothing never sees ours.
+ * goes toward it and stops just behind it until the hit comes. This writes the shared entity transform
+ * until the start of the next frame (the pad read, runtime_replay_tick), so it stays off by default.
  *   where:  after the item's own per-frame update (CEntityUpdateMessage handlers missile 0xf28bc0,
  *           bomb 0xf1b990: their registrations are pointed here, runtime_replay.c rr_redirect_lea)
  *   items:  the entity's position is entity + 0x20 (what replays' item guide moves as well)
- * BB_ITEM_LEAD=0 turns it off; BB_ITEM_LEAD_MS=n draws them n ms ahead whatever the ping.
+ * BB_ITEM_LEAD=1 turns it on; BB_ITEM_LEAD_MS=n draws them n ms ahead whatever the ping.
  *
  * Race timing: when the race clock starts and when each racer's finish shows up on this PC, with
  * this PC's wall clock, so that two PCs' logs say whose clock started late ("Race timing:"). */
@@ -153,16 +152,16 @@ static long long wall_ms(void) {
 
 static int enabled(void) {
     if (cfg.on < 0) {
-        const char *off = getenv("BB_ITEM_LEAD"), *fixed = getenv("BB_ITEM_LEAD_MS"), *extra = getenv("BB_ITEM_LEAD_EXTRA");
+        const char *on = getenv("BB_ITEM_LEAD"), *fixed = getenv("BB_ITEM_LEAD_MS"), *extra = getenv("BB_ITEM_LEAD_EXTRA");
         const char *bombs = getenv("BB_ITEM_LEAD_BOMB");
-        cfg.on = !(off && *off == '0');
+        cfg.on = on && *on == '1';
         cfg.bombs = !(bombs && *bombs == '0');
         if (fixed && *fixed) cfg.fixed_ms = atoi(fixed);
         if (extra && *extra) cfg.extra_ms = atoi(extra);
         if (cfg.on && !cfg.bombs) puts("Item lead: bombs drawn where the network has them (BB_ITEM_LEAD_BOMB=0)");
         if (cfg.on && cfg.fixed_ms >= 0) printf("Item lead: other players' missiles and bombs drawn %d ms ahead (BB_ITEM_LEAD_MS)\n", cfg.fixed_ms);
         else if (cfg.on) printf("Item lead: other players' missiles and bombs drawn ahead by the round trip + %d ms\n", cfg.extra_ms);
-        else puts("Item lead: off (BB_ITEM_LEAD=0)");
+        else puts("Item lead: off (set BB_ITEM_LEAD=1 to enable)");
         fflush(stdout);
     }
     return cfg.on;
@@ -970,8 +969,8 @@ void runtime_item_lead_tick(int racing) {
 
 void runtime_item_lead_install(int eu) {
     (void)eu;
-    const char *off = getenv("BB_ITEM_LEAD");
-    if (off && *off == '0') return;
+    const char *on = getenv("BB_ITEM_LEAD");
+    if (!on || *on != '1') return;
     void *missile = 0, *bomb = 0;
     /* the remote copy's registration (0xf2adee) and the thrower's (0xf28493); bombs 0xf1b07c, 0xf1cf75 */
     int ok = rr_redirect_lea(0xf2adee, 0xf28bc0, (void (*)(void))missile_update, &missile);
