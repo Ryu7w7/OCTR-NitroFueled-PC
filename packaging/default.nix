@@ -161,6 +161,8 @@ pkgs.stdenv.mkDerivation {
   postFixup = ''
     # bin/sacredfire is a static program (bbport-entry.c) that clears the host's LD_PRELOAD (Steam's
     # overlay) and similar before the wrapper's own dynamic programs start.
+    # The data folder (BB_DATA_DIR) is RecompLauncher's RECOMPLAUNCHER_DATA when it starts the game
+    # (it keeps that folder with the game), otherwise ~/.local/share/sacredfire.
     mkdir -p $out/libexec
     gcc -O2 -Wall -Werror -static -L${pkgs.glibc.static}/lib -DTARGET="\"$out/libexec/sacredfire\"" \
       ${./bbport-entry.c} -o $out/bin/sacredfire
@@ -172,7 +174,7 @@ pkgs.stdenv.mkDerivation {
       --set BB_BUNDLED_VK_DRIVER_FILES ${icds} \
       --prefix PATH : ${lib.makeBinPath [ pkgs.glib pkgs.fontconfig pkgs.bash pkgs.coreutils pkgs.util-linux pkgs.procps
                                           pkgs.gawk pkgs.gnused pkgs.gnugrep ]} \
-      --run 'export BB_DATA_DIR=''${BB_DATA_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/sacredfire}; mkdir -p "$BB_DATA_DIR"'
+      --run 'export BB_DATA_DIR=''${BB_DATA_DIR:-''${RECOMPLAUNCHER_DATA:-''${XDG_DATA_HOME:-$HOME/.local/share}/sacredfire}}; mkdir -p "$BB_DATA_DIR"'
     # The game alone, without the launcher (settings from the data directory's bbport.ini).
     makeShellWrapper ${pkgs.python3}/bin/python3 $out/bin/sacredfire-game \
       ${common}      --add-flags "$out/share/sacredfire/launcher/bbport_vulkan.py ${pkgs.bash}/bin/bash $out/share/sacredfire/run.sh" \
@@ -181,7 +183,7 @@ pkgs.stdenv.mkDerivation {
       --set BB_DXC ${pkgs.directx-shader-compiler}/bin/dxc \
       --set BB_BUNDLED_VK_DRIVER_FILES ${icds} \
       --prefix PATH : ${lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.procps ]} \
-      --run 'export BB_DATA_DIR=''${BB_DATA_DIR:-''${XDG_DATA_HOME:-$HOME/.local/share}/sacredfire}; mkdir -p "$BB_DATA_DIR"'
+      --run 'export BB_DATA_DIR=''${BB_DATA_DIR:-''${RECOMPLAUNCHER_DATA:-''${XDG_DATA_HOME:-$HOME/.local/share}/sacredfire}}; mkdir -p "$BB_DATA_DIR"'
   '';
   meta.mainProgram = "sacredfire";
 }
