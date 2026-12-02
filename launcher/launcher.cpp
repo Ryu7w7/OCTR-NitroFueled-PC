@@ -1447,11 +1447,6 @@ int PrepareMerge(const fs::path& base, const fs::path& update, const fs::path& o
                                  : std::string(usage));
         return 2;
     }
-    const std::string sources = PathText(fs::absolute(base)) + "\n" + PathText(fs::absolute(update)) + "\n";
-    if (merged && ReadText(marker) == sources) {
-        WriteStdout("progress 1 Already merged");
-        return 0;
-    }
     if (Analyze(base).kind != Kind::Base) {
         WriteStdout(PathText(base) + " is not the base game (CUSA13795 or CUSA14876). Pick the folder with its eboot.bin.");
         return 2;
@@ -1468,6 +1463,18 @@ int PrepareMerge(const fs::path& base, const fs::path& update, const fs::path& o
             return 1;
         }
         files.insert(files.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+    }
+    // The two folders, then each file's size, time and place: a copy changed since is merged
+    // again (an older .merged-from has the folders only).
+    std::string sources = PathText(fs::absolute(base)) + "\n" + PathText(fs::absolute(update)) + "\n";
+    for (const auto& [from, to] : files) {
+        std::error_code e2;
+        sources += std::to_string(fs::file_size(from, e2)) + " " +
+                   std::to_string(fs::last_write_time(from, e2).time_since_epoch().count()) + " " + PathText(to) + "\n";
+    }
+    if (merged && ReadText(marker) == sources) {
+        WriteStdout("progress 1 Already merged");
+        return 0;
     }
     fs::remove(marker, ec);  // a merge cut short never looks finished
     size_t copied = 0;
