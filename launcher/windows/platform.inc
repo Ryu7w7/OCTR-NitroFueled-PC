@@ -1070,9 +1070,15 @@ void ReleaseGameProcess() {
     if (g_app.job_object) CloseHandle(g_app.job_object);
     g_app.job_object = nullptr;
 }
-fs::path DataRoot(const fs::path& root) { return root; }
+// The portable folder, or RecompLauncher's data folder for this game when it starts it.
+fs::path DataRoot(const fs::path& root) {
+    const auto data = Env("RECOMPLAUNCHER_DATA");
+    return data.empty() ? root : TextPath(data);
+}
 void PrepareData() {}
-void SetPlatformGameEnv() {}
+void SetPlatformGameEnv() {
+    if (g_app.data != g_app.root) SetEnv(L"BB_DATA_DIR", PathText(g_app.data));  // run.py's data folder
+}
 void BeginGameEnv() {}
 std::vector<fs::path> PlatformFonts() {
     wchar_t fonts[MAX_PATH];
