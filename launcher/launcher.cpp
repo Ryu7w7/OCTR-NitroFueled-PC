@@ -1420,11 +1420,14 @@ void WriteStdout(const std::string& line) {
 /// --prepare --base <folder> --update <folder> --out <folder>: the Play tab's merge without a
 /// window, for a program that sets the game up (RecompLauncher). It prints "progress 0.4 text"
 /// lines and exits with 0 when the merged folder is ready. A finished merge of the same two
-/// folders is not done again (each new release runs it again; across drives it copies 10+ GB).
+/// folders is not done again (each new release runs it again; across drives it copies 10+ GB),
+/// and without --base a finished merge is kept as it is: RecompLauncher leaves the player's copy
+/// out once it's set up (keeps_copy), since they may have deleted their dumps.
 fs::path DataRoot(const fs::path& root);
 int PrepareMerge(const fs::path& base, const fs::path& update, const fs::path& out) {
-    if (base.empty() || update.empty() || out.empty()) {
-        WriteStdout("Usage: --prepare --base <base game folder> --update <update folder> --out <new folder>");
+    const char* usage = "Usage: --prepare --base <base game folder> --update <update folder> --out <new folder>";
+    if (out.empty()) {
+        WriteStdout(usage);
         return 2;
     }
     // The settings file a first start makes: the program that runs this writes its settings into
@@ -1433,9 +1436,19 @@ int PrepareMerge(const fs::path& base, const fs::path& update, const fs::path& o
     g_app.data = DataRoot(g_app.root);
     CopyDefaultSettings();
     const fs::path marker = out / L".merged-from";
-    const std::string sources = PathText(fs::absolute(base)) + "\n" + PathText(fs::absolute(update)) + "\n";
     std::error_code ec;
-    if (Analyze(out).kind == Kind::Complete && fs::is_regular_file(marker, ec) && ReadText(marker) == sources) {
+    const bool merged = Analyze(out).kind == Kind::Complete && fs::is_regular_file(marker, ec);
+    if (merged && base.empty()) {
+        WriteStdout("progress 1 Already merged");
+        return 0;
+    }
+    if (base.empty() || update.empty()) {
+        WriteStdout(base.empty() ? "No finished merge in " + PathText(out) + ": pick the base game and its 1.21 update again."
+                                 : std::string(usage));
+        return 2;
+    }
+    const std::string sources = PathText(fs::absolute(base)) + "\n" + PathText(fs::absolute(update)) + "\n";
+    if (merged && ReadText(marker) == sources) {
         WriteStdout("progress 1 Already merged");
         return 0;
     }
