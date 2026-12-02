@@ -5,7 +5,7 @@
   "repo": "Ryu7w7/OCTR-NitroFueled-PC",
   "inputs": [
     {
-      "id": "base",
+      "id": "game",
       "label": "Your dump of the base game: the folder with eboot.bin (CUSA13795 for the Americas edition, CUSA14876 for the European one), or a PS4 PKG Tool folder with Image0 and Sc0.",
       "role": "game",
       "formats": [{ "type": "folder" }]
@@ -19,9 +19,10 @@
   ],
   "prepare": {
     "program": ["Crash™ Team Racing Nitro-Fueled.exe", "CTR-NitroFueled-PC.exe", "SacredFire-x86_64.AppImage"],
-    "args": ["--prepare", "--base", "{input:base}", "--update", "{input:update}", "--out", "{install}/CUSA13795-1.21"],
+    "args": ["--prepare", "--base={input:game}", "--update={input:update}", "--out", "{install}/CUSA13795-1.21"],
     "label": "Merging the game and its update",
-    "done": ["{install}/CUSA13795-1.21/.merged-from"]
+    "done": ["{install}/CUSA13795-1.21/.merged-from"],
+    "keeps_copy": true
   },
   "start": {
     "program": ["Crash™ Team Racing Nitro-Fueled.exe", "CTR-NitroFueled-PC.exe", "SacredFire-x86_64.AppImage"],
@@ -31,23 +32,14 @@
     {
       "id": "main",
       "format": "ini",
-      "file": [
-        { "path": "{install}/bbport.ini", "if": "{install}/bbport.default.ini" },
-        { "path": "{local}/sacredfire/bbport.ini" }
-      ]
+      "file": [{ "path": "{data}/bbport.ini" }]
     }
   ],
-  "saves": ["{install}/user/savedata/1", "{local}/sacredfire/user/savedata/1"],
+  "saves": ["{data}/user/savedata/1"],
   "folders": {
     "game": [{ "path": "{install}/CUSA13795-1.21" }],
-    "saves": [
-      { "path": "{install}/user/savedata/1", "if": "{install}/bbport.default.ini" },
-      { "path": "{local}/sacredfire/user/savedata/1" }
-    ],
-    "logs": [
-      { "path": "{install}", "if": "{install}/bbport.default.ini" },
-      { "path": "{local}/sacredfire" }
-    ]
+    "saves": [{ "path": "{data}/user/savedata/1" }],
+    "logs": [{ "path": "{data}" }]
   },
   "settings": [
     {
