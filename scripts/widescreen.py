@@ -55,7 +55,7 @@ TITLE_ID, APP_VERSION = 'CUSA13795', '01.21'
 # moved (ultrawide_eu.json, port_meta). The HUD shaders are the same.
 EU_TITLE = 'CUSA14876'
 EU = DATA / 'eu'
-FORMAT = 14  # issue #267: a base patch's copy of an asset (Pack Tacho's Options page) gets the runs
+FORMAT = 15  # issue #317: over a grown base (the Christmas title) the records go into its index; #267 before
 MESSAGES = sys.stdout  # run.sh reads the shell lines on stdout: its messages go to stderr
 
 
@@ -256,6 +256,8 @@ def graphics_overlay(game, out, env, folder, operations):
     source = env.get('BB_GRAPHICS_TAB_ARCHIVE')
     if not source:
         return {}
+    if Path(source).name.endswith('-tracks.pak'):
+        return {}   # graphics_tab=0: no menus in the port's archive (graphics_tab.py)
     import contextlib
     import io
     import graphics_tab

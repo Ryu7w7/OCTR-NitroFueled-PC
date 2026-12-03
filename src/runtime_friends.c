@@ -145,6 +145,11 @@ static void take_view(char *text, RfView *next) {
             RfFriend *f = &next->friends[next->friend_count++];
             clean_name(f->name, name);
             f->online = a, f->players = b, f->max = c;
+        } else if (sscanf(line, "closed %63s", name) == 1) {   /* after the friend lines */
+            char clean[RF_NAME];
+            clean_name(clean, name);
+            for (int i = 0; i < next->friend_count; ++i)
+                if (!_stricmp(next->friends[i].name, clean)) next->friends[i].closed = 1;
         } else if (sscanf(line, "incoming %63s", name) == 1 && next->incoming_count < RF_MAX_PENDING) {
             clean_name(next->incoming[next->incoming_count++], name);
         } else if (sscanf(line, "outgoing %63s", name) == 1 && next->outgoing_count < RF_MAX_PENDING) {
@@ -525,6 +530,14 @@ int runtime_friends_take_message(char text[RF_MESSAGE]) {
     }
     pthread_mutex_unlock(&s_lock);
     return got;
+}
+
+void runtime_friends_notice(int kind, const char *name) {
+    char clean[RF_NAME];
+    clean_name(clean, name);
+    pthread_mutex_lock(&s_lock);
+    push_event_locked(kind, clean);
+    pthread_mutex_unlock(&s_lock);
 }
 
 int runtime_friends_take_event(char name[RF_NAME]) {

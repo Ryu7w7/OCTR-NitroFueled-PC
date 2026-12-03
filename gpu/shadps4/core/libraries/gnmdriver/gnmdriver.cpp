@@ -32,6 +32,9 @@
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "bbport_d3d11.h"
 #include "sdl_window.h"
+#include <atomic>
+#include <cstdio>
+#include <exception>
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 extern Frontend::WindowSDL* g_window;
@@ -41,6 +44,29 @@ std::unique_ptr<AmdGpu::Liverpool> liverpool;
 namespace Libraries::GnmDriver {
 
 using namespace AmdGpu;
+
+// bbport: a C++ exception from our renderers during one of the game's draws (std::bad_alloc while making a
+// texture, a Vulkan error...) cannot unwind through the game's frames: it ended the game, exit 0x20474343 with
+// "libunwind: pc not in table" (2026-12-02: a player in a race on D3D11, from sceGnmDrawIndex at guest 0x13c6054).
+// That draw is dropped instead, and the log says why.
+static void BbDrawFailed(const char* where, const char* why) {
+    static std::atomic<u32> failures{0};
+    const u32 n = ++failures;
+    if (n <= 5 || n % 1000 == 0) {
+        std::fprintf(stderr, "Renderer: %s threw %s (%u so far); that draw was skipped\n", where, why, n);
+        std::fflush(stderr);
+    }
+}
+template <class F>
+static void BbGuardDraw(const char* where, F&& draw) {
+    try {
+        draw();
+    } catch (const std::exception& e) {
+        BbDrawFailed(where, e.what());
+    } catch (...) {
+        BbDrawFailed(where, "an unknown exception");
+    }
+}
 
 enum GnmEventType : u64 {
     Compute0RelMem = 0x00,
@@ -630,9 +656,11 @@ u32 PS4_SYSV_ABI sceGnmDispatchInitDefaultHardwareState(u32* cmdbuf, u32 size) {
 s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr_t index_addr,
                                  u32 flags, u32 type) {
     LOG_TRACE(Lib_GnmDriver, "called");
-    BbEngineProbe::NoteDraw(true);
-    BbNativeVk::OnDraw(true, index_count, index_addr);
-    BbD3d11::OnDraw(true, index_count, index_addr);
+    BbGuardDraw("sceGnmDrawIndex", [&] {
+        BbEngineProbe::NoteDraw(true);
+        BbNativeVk::OnDraw(true, index_count, index_addr);
+        BbD3d11::OnDraw(true, index_count, index_addr);
+    });
 
     if (cmdbuf && (size == 10) && (index_addr != 0) && (index_addr & 1) == 0 &&
         (flags & 0x1ffffffe) == 0) { // no predication will be set in the packet
@@ -653,9 +681,11 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
 
 s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
-    BbEngineProbe::NoteDraw(false);
-    BbNativeVk::OnDraw(false, index_count, 0);
-    BbD3d11::OnDraw(false, index_count, 0);
+    BbGuardDraw("sceGnmDrawIndexAuto", [&] {
+        BbEngineProbe::NoteDraw(false);
+        BbNativeVk::OnDraw(false, index_count, 0);
+        BbD3d11::OnDraw(false, index_count, 0);
+    });
 
     if (cmdbuf && (size == 7) &&
         (flags & 0x1ffffffe) == 0) { // no predication will be set in the packet
@@ -771,7 +801,7 @@ int PS4_SYSV_ABI sceGnmDrawIndexMultiInstanced() {
 
 s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, u32 index_count,
                                        u32 flags) {
-    BbD3d11::OnDrawOffset(index_count, index_offset);
+    BbGuardDraw("sceGnmDrawIndexOffset", [&] { BbD3d11::OnDrawOffset(index_count, index_offset); });
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (cmdbuf && (size == 9)) {

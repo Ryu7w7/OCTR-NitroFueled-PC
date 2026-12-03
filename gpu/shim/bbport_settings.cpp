@@ -75,6 +75,8 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.show_fps = i != 0;
     } else if (key == "show_ping") {
         v.show_ping = i != 0;
+    } else if (key == "room_closed") {
+        v.room_closed = i != 0;
     } else if (key == "voice_enabled") {
         v.voice_enabled = i != 0;
     } else if (key == "voice_open_mic") {
@@ -543,6 +545,7 @@ static std::vector<std::pair<std::string, std::string>> Snapshot(const Values& v
     put("debug_view", std::to_string(v.debug_view.load()));
     put("show_fps", flag(v.show_fps));
     put("show_ping", flag(v.show_ping));
+    put("room_closed", flag(v.room_closed));
     put("voice_enabled", flag(v.voice_enabled));
     put("voice_open_mic", flag(v.voice_open_mic));
     put("voice_key", std::to_string(v.voice_key.load()));

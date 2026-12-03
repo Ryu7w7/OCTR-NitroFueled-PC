@@ -8,6 +8,8 @@
 #include "runtime.h"
 #include "gpu/bbgpu.h"
 #include "ctr_trophies.h"
+#include "runtime_friends.h"
+#include "runtime_party_room.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,8 +147,52 @@ uint64_t runtime_np_calculate_account_id(const char *name);
 #define SYSTEM_EVENT_SESSION_INVITATION 0x10000002
 /* taken: the game asked for the invited session (GET /v1/sessions/<id>), so it acted on the
  * invitation; it is not offered again (each offer it acts on shows its own message). */
-static struct { char session[64]; char host[32]; time_t expires, next_offer; int active, taken; } s_invite;
+/* checking: the RyuNET server is asked whether this player may join (a closed room, a kick: runtime_party_room.h);
+ * the invitation is offered only after it says yes. serial tells the answer for this invitation from a late one. */
+static struct { char session[64]; char host[32]; time_t expires, next_offer; int active, taken, checking; unsigned serial; } s_invite;
 static pthread_mutex_t s_invite_lock=PTHREAD_MUTEX_INITIALIZER;
+
+struct AdmitJob { char session[64], host[32]; unsigned serial; };
+
+static void *admit_job(void *arg) {
+    struct AdmitJob *job=arg;
+    const int refused=runtime_party_server_admit(job->session);
+    pthread_mutex_lock(&s_invite_lock);
+    const int current=s_invite.active && s_invite.checking && s_invite.serial==job->serial;
+    if (current) {
+        s_invite.checking=0;
+        if (refused) s_invite.active=0;
+    }
+    pthread_mutex_unlock(&s_invite_lock);
+    if (current && refused) {
+        printf("Runtime: %s's room refused this player (%s): the invitation is dropped\n",job->host,
+               refused==PARTY_REFUSED_KICKED ? "kicked" : refused==PARTY_REFUSED_CLOSED ? "closed" : "full");
+        runtime_friends_notice(refused==PARTY_REFUSED_KICKED ? RF_EVENT_ROOM_KICKED :
+                               refused==PARTY_REFUSED_CLOSED ? RF_EVENT_ROOM_CLOSED : RF_EVENT_ROOM_FULL, job->host);
+    }
+    free(job);
+    return NULL;
+}
+
+/* Asks the server on a thread of its own (the callers are the menu's thread and the game's); without the server's
+ * party sessions, or when the thread can't start, the invitation goes on as before. Holds s_invite_lock. */
+static void admit_check_locked(void) {
+    s_invite.checking=0;
+    if (!runtime_party_server_enabled()) return;
+    struct AdmitJob *job=calloc(1,sizeof *job);
+    if (!job) return;
+    snprintf(job->session,sizeof job->session,"%s",s_invite.session);
+    snprintf(job->host,sizeof job->host,"%s",s_invite.host);
+    job->serial=s_invite.serial;
+    pthread_t worker;
+    s_invite.checking=1;
+    if (pthread_create(&worker,NULL,admit_job,job)) {
+        s_invite.checking=0;
+        free(job);
+        return;
+    }
+    pthread_detach(worker);
+}
 
 static int invite_text_ok(const char *s, size_t max) {
     size_t n=strlen(s);
@@ -173,6 +219,8 @@ static int queue_invite(const char *session, const char *host, time_t now) {
     s_invite.next_offer = now;
     s_invite.active = 1;
     s_invite.taken = 0;
+    s_invite.serial++;
+    admit_check_locked();
     pthread_mutex_unlock(&s_invite_lock);
     return 1;
 }
@@ -231,7 +279,7 @@ static int invite_due(void) {
         s_invite.active=0;
         printf("Runtime: invitation from %s expired: the game never joined it\n",s_invite.host);
     }
-    const int due=s_invite.active && !s_invite.taken && now>=s_invite.next_offer;
+    const int due=s_invite.active && !s_invite.taken && !s_invite.checking && now>=s_invite.next_offer;
     pthread_mutex_unlock(&s_invite_lock);
     return due;
 }
@@ -266,7 +314,7 @@ static ABI int32_t system_event(void *event) {
     if (!event) return SYSTEM_PARAMETER;
     const time_t now=time(NULL);
     pthread_mutex_lock(&s_invite_lock);
-    if (!s_invite.active || s_invite.taken || now<s_invite.next_offer) { pthread_mutex_unlock(&s_invite_lock); return SYSTEM_NO_EVENT; }
+    if (!s_invite.active || s_invite.taken || s_invite.checking || now<s_invite.next_offer) { pthread_mutex_unlock(&s_invite_lock); return SYSTEM_NO_EVENT; }
     s_invite.next_offer=now+4;
     unsigned char *e=(unsigned char *)event;
     memset(e,0,4+0xB0);
@@ -441,6 +489,7 @@ typedef struct {
     char *response;
     size_t response_len;
     size_t read_pos;
+    int32_t http_status; /* 200, or what get_webapi_response_for_req set in s_webapi_status (a refused join) */
 } WebApiReq;
 
 #define MAX_WEBAPI_REQS 32
@@ -1227,6 +1276,7 @@ static ABI int32_t np_webapi_create_req(int32_t user_ctx, const char *group, con
             s_webapi_reqs[i].response = NULL;
             s_webapi_reqs[i].response_len = 0;
             s_webapi_reqs[i].read_pos = 0;
+            s_webapi_reqs[i].http_status = 200;
             break;
         }
     }
@@ -1265,6 +1315,9 @@ static void path_segment_after(const char *path, const char *marker, char *out, 
     out[n] = '\0';
 }
 
+/* The HTTP status of the answer get_webapi_response_for_req makes (set to 200 before each call, under s_webapi_lock). */
+static int32_t s_webapi_status = 200;
+
 static char *get_webapi_response_for_req(const WebApiReq *req) {
     runtime_net_trace("get_webapi_response_for_req: path='%s', method=%d", req->path, req->method);
 
@@ -1283,8 +1336,25 @@ static char *get_webapi_response_for_req(const WebApiReq *req) {
     if (req->method == 1 && strstr(req->path, "/v1/sessions/") && strstr(req->path, "/members")) {
         char sid[96];
         path_segment_after(req->path, "/v1/sessions/", sid, sizeof(sid));
+        /* The RyuNET server refuses a player its host kicked a moment ago, or one with no invitation to a closed
+         * group (runtime_party_room.h): the game's join fails there (403), whichever way the game came (its own
+         * list of sessions too, not only an invitation the port checked first), with a notice saying why. */
+        const int joined = sid[0] ? runtime_party_server_join(sid) : 0;
+        if (joined < 0) {
+            char host[32];
+            snprintf(host, sizeof host, "%s", strncmp(sid, "cusa13795-session-", 18) ? sid : sid + 18);
+            runtime_friends_notice(joined == -PARTY_REFUSED_KICKED ? RF_EVENT_ROOM_KICKED :
+                                   joined == -PARTY_REFUSED_CLOSED ? RF_EVENT_ROOM_CLOSED : RF_EVENT_ROOM_FULL, host);
+            invite_session_joined(req->path); /* done with that invitation too */
+            /* The game reads the 403 but still joins the host's party over P2P (2026-12-02 log): once it is in
+             * that room, it leaves again the way a kicked player does. */
+            runtime_public_itemless_refused(1);
+            s_webapi_status = 403;
+            runtime_net_trace("webapi: the RyuNET server refused joining %s", sid);
+            return strdup("{\"error\":{\"code\":2113541,\"message\":\"Forbidden\"}}");
+        }
+        runtime_public_itemless_refused(0); /* a join the server took: nothing to leave */
         if (sid[0]) {
-            runtime_party_server_join(sid); /* opt-in: mirror the join on the RyuNET server */
             record_session_member(sid);
             private_room_active(1);
             __atomic_store_n(&s_room_session, 1, __ATOMIC_RELEASE);
@@ -1411,7 +1481,9 @@ static ABI int32_t np_webapi_send_req(int64_t req_id, const void *data, uint64_t
     for (int i = 0; i < MAX_WEBAPI_REQS; i++) {
         if (s_webapi_reqs[i].in_use && s_webapi_reqs[i].id == req_id) {
             if (!s_webapi_reqs[i].response) {
+                s_webapi_status = 200;
                 s_webapi_reqs[i].response = get_webapi_response_for_req(&s_webapi_reqs[i]);
+                s_webapi_reqs[i].http_status = s_webapi_status;
                 if (!s_webapi_reqs[i].response) {
                     pthread_mutex_unlock(&s_webapi_lock);
                     return HTTP_NETWORK;
@@ -1434,7 +1506,9 @@ static ABI int32_t np_webapi_send_req2(int64_t req_id, const void *data, uint64_
     for (int i = 0; i < MAX_WEBAPI_REQS; i++) {
         if (s_webapi_reqs[i].in_use && s_webapi_reqs[i].id == req_id) {
             if (!s_webapi_reqs[i].response) {
+                s_webapi_status = 200;
                 s_webapi_reqs[i].response = get_webapi_response_for_req(&s_webapi_reqs[i]);
+                s_webapi_reqs[i].http_status = s_webapi_status;
                 if (!s_webapi_reqs[i].response) {
                     pthread_mutex_unlock(&s_webapi_lock);
                     return HTTP_NETWORK;
@@ -1443,11 +1517,11 @@ static ABI int32_t np_webapi_send_req2(int64_t req_id, const void *data, uint64_
                 s_webapi_reqs[i].read_pos = 0;
             }
             if (resp) {
-                resp->httpStatus = 200;
+                resp->httpStatus = s_webapi_reqs[i].http_status;
                 resp->responseDataSize = s_webapi_reqs[i].response_len;
             }
-            runtime_net_trace("sceNpWebApiSendRequest2: req_id=%lld -> status 200, size=%zu",
-                              (long long)req_id, s_webapi_reqs[i].response_len);
+            runtime_net_trace("sceNpWebApiSendRequest2: req_id=%lld -> status %d, size=%zu",
+                              (long long)req_id, (int)s_webapi_reqs[i].http_status, s_webapi_reqs[i].response_len);
             pthread_mutex_unlock(&s_webapi_lock);
             return 0;
         }
@@ -1503,8 +1577,12 @@ static ABI int32_t np_webapi_delete_req(int64_t req_id) {
 }
 
 static ABI int32_t np_webapi_get_status(int64_t req_id, int32_t *code) {
-    (void)req_id;
-    if (code) *code = 200;
+    int32_t status = 200;
+    pthread_mutex_lock(&s_webapi_lock);
+    for (int i = 0; i < MAX_WEBAPI_REQS; i++)
+        if (s_webapi_reqs[i].in_use && s_webapi_reqs[i].id == req_id) status = s_webapi_reqs[i].http_status;
+    pthread_mutex_unlock(&s_webapi_lock);
+    if (code) *code = status;
     return 0;
 }
 

@@ -137,6 +137,15 @@ static pthread_mutex_t line_lock = PTHREAD_MUTEX_INITIALIZER;
 static char line_text[512];
 static size_t line_size;
 
+/* 1 while a level loads ("LOADING LEVEL" seen, "level finished loading" not yet): the background Ranked search's
+ * direct entry waits for the online lobby to finish (runtime_public_itemless.c). Always 0 with BB_LOAD_GUARD=0. */
+int runtime_level_loading(void) {
+    pthread_mutex_lock(&guard_lock);
+    const int loading = guard_loading;
+    pthread_mutex_unlock(&guard_lock);
+    return loading;
+}
+
 void runtime_load_guard_note(const void *buffer, size_t size) {
     const char *text = buffer;
     if (!text || !size) return;

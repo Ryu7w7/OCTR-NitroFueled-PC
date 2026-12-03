@@ -23,7 +23,7 @@ enum {
     RF_UNREACHABLE = 4, /* the last request got no answer */
 };
 
-typedef struct { char name[RF_NAME]; int online, players, max; } RfFriend;
+typedef struct { char name[RF_NAME]; int online, players, max, closed; } RfFriend; /* closed: invited players only */
 typedef struct { char name[RF_NAME]; int online; char relation[12]; } RfPlayer; /* none friend sent received */
 typedef struct { char from[RF_NAME]; int ago; } RfInvite;
 
@@ -72,9 +72,14 @@ void runtime_friends_join(const char *host);
 enum {
     RF_EVENT_ONLINE = 1, RF_EVENT_REQUEST = 2, RF_EVENT_INVITE = 3, RF_EVENT_ACCEPTED = 4,
     RF_EVENT_INVITED = 5, RF_EVENT_NO_ONE_ONLINE = 6,
+    /* about joining a room (runtime_party_room.h), name its host: refused as kicked from it, refused as closed
+     * (no invitation), refused as full; and this player kicked by that host */
+    RF_EVENT_ROOM_KICKED = 7, RF_EVENT_ROOM_CLOSED = 8, RF_EVENT_ROOM_FULL = 9, RF_EVENT_KICKED_OUT = 10,
 };
 /* The next notice to show, 0 when none. */
 int runtime_friends_take_event(char name[RF_NAME]);
+/* A notice from elsewhere in the runtime (the RF_EVENT_ROOM_* ones): any thread. */
+void runtime_friends_notice(int kind, const char *name);
 
 /* The next message from the server's administrators, 0 when none. The server's
  * announcement goes to the game's announcement banner instead (ryunet_announce.txt). */

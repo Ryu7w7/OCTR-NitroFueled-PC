@@ -624,6 +624,7 @@ HIDDEN_FILES = {
     't929_neo_bowser_city': ('shaders/standard.igz', 'loosedata/presets/cutscenepresets.igz'),
 }
 INDEX = 0x38
+WIDE_RULE = 2   # game_wide_files: 2 = only the archives every level reads (GLOBAL_ARCHIVE), 01/12
 
 
 def game_wide_files(game, skip=(), cache=None):
@@ -648,11 +649,11 @@ def game_wide_files(game, skip=(), cache=None):
     if cache:
         try:
             kept = json.loads(Path(cache).read_text(encoding='utf-8'))
-            if kept.get('stamp') == stamp:
+            if kept.get('stamp') == stamp and kept.get('rule') == WIDE_RULE:
                 return set(kept['wide']), set(kept['hashes'])
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    common, level, hashes = set(), set(), set()
+    common, level, others, hashes = set(), set(), set(), set()
     for pak in paks:
         name = pak.name.lower()
         try:
@@ -663,15 +664,26 @@ def game_wide_files(game, skip=(), cache=None):
             paths = {archive.logical(i).lower() for i in range(len(archive.names))}
         finally:
             archive.f.close()
-        (level if re.match(r't[0-9]{3}_', name) else common).update(paths)
+        # Only the archives every level reads count (01/12: a track's level asked for a texture the game keeps in
+        # Oxide's kart and hub cutscene archives only, not loaded in a race; its own copy, hidden, was the only
+        # one the level could read: "Required file ... g_75 ... failed to load", endless loading).
+        if re.match(r't[0-9]{3}_', name):
+            level.update(paths)
+        elif GLOBAL_ARCHIVE.fullmatch(name):
+            common.update(paths)
+        else:
+            others.update(paths)
     for path in common | level:
+        hashes.add(archive_patch.path_hash(path))
+    for path in others:
         hashes.add(archive_patch.path_hash(path))
     wide = common - level
     if cache:
         try:
             Path(cache).parent.mkdir(parents=True, exist_ok=True)
             tmp = Path(str(cache) + '.tmp')
-            tmp.write_text(json.dumps({'stamp': stamp, 'wide': sorted(wide), 'hashes': sorted(hashes)}), encoding='utf-8')
+            tmp.write_text(json.dumps({'stamp': stamp, 'rule': WIDE_RULE, 'wide': sorted(wide), 'hashes': sorted(hashes)}),
+                           encoding='utf-8')
             os.replace(tmp, cache)
         except OSError:
             pass

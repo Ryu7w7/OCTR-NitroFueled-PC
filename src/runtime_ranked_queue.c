@@ -4,7 +4,7 @@
  * server's queue (ryunet-server-eos ranked_queue.go, /ryunet/ranked-queue): a thread of its own asks every few
  * seconds, the overlay shows "BUSCANDO PARTIDA RANKED · 5/6" on top (bbport_overlay.cpp RankedQueueBanner), and
  * when the mode's players (in rooms, searching or waiting here) reach its minimum the server says "go" with the
- * fullest room (or a searching player). After a 10 s countdown on the banner the game starts the Ranked search for
+ * fullest room (or a searching player). After a 5 s countdown on the banner the game starts the Ranked search for
  * that room by itself, from whatever the player is doing (runtime_public_itemless_ranked_direct: the match manager's
  * own matchmaking; 28/11, the user: "que cargue directamente a la sala", not a script through the menus; an
  * invitation to the room's host is refused for public rooms).
@@ -27,7 +27,7 @@ enum { QUEUE_OFF, QUEUE_WAITING, QUEUE_GO };
 static int queue_state, queue_mode, queue_count, queue_needed, queue_thread_running, queue_joined;
 static uint64_t queue_room, queue_go_ms, queue_started_ms;
 static char queue_host[17];   /* the room's host (go), joined as an accepted invitation */
-#define QUEUE_COUNTDOWN_MS 10000u
+#define QUEUE_COUNTDOWN_MS 5000u   /* 01/12, the user: 5 s instead of 10 */
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static int queue_generation;   /* a leave or a new join: an older thread's answers are dropped */
 
@@ -125,15 +125,36 @@ static void detached(void *(*fn)(void *), void *arg) {
     pthread_attr_destroy(&attr);
 }
 
-/* Still in development (28/11, the user: "lo de entrar en cola de ranked excluirlo tambien"): off unless
- * BB_RANKED_QUEUE=1 (the server's RYUNET_RANKED_QUEUE too); the overlay hides its Ranked page when it is off. */
-int runtime_ranked_queue_available(void) {
-    static int known = -1;
-    if (known < 0) {
-        const char *env = getenv("BB_RANKED_QUEUE");
-        known = env && env[0] == '1';
+/* On when the server says so (01/12: its live setting RYUNET_RANKED_QUEUE, asked with action=status once a
+ * minute, so it is turned on and off there without a new client; a server without it answers bad_request: off).
+ * BB_RANKED_QUEUE=1 / =0 forces it either way. The overlay hides its Ranked page when it is off. */
+static int queue_server_on;
+static void *queue_status_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        char body[128] = "";
+        const int status = runtime_ryunet_request("GET", "/ryunet/ranked-queue?action=status", body, sizeof body);
+        /* only an answer changes it: a failed request (the test server's link drops now and then, 02/12) keeps the
+         * last one; a server without the endpoint answers bad_request: off */
+        const int answered = status >= 200 && status < 500;
+        const int on = answered ? status == 200 && !strncmp(body, "ok\n", 3) && strstr(body, "enabled=1") != NULL
+                                : __atomic_load_n(&queue_server_on, __ATOMIC_SEQ_CST);
+        if (on != __atomic_exchange_n(&queue_server_on, on, __ATOMIC_SEQ_CST))
+            printf("Ranked queue: the server has the background search %s\n", on ? "on" : "off");
+        struct timespec wait = { status == 200 ? 60 : 15, 0 };
+        nanosleep(&wait, NULL);
     }
-    return known;
+    return NULL;
+}
+int runtime_ranked_queue_available(void) {
+    static int forced = -2, asking;
+    if (forced == -2) {
+        const char *env = getenv("BB_RANKED_QUEUE");
+        forced = env && env[0] == '1' ? 1 : env && env[0] == '0' ? 0 : -1;
+    }
+    if (forced >= 0) return forced;
+    if (!__atomic_exchange_n(&asking, 1, __ATOMIC_SEQ_CST)) detached(queue_status_worker, NULL);
+    return __atomic_load_n(&queue_server_on, __ATOMIC_SEQ_CST);
 }
 
 /* The Ranked mode chosen after the Online menu's background button (0 Normal, 1 Itemless). */
@@ -231,4 +252,50 @@ int runtime_ranked_queue_banner(int *state, int *mode, int *count, int *needed, 
     if (seconds) *seconds = (int)((queue_clock_ms() - (s == QUEUE_GO ? queue_go_ms : queue_started_ms)) / 1000);
     pthread_mutex_unlock(&queue_lock);
     return s != QUEUE_OFF;
+}
+
+/* "Reserved..." rows in a Ranked room (02/12, the user: the room's players did not know that others wait in the
+ * background, while its empty rows said "Waiting on player..."). While the game asks (runtime_online_mode.c, every
+ * frame in a Ranked room still filling), a thread asks the server every 4 s how many players of each mode wait in
+ * the background (/ryunet/ranked-queue?action=waiting, counts only); that many empty rows read "Reserved...".
+ * It stops 10 s after the game last asked. */
+static int reserved_running, reserved_counts[2];
+static uint64_t reserved_asked_ms;
+static void *reserved_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        if (queue_clock_ms() - __atomic_load_n(&reserved_asked_ms, __ATOMIC_SEQ_CST) > 10000) {
+            __atomic_store_n(&reserved_counts[0], 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&reserved_counts[1], 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&reserved_running, 0, __ATOMIC_SEQ_CST);
+            return NULL;
+        }
+        char body[128] = "";
+        const int status = runtime_ryunet_request("GET", "/ryunet/ranked-queue?action=waiting", body, sizeof body);
+        const int ok = status == 200 && !strncmp(body, "ok\n", 3);
+        /* a failed request keeps the counts (the rows went "Reserved..." -> "Waiting on player..." and back, 02/12);
+         * three in a row (12 s) clear them */
+        static int failures;
+        if (!ok && ++failures < 3) {
+            struct timespec retry = { 4, 0 };
+            nanosleep(&retry, NULL);
+            continue;
+        }
+        if (ok) failures = 0;
+        for (int mode = 0; mode < 2; ++mode) {
+            const int n = ok ? field(body, mode ? "waiting1=" : "waiting0=") : 0;
+            const int before = __atomic_exchange_n(&reserved_counts[mode], n > 0 ? n : 0, __ATOMIC_SEQ_CST);
+            if (before != (n > 0 ? n : 0))
+                printf("Ranked queue: %d player(s) of the %s mode wait in the background (rows \"Reserved...\")\n",
+                       n > 0 ? n : 0, mode ? "Itemless" : "Normal");
+        }
+        struct timespec wait = { 4, 0 };
+        nanosleep(&wait, NULL);
+    }
+}
+int runtime_ranked_queue_reserved(int mode) {
+    if (mode < 0 || mode > 1) return 0;
+    __atomic_store_n(&reserved_asked_ms, queue_clock_ms(), __ATOMIC_SEQ_CST);
+    if (!__atomic_exchange_n(&reserved_running, 1, __ATOMIC_SEQ_CST)) detached(reserved_worker, NULL);
+    return __atomic_load_n(&reserved_counts[mode], __ATOMIC_SEQ_CST);
 }

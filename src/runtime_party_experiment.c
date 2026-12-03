@@ -17,6 +17,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
 #include "runtime_np_online.h"
+#include "runtime_party_room.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -98,6 +99,8 @@ void runtime_party_host_lost(int role, int private_match, int announced_return) 
      * mode flags and sends the survivor back to Casual Normal. Queue/found-room host loss is
      * handled by the shared party session + queue abort back to ModeSelect. */
     if (!private_match) return;
+    /* Kicked: this player left that room on purpose; electing a host or joining one would take it back. */
+    if (runtime_party_server_kicked_recently()) return;
     /* Quit With Party owns this transition. Migrating here fights the host's return message. */
     if (announced_return) {
         __atomic_store_n(&takeover_pending, 0, __ATOMIC_RELEASE);

@@ -259,6 +259,8 @@ def graphics_tab_override(game, out, env, chosen):
     source = env.get('BB_GRAPHICS_TAB_ARCHIVE')
     if not source or not Path(source).is_file():
         return {}
+    if Path(source).name.endswith('-tracks.pak'):
+        return {}   # graphics_tab=0: no menus in the port's archive (graphics_tab.py)
     import graphics_tab
     carried = set(graphics_tab.CHANGES) | set(graphics_tab.OPTIONAL) | set(graphics_tab.WIDGET_RESOURCES)
     relevant = {(op['archive'].casefold(), op['asset'].casefold()): op for op in chosen

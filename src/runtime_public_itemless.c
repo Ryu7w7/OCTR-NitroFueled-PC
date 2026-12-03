@@ -10,6 +10,7 @@
 #include "runtime_np_online.h"
 #include "runtime_ranked.h"
 #include "bb_sha256.h"
+#include "runtime_party_room.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
@@ -211,6 +212,10 @@ static void (ABI *native_disbanded)(void *, uint64_t);
 static void (ABI *native_kicked)(void *, uint64_t);
 static char rejection[512];
 static void **network_manager;
+/* The lobby's state (0x94efa0's object, [0x2ab3cd8]): +0x160 the lobby type the game opens its menu by when it enters
+ * a lobby (getLobbyMenuToEnter 0xeb8b50): 1 Octane_Lobby_Matchmaking (the search and public room), 4 PrivateGame,
+ * else WaitingRoom / Main. The mode select's Go to lobby sets 1 (0xebd380); the direct entry does it itself. */
+static void **lobby_state;
 static void **participants;
 static void **party_manager;
 static void (ABI *native_placeable_event)(void *, void *);
@@ -346,6 +351,16 @@ void runtime_public_itemless_takeover_host(void) {
  * both sides keep it in their Lobby Members list and the host never hears about it (2026-11-18).
  * Leave it the game's way: 0xa9ffd0 tells the host (message 0x29) and empties the roster. */
 static uint64_t guest_quit_at;
+/* 1 while this player is a guest in someone's party (the native connection's role). */
+static int party_guest(void) {
+    unsigned char *party = party_manager ? *party_manager : NULL;
+    unsigned char *session = party ? *(void **)(party + 0x18) : NULL;
+    if (!session || ranked_party_size() < 2) return 0;
+    unsigned char *connection = *(void **)(session + 0x10);
+    int role = 0;
+    if (connection) memcpy(&role, connection + 0x118, sizeof role);
+    return role >= 2;
+}
 static int leave_party_as_guest(void) {
     if (ranked_return_party) return 0;
     if (guest_quit_at && check_clock() - guest_quit_at < 5000) return 0;
@@ -360,6 +375,53 @@ static int leave_party_as_guest(void) {
     if (native_party_quit_trace) native_party_quit_trace(party);
     puts("Online party: guest left the host's party");
     return 1;
+}
+/* The room's host kicked this player (runtime_party_room.h): it leaves the host's party the game's way, as a
+ * guest leaving does (0xa9ffd0: message 0x29 to the host, whose roster drops it, and the roster emptied here);
+ * a moment later a private room's screen still open is closed as a guest's is when its host goes back to the
+ * menus (route 2, Waiting for Host). The takeover stays away from that room meanwhile
+ * (runtime_party_server_kicked_recently). Game thread, never during a race. */
+static uint64_t kicked_close_at;
+void runtime_public_itemless_kicked(void) {
+    guest_quit_at = 0;
+    const int left = leave_party_as_guest();
+    printf("Online party: the host kicked this player: party %s\n", left ? "left" : "not left (no party as guest)");
+    runtime_room_mode_left();
+    kicked_close_at = check_clock() + 1500;
+}
+/* A join the server refused (runtime_party_room.h): the game ignores the 403 and enters the host's party over P2P,
+ * a private room or a group (2026-12-02: the group stayed joined while only private rooms were checked). Once it is a
+ * guest again (and a moment after, as the room's players spawn), it leaves like a kick. Only a party it entered after
+ * the refusal: it must first be seen out of every party (its own session), so a group it was already in stays. */
+static uint64_t refused_until, refused_room_at;
+static int refused_saw_solo;
+void runtime_public_itemless_refused(int refused) {
+    __atomic_store_n(&refused_room_at, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&refused_saw_solo, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&refused_until, refused ? check_clock() + 30000 : 0, __ATOMIC_SEQ_CST);
+}
+static void refused_tick(void) {
+    const uint64_t until = __atomic_load_n(&refused_until, __ATOMIC_SEQ_CST);
+    if (!until) return;
+    const uint64_t now = check_clock();
+    if (now > until) { runtime_public_itemless_refused(0); return; }
+    if (!party_guest()) { __atomic_store_n(&refused_saw_solo, 1, __ATOMIC_SEQ_CST); return; } /* not in it (yet) */
+    if (!__atomic_load_n(&refused_saw_solo, __ATOMIC_SEQ_CST)) return; /* a party it was in before the refusal */
+    if (!refused_room_at) { refused_room_at = now + 800; return; }
+    if (now < refused_room_at) return;
+    __atomic_store_n(&refused_until, 0, __ATOMIC_SEQ_CST);
+    refused_room_at = 0;
+    puts("Online party: in a room the server refused: leaving it");
+    runtime_public_itemless_kicked();
+}
+void runtime_public_itemless_kicked_tick(void) {
+    refused_tick();
+    if (!kicked_close_at || check_clock() < kicked_close_at) return;
+    kicked_close_at = 0;
+    const int screen = runtime_online_mode_matchmaking_screen(), in_private = runtime_online_mode_in_private();
+    printf("Online party: kicked: room screen %d, private %d\n", screen, in_private);
+    if (screen && in_private && runtime_online_mode_matchmaking_cancel(2))
+        puts("Online party: kicked: the room's screen closed");
 }
 /* The game left a session that is not this player's own: a party guest back out of the host's
  * room. The party leave is the same, whatever screen the guest ended on. */
@@ -2087,6 +2149,7 @@ void runtime_public_itemless_update(void) {
     members_tick();
     ranked_preflight();
     runtime_party_server_tick(); /* poll owner changes on lobby frames; race frames use note_frame */
+    runtime_public_itemless_kicked_tick();
     update_lobby_connection();
     update_search_clock();
     pthread_mutex_lock(&mode_lock);
@@ -2188,7 +2251,21 @@ static uint64_t check_clock(void) {
 static void *check_worker(void *arg) {
     struct CheckRequest *request=arg;
     char *key=request->key, body[512]="";
-    int status=runtime_public_itemless_announce() ? runtime_ryunet_request("GET",key,body,sizeof body) : 0;
+    /* A request that failed (no answer, the lobby connection not back yet: 409 "connect first", a 5xx) is tried
+     * again twice, 1.5 s apart; every failure is logged with the server's answer (02/12: "Cannot verify Ranked server
+     * and party compatibility" after switching Ranked mode, with nothing in the log to say why). */
+    int status=0;
+    for (int attempt=0; attempt<3; ++attempt) {
+        if (attempt) { struct timespec pause={1,500000000}; nanosleep(&pause,NULL); }
+        body[0]=0;
+        const int announced=runtime_public_itemless_announce();
+        status=announced ? runtime_ryunet_request("GET",key,body,sizeof body) : 0;
+        if (status==200 || (announced && status>=400 && status<500 && status!=409)) break;
+        if (announced && status==409 && strcmp(body,"connect first")) break;   /* a real refusal: its text is shown */
+        fprintf(stderr,"Compatibility check: attempt %d failed (%s, status %d \"%.120s\")\n",attempt+1,
+                announced ? "check" : "registration",status,body);
+    }
+    if (status!=200) fprintf(stderr,"Compatibility check: %.160s -> status %d \"%.160s\"\n",key,status,body);
     pthread_mutex_lock(&check_lock);
     if (request->generation == __atomic_load_n(&session_generation, __ATOMIC_SEQ_CST) &&
         request->generation == check_generation && !strcmp(key,check_key)) {
@@ -2758,10 +2835,144 @@ static void ranked_request_apply(int mode, uint64_t room, uint64_t now, const ch
  *      room for the search's document: extend) and "Go to lobby"'s own function called (startMatchMaking_VSC,
  *      0x104ba40, EU 0x10 lower: manager +0x33, party to state 2; the party registers, searches and joins).
  * Each step and the manager's/party's state are logged; 60 s at most. */
-enum { DIRECT_OFF, DIRECT_LEAVE, DIRECT_LOBBY, DIRECT_MENU, DIRECT_SEARCH };
-static int direct_phase, direct_mode, direct_quit_sent, direct_load_sent;
-static uint64_t direct_room, direct_until, direct_next_log, direct_lobby_at, online_root_seen_ms;
+enum { DIRECT_OFF, DIRECT_LEAVE, DIRECT_LOBBY, DIRECT_MENU, DIRECT_SEARCH, DIRECT_ROOM };
+static int direct_phase, direct_mode, direct_quit_sent, direct_load_sent, direct_attempts, direct_room_notice_sent;
+static uint64_t direct_room_until, direct_room_joined_at, direct_host_opened_at;
+static int direct_host_notice_sent;
+/* 0xebb080(private): the game's "entered the lobby" notice (the session's join event 0x31, 0xa5b4b0), sent to the menu
+ * named at [race_manager 0x2acde48]+0xdf0: the room's screen moves on with it (to the countdown and the map vote). */
+static void (ABI *native_enter_lobby_notice)(unsigned char);
+/* 0xeb81c0: the menus' enter-the-lobby script node (vtable 0x258b098). It sets the lobby type from node+0x20, opens
+ * that type's room menu (Octane_Lobby_Matchmaking for 1) unless it is open already, and closes Octane_Lobby_Main and
+ * Octane_Lobby_WaitingRoom. Only node+0x20 is read. */
+static void (ABI *native_enter_lobby_node)(void *);
+/* The node's own checks (USA addresses only): it does nothing unless [0x2acc7b0] (the network game) is set and the
+ * session's host flag [[0x2a30500]+0x28]+0xc is clear, and it needs the online lobby's object (the registry handle
+ * [0x2a92888] in the table [0x2a92880], cast 0x3dbf90 to the type [0x2ae3230]) with its byte +0x90 set. */
+static unsigned char *enter_gate_image;
+static void *(ABI *native_dynamic_cast)(void *, void *, int);
+
+/* The online lobby's object (USA addresses), as the game finds it: the registry handle [0x2a92888] in the table
+ * [0x2a92880], cast 0x3dbf90 to the type [0x2ae3230]. Its fields (meta 0x2750c80): _pendingUpdates, _lockControls,
+ * _pendingRemovals, _customizationEnabled, _isLobbyHost, _gameStarted, _useNewLobby, _isPrivateGame (+0x44),
+ * _mapVoteMapList, _raceModesList, _lobbyTimerEntity, _votedMapName, _votedRaceMode, _finalVoteCount,
+ * _lobbyMenuName, _currentLobbyCamera, _paintJobDirty, _pendingSetupPlayers, _lobbyStarted (+0x90, the lobby UI
+ * active), _lobbyTimerState (+0x94). */
+static unsigned char *lobby_object_now(void) {
+    unsigned char *im = enter_gate_image;
+    if (!im || !native_dynamic_cast || !im[0x2a92868]) return NULL;
+    const unsigned char *table = *(unsigned char **)(im + 0x2a92880);
+    const unsigned short handle = *(unsigned short *)(im + 0x2a92888), none = *(unsigned short *)(im + 0x2a922d0);
+    if (!table || handle == none || (short)handle >= 0) return NULL;
+    const unsigned idx = handle & 0x7fff;
+    const unsigned char *keys = *(unsigned char **)(table + 0x28);
+    if (!keys || idx >= *(unsigned *)(keys + 0xc) || (unsigned)(idx | 0x8000) != (*(unsigned short **)(keys + 0x20))[idx])
+        return NULL;
+    void *object = (*(void ***)(table + 0x20))[idx];
+    return object ? native_dynamic_cast(object, *(void **)(im + 0x2ae3230), 0) : NULL;
+}
+
+static void enter_lobby_node(const char *when) {
+    if (!native_enter_lobby_node) return;
+    unsigned char *im = enter_gate_image;
+    if (im && native_dynamic_cast) {
+        const uint64_t g1 = *(uint64_t *)(im + 0x2acc7b0);
+        const unsigned char *s = *(unsigned char **)(im + 0x2a30500), *s28 = s ? *(unsigned char **)(s + 0x28) : NULL;
+        const int flag = s28 ? s28[0xc] : -1;
+        const unsigned char *table = *(unsigned char **)(im + 0x2a92880);
+        const unsigned short handle = *(unsigned short *)(im + 0x2a92888), none = *(unsigned short *)(im + 0x2a922d0);
+        int lobby90 = -1;
+        void *object = NULL, *cast = NULL;
+        if (im[0x2a92868] && table && handle != none && (short)handle < 0) {
+            const unsigned idx = handle & 0x7fff;
+            const unsigned char *keys = *(unsigned char **)(table + 0x28);
+            if (keys && idx < *(unsigned *)(keys + 0xc) &&
+                (unsigned)(idx | 0x8000) == (*(unsigned short **)(keys + 0x20))[idx])
+                object = (*(void ***)(table + 0x20))[idx];
+            if (object) cast = native_dynamic_cast(object, *(void **)(im + 0x2ae3230), 0);
+            if (cast) lobby90 = ((unsigned char *)cast)[0x90];
+        }
+        /* the session's players (0xa90b10 -> 0x43c650: [[session+0x20]+0x30]); the node picks the room menu only with
+         * some (0xeb8b50), else Octane_Lobby_Main, already open */
+        const unsigned char *s20 = s28 ? *(unsigned char **)(s28 + 0x20) : NULL;
+        const int players = s20 ? *(const int *)(s20 + 0x30) : -1;
+        printf("Ranked direct: enter-the-lobby node (%s): [2acc7b0] %s, host flag %d, session players %d, lobby object "
+               "%p cast %p +0x90 %d\n", when, g1 ? "set" : "clear", flag, players, object, cast, lobby90);
+        if (!g1 || !s28 || !cast || !lobby90 || players <= 0) return;
+        /* 01/12 test 14: [[0x2a30500]+0x28]+0xc is the session's host flag (0xa177d0: set -> "lobby_quit_host", clear
+         * -> "lobby_quit_guest"). The node is the guests' side of the host's "go to the lobby" (0xebd380 sends it), so
+         * it returns at once for a host, whose own screen the menu's "Go to lobby" opens in the normal way. Test 15:
+         * with the flag cleared for the call, the host's screen came up but no countdown nor map vote started. So a
+         * host gets the node's own steps with its flag left alone: lobby type 1, the room's screen opened and the
+         * online menu closed (runtime_online_mode_open_matchmaking_room); a guest gets the node. */
+        if (flag) {
+            unsigned char *state = lobby_state ? *lobby_state : NULL;
+            const int matchmaking = 1;
+            if (state) memcpy(state + 0x160, &matchmaking, sizeof matchmaking);
+            const int opened = runtime_online_mode_open_matchmaking_room();
+            printf("Ranked direct: the room's host: its screen %s\n", opened ? "opened" : "not opened");
+            if (opened) { direct_host_opened_at = check_clock(); direct_host_notice_sent = 0; }
+        } else {
+            unsigned char node[0x40] = {0};
+            const int lobby_type = 1;   /* matchmaking: Octane_Lobby_Matchmaking */
+            memcpy(node + 0x20, &lobby_type, 4);
+            native_enter_lobby_node(node);
+            puts("Ranked direct: enter-the-lobby node run (a guest)");
+        }
+    } else {
+        printf("Ranked direct: enter-the-lobby node (%s): no USA addresses, not run\n", when);
+    }
+}
+static uint64_t direct_room, direct_until, direct_next_log, direct_lobby_at, direct_ready_at, direct_search_at,
+                direct_idle_since, online_root_seen_ms;
+/* In a private room, for the background search (01/12, the user: not in matchmaking nor private rooms): one entered
+ * through Private Match and not left (entry_private until the menus come back), or a session shared with others
+ * that is no public match (an invitation's room, a party). The game's own private flag is no use here: the online
+ * menu's party of one reads as private. */
+static int queue_private_room(void) {
+    if (runtime_public_match_active()) return 0;
+    if (__atomic_load_n(&entry_private, __ATOMIC_SEQ_CST) && !__atomic_load_n(&menu_party_returned, __ATOMIC_SEQ_CST))
+        return 1;
+    return runtime_online_mode_room_players() > 1;
+}
 static void (ABI *native_start_matchmaking)(void);       /* startMatchMaking_VSC */
+static void (ABI *native_use_async_matchmaking)(unsigned char); /* setUseAsyncMatchMaking_VSC's setter (0x104bbb0) */
+/* The last public search's matchmaking game type and playlist (network +0x13c / +0x140, written by the mode select's
+ * setMatchmakingGameType_VSC / setMatchmakingPlaylistId_VSC): the direct entry skips that screen and puts them back.
+ * 01/12 test 6: a lobby reached from outside, after a private room, kept other values and its search never started. */
+static int mm_known, mm_game_type, mm_playlist;
+/* Kept between sessions next to the settings (ryunet_matchmaking.txt), so the first direct entry after a restart
+ * has them too. */
+static void mm_values_path(char *path, size_t size) {
+    const char *cfg = getenv("BB_LAUNCHER_CONFIG");
+    if (!cfg || !*cfg) cfg = getenv("BB_CONFIG");
+    const char *slash = cfg ? strrchr(cfg, '/') : NULL, *bslash = cfg ? strrchr(cfg, '\\') : NULL;
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+    if (slash) snprintf(path, size, "%.*s/ryunet_matchmaking.txt", (int)(slash - cfg), cfg);
+    else snprintf(path, size, "ryunet_matchmaking.txt");
+}
+static void mm_values_save(void) {
+    char path[600];
+    mm_values_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "game_type=%d\nplaylist=%d\n", mm_game_type, mm_playlist);
+    fclose(f);
+}
+static void mm_values_load(void) {
+    if (mm_known) return;
+    char path[600], line[64];
+    mm_values_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    int type = -1, playlist = -1;
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "game_type=", 10)) type = atoi(line + 10);
+        else if (!strncmp(line, "playlist=", 9)) playlist = atoi(line + 9);
+    }
+    fclose(f);
+    if (type >= 0 && type != 2 && playlist >= 0) { mm_game_type = type; mm_playlist = playlist; mm_known = 1; }
+}
 static void (ABI *native_load_level)(const char *, void *); /* the zone loaded by name (0x1043dd0) */
 int runtime_online_mode_quit_race(void);                  /* runtime_online_mode.c */
 const char *rr_current_level(void);                       /* runtime_replay.c */
@@ -2771,9 +2982,11 @@ void runtime_public_itemless_ranked_direct(int mode, uint64_t room) {
     direct_room = room;
     direct_phase = DIRECT_LEAVE;
     direct_quit_sent = direct_load_sent = 0;
-    direct_lobby_at = 0;
+    direct_lobby_at = direct_ready_at = direct_idle_since = 0;
+    direct_attempts = 0;
     direct_until = check_clock() + 60000;
     direct_next_log = 0;
+    runtime_ranked_status(1);   /* asked now: the search is refused until the server's Ranked status is known */
     printf("Ranked direct: into Ranked %s, room %llu (load %s, start %s)" "\n", direct_mode ? "Itemless" : "Normal",
            (unsigned long long)room, native_load_level ? "found" : "missing", native_start_matchmaking ? "found" : "missing");
 }
@@ -2786,7 +2999,56 @@ static void ranked_direct_stop(const char *why) {
 static void ranked_direct_watch(void) {
     if (direct_phase == DIRECT_OFF) return;
     const uint64_t now = check_clock();
-    if (runtime_public_match_active() && ranked_selected) { ranked_direct_stop("the Ranked search started"); return; }
+    if (direct_phase == DIRECT_ROOM) {
+        /* After the search the online menu can stay on screen: always for the room's host (01/12 tests 9-14; the
+         * guests get the room's screen from the game). The menus' enter-the-lobby node (0xeb81c0, lobby type 1,
+         * see enter_lobby_node) opens it: run 3 s after this player is in the room (party state 8) if the screen is
+         * still not open, again every 2.5 s, 3 times at most. */
+        if (runtime_online_mode_matchmaking_screen()) {
+            /* 01/12 test 15: the host's screen opened by us sat in the room with no countdown nor map vote. The
+             * session's "entered the lobby" notice reached it before it was open (the guests' screens get theirs
+             * open); it is sent again 1 s after, the screen running. */
+            if (!direct_host_opened_at) { ranked_direct_stop("the room's screen is open"); return; }
+            if (!direct_host_notice_sent && now - direct_host_opened_at >= 1000) {
+                direct_host_notice_sent = 1;
+                const char *menu = NULL;
+                if (enter_gate_image) {
+                    unsigned char *race = *(unsigned char **)(enter_gate_image + 0x2acde48);
+                    menu = race ? *(const char **)(race + 0xdf0) : NULL;
+                }
+                printf("Ranked direct: the host's room screen: the game's entered-the-lobby notice to %s\n",
+                       menu ? menu : "(no name)");
+                if (native_enter_lobby_notice) native_enter_lobby_notice(0);
+                direct_host_opened_at = 0;
+                ranked_direct_stop("the room's screen is open (host)");
+            }
+            return;
+        }
+        if (now > direct_room_until) { ranked_direct_stop("no room screen to open (20 s)"); return; }
+        unsigned char *party = party_manager ? *party_manager : NULL;
+        const int state = party ? *(int *)(party + 0x54) : -1, following = runtime_room_mode_following();
+        if (state == 8 && !direct_room_joined_at) direct_room_joined_at = now;
+        if (direct_room_notice_sent < 3 && native_enter_lobby_node && !following && state == 8 &&
+            now - direct_room_joined_at >= 3000u + 2500u * (unsigned)direct_room_notice_sent) {
+            ++direct_room_notice_sent;
+            enter_lobby_node("in the room, the online menu still on screen");
+        } else if (!direct_room_notice_sent && now >= direct_next_log) {
+            direct_next_log = now + 2000;
+            printf("Ranked direct: room screen wait: node %s, following %d, party %d, found %d\n",
+                   native_enter_lobby_node ? "found" : "missing", following, state, runtime_public_found_room());
+        }
+        return;
+    }
+    if (runtime_public_match_active() && ranked_selected) {
+        printf("Ranked direct: the Ranked search started\n");
+        direct_phase = DIRECT_ROOM;
+        direct_search_at = now;
+        direct_room_until = now + 20000;
+        direct_room_notice_sent = 0;
+        direct_room_joined_at = direct_host_opened_at = 0;
+        direct_host_notice_sent = 0;
+        return;
+    }
     if (now > direct_until) {
         ranked_direct_stop("not in within 60 s");
         notice("Could not enter the Ranked room. Open Online > Ranked to join it.");
@@ -2799,12 +3061,17 @@ static void ranked_direct_watch(void) {
         direct_next_log = now + 2000;
         unsigned char *manager = match_session_manager ? *match_session_manager : NULL;
         unsigned char *party = party_manager ? *party_manager : NULL;
-        printf("Ranked direct: step %d level %s race %d private %d manager +28=%p +30=%d party+54=%d" "\n", direct_phase,
-               level ? level : "-", runtime_replay_race_active(), runtime_online_mode_in_private(),
-               manager ? *(void **)(manager + 0x28) : NULL, manager ? manager[0x30] : -1, party ? *(int *)(party + 0x54) : -1);
+        unsigned char *network = network_manager ? *network_manager : NULL;
+        printf("Ranked direct: step %d level %s loading %d race %d private %d manager +28=%p +30=%d party+54=%d net+228=%d" "\n",
+               direct_phase, level ? level : "-", runtime_level_loading(), runtime_replay_race_active(), queue_private_room(),
+               manager ? *(void **)(manager + 0x28) : NULL, manager ? manager[0x30] : -1, party ? *(int *)(party + 0x54) : -1,
+               network ? network[0x228] : -1);
     }
     switch (direct_phase) {
     case DIRECT_LEAVE:
+        /* a level loading (02/12: the go came on a race's loading screen; the race was not active yet, the entry
+         * went on to wait for the main menu and stayed there once the race had loaded): wait for it first */
+        if (runtime_level_loading()) return;
         if (runtime_replay_race_active()) {
             if (!direct_quit_sent) {
                 direct_quit_sent = 1;
@@ -2820,6 +3087,13 @@ static void ranked_direct_watch(void) {
             direct_lobby_at = now;
             return;
         }
+        if (runtime_level_loading()) return;
+        if (runtime_replay_race_active()) {   /* a race loaded meanwhile: out of it first */
+            direct_phase = DIRECT_LEAVE;
+            direct_quit_sent = 0;
+            puts("Ranked direct: a race loaded meanwhile: leaving it first");
+            return;
+        }
         if (menu && !direct_load_sent && native_load_level) {
             direct_load_sent = 1;
             puts("Ranked direct: loading the online lobby");
@@ -2827,37 +3101,167 @@ static void ranked_direct_watch(void) {
         }
         return;
     case DIRECT_MENU:
-        if (runtime_online_mode_in_private()) return;   /* a private room: its player leaves it first (for now) */
-        /* the online menu on screen (its root took the focus since we got here, or it was there already) */
-        if (!online_root_seen_ms || now - direct_lobby_at < 1500 ||
-            (online_root_seen_ms < direct_lobby_at && now - direct_lobby_at < 6000))
+        if (queue_private_room()) return;   /* a private room: its player leaves it first (for now) */
+        if (!lobby) {   /* left the online lobby meanwhile (01/12 test 7: Go to lobby was pressed on the main menu) */
+            direct_phase = DIRECT_LOBBY;
+            direct_load_sent = 0;
+            direct_lobby_at = direct_ready_at = direct_idle_since = 0;
             return;
+        }
+        /* The online menu on screen: the lobby level finished loading (runtime_level_loading), then 2 s for its menu
+         * (01/12 test: loaded by name, the game's own "online flag" reads private (its party of one) and the main
+         * root never reports its focus: both waited forever). The root's focus, when it comes, is enough. */
+        if (runtime_level_loading()) { direct_ready_at = 0; return; }
+        if (!direct_ready_at) direct_ready_at = now;
+        if (!(online_root_seen_ms > direct_lobby_at && now - direct_lobby_at >= 1500) && now - direct_ready_at < 2000)
+            return;
+        {
+            /* The party settled: idle (state 1) for 3 s. 01/12 test 5: right after a lobby loaded by name, the game
+             * still resets the party once (0xa181fd, after the party server's session answer); a search started before
+             * that was wiped and the player stayed on "Entering...". The normal way is slower than that anyway. */
+            unsigned char *party = party_manager ? *party_manager : NULL;
+            if (!party || *(int *)(party + 0x54) != 1) { direct_idle_since = 0; return; }
+            if (!direct_idle_since) direct_idle_since = now;
+            if (now - direct_idle_since < 3000) return;
+        }
+        /* The server's Ranked status known and open (runtime_ranked.c): start_search refuses a Ranked search before it
+         * (01/12 test 7: the Ranked menu asks for it when it opens; the direct entry skips that menu, so its first Go to
+         * lobby was refused unseen and only a later one searched). */
+        if (runtime_ranked_status(0) != 1) return;
+        ++direct_attempts;
         ranked_request_apply(direct_mode, direct_room, now, "the background search (direct)");
         __atomic_store_n(&ranked_request_notice, 0, __ATOMIC_SEQ_CST);
         selected = direct_mode == 1;
         ranked_selected = 1;
         direct_phase = DIRECT_SEARCH;
+        {
+            /* The network manager's +0x228 (async matchmaking) ON BEFORE Go to lobby, as the normal way has it: the
+             * party then goes 2 -> registers (0xa53a30 from the manager's update 0xa53560) -> 6 -> its search -> 7.
+             * 01/12 tests: without it the party waited in 2 for the manager's session (+0x28, party state machine
+             * 0xa56860); set only 1.5 s later, the registration took the party straight from 2 to 7, no search. */
+            unsigned char *network = network_manager ? *network_manager : NULL;
+            mm_values_load();
+            if (network && mm_known) {
+                memcpy(network + 0x13c, &mm_game_type, sizeof mm_game_type);
+                memcpy(network + 0x140, &mm_playlist, sizeof mm_playlist);
+            }
+            if (network) {
+                int type = 0, playlist = 0;
+                memcpy(&type, network + 0x13c, sizeof type);
+                memcpy(&playlist, network + 0x140, sizeof playlist);
+                printf("Ranked direct: matchmaking game type %d, playlist %d (%s)" "\n", type, playlist,
+                       mm_known ? "from the last search" : "not known yet: as the game has them");
+            }
+            if (network && !network[0x228]) {
+                /* the mode select's own setUseAsyncMatchMaking_VSC: +0x228 and the match manager told (0xa9ea60) */
+                if (native_use_async_matchmaking) native_use_async_matchmaking(1);
+                else network[0x228] = 1;
+                printf("Ranked direct: async matchmaking on before Go to lobby" "\n");
+            }
+            /* 01/12 test 8: three from outside made a room together, but its host's screen stayed on the online
+             * menu: the lobby type was not 1, so on entering the room the game opened Octane_Lobby_Main. */
+            unsigned char *state = lobby_state ? *lobby_state : NULL;
+            if (state) {
+                int was = 0;
+                const int matchmaking = 1;
+                memcpy(&was, state + 0x160, sizeof was);
+                memcpy(state + 0x160, &matchmaking, sizeof matchmaking);
+                printf("Ranked direct: lobby type %d -> 1 (the matchmaking room's menu)" "\n", was);
+            }
+        }
         printf("Ranked direct: the online menu is up: Go to lobby (startMatchMaking_VSC)" "\n");
+        {   /* 01/12 test 18 (Lobby watch): the lobby object's _isPrivateGame (+0x44) was 1 in all three games from the
+             * online lobby's load on, so the matchmaking room was taken for a private one: no map countdown nor vote
+             * (a private room waits for its host's Start). The mode select's own setIsPrivateGame_VSC(false)
+             * (0x1210850 -> 0xf505a0: that byte only), which this way skips, done here. */
+            unsigned char *lobby = lobby_object_now();
+            if (lobby) {
+                printf("Ranked direct: the lobby's private flag %d -> 0 (setIsPrivateGame false, as the mode select)\n",
+                       lobby[0x44]);
+                lobby[0x44] = 0;
+            } else {
+                puts("Ranked direct: no lobby object: its private flag left as it is");
+            }
+        }
         if (native_start_matchmaking) native_start_matchmaking();
+        /* 01/12 test 16: a host whose room screen opened after the room was made (sent the entered-the-lobby notice
+         * too) never started the map countdown nor the vote: the screen's script missed the room's making and the
+         * players joining. The menu's "Go to lobby" opens it with the search, before all that: done so here (the
+         * search panel first, then the room), as the normal way. */
+        if (!runtime_online_mode_matchmaking_screen()) {
+            const int opened = runtime_online_mode_open_matchmaking_room();
+            printf("Ranked direct: the search/room screen %s with the search\n", opened ? "opened" : "not opened");
+        }
+        direct_search_at = now;
         return;
+    case DIRECT_SEARCH: {
+        /* The party reset while the search was starting (back to 0/1, no search): Go to lobby again, 3 times at most. */
+        unsigned char *party = party_manager ? *party_manager : NULL;
+        const int state = party ? *(int *)(party + 0x54) : -1;
+        if ((state == 0 || state == 1) && now - direct_search_at >= 2000) {
+            if (direct_attempts >= 3) {
+                ranked_direct_stop("the party reset 3 times, no search");
+                notice("Could not enter the Ranked room. Open Online > Ranked to join it.");
+                return;
+            }
+            printf("Ranked direct: the game reset the party (state %d), no search: Go to lobby again\n", state);
+            direct_phase = DIRECT_MENU;
+            direct_idle_since = 0;
+        }
+        return;
+    }
     default:
         return;
+    }
+}
+
+/* Matchmaking watch (01/12, the background search's direct entry, test build): the party's and the match manager's
+ * state written each time it changes, in the normal way into Ranked as in the direct one, to compare them. */
+static void matchmaking_watch(void) {
+    unsigned char *manager = match_session_manager ? *match_session_manager : NULL;
+    unsigned char *party = party_manager ? *party_manager : NULL;
+    unsigned char *network = network_manager ? *network_manager : NULL;
+    if (!manager || !party || !network) return;
+    unsigned char *session = *(unsigned char **)(manager + 0x28);
+    char now_text[200];
+    snprintf(now_text, sizeof now_text, "party %d priv %d | mgr +10 %d +18 %d +20 %d +28 %d (+30 %d) +30 %d +31 %d +33 %d | net +228 %d +144 %d type %d playlist %d lobby %d",
+             *(int *)(party + 0x54), party[0x6c], *(void **)(manager + 0x10) != NULL, *(void **)(manager + 0x18) != NULL,
+             *(void **)(manager + 0x20) != NULL, session != NULL, session ? *(void **)(session + 0x30) != NULL : -1,
+             manager[0x30], manager[0x31], manager[0x33], network[0x228], network[0x144], *(int *)(network + 0x13c),
+             *(int *)(network + 0x140), lobby_state && *lobby_state ? *(int *)((unsigned char *)*lobby_state + 0x160) : -1);
+    static char last[200];
+    if (strcmp(now_text, last)) {
+        snprintf(last, sizeof last, "%s", now_text);
+        const char *level = rr_current_level();
+        printf("MM watch: %s | %s" "\n", now_text, level ? level : "-");
     }
 }
 
 void runtime_public_itemless_poll_ranked_request(void) {
     static uint64_t next_check;
     const uint64_t now = check_clock();
+    matchmaking_watch();
     runtime_ranked_queue_tick();
     ranked_direct_watch();
     const int queue_want = __atomic_exchange_n(&queue_request, -1, __ATOMIC_SEQ_CST);
     if (queue_want == 2 && runtime_ranked_queue_state()) {
         runtime_ranked_queue_leave("cancelled from the menu");
+        if (direct_phase != DIRECT_OFF) ranked_direct_stop("the background search was cancelled");
         notice("Background Ranked search cancelled.");
+    } else if ((queue_want == 0 || queue_want == 1) && !runtime_ranked_queue_state() &&
+               (queue_private_room() || runtime_public_match_active())) {
+        /* 01/12, the user: the background search goes with anything but online matchmaking and private rooms */
+        notice("The background Ranked search is not available in online matchmaking or private rooms.");
     } else if ((queue_want == 0 || queue_want == 1) && !runtime_ranked_queue_state() && runtime_net_is_online() &&
-               !runtime_public_match_active() && ranked_entry_allowed() && ranked_account_allowed()) {
+               ranked_entry_allowed() && ranked_account_allowed()) {
         runtime_ranked_queue_join(queue_want);
         notice("Searching Ranked in the background... you will be told when the match is ready.");
+    }
+    /* Into a private room while searching (its invitation, or one created): out of the queue, said once. Not while
+     * the search's own entry is under way (the online lobby it loads is no private room anyway). */
+    if (runtime_ranked_queue_state() == 1 && queue_private_room()) {
+        runtime_ranked_queue_leave("a private room");
+        notice("Background Ranked search cancelled: you are in a private room.");
     }
     if (__atomic_exchange_n(&bot_join_ready, 0, __ATOMIC_SEQ_CST)) {
         const int mode = __atomic_load_n(&bot_join_mode, __ATOMIC_SEQ_CST);
@@ -3348,11 +3752,21 @@ static void *ABI start_search(void **result, void *self, const char *raw, unsign
     const int mm_role = matchmaking_party_host(mm_host);
     runtime_party_server_matchmaking(mm_role == 1, mm_host);
     if (ranked_selected) {
-        if (!ranked_entry_allowed()) { *result = NULL; return result; }
-        if (runtime_ranked_status(0) != 1) { *result = NULL; return result; }
+        /* each refusal named in the log (01/12: the background search's direct entry was refused here unseen) */
+        if (!ranked_entry_allowed()) {
+            fprintf(stderr, "Public matchmaking: Ranked search refused (entry not allowed)\n");
+            *result = NULL; return result;
+        }
+        if (runtime_ranked_status(0) != 1) {
+            fprintf(stderr, "Public matchmaking: Ranked search refused (the server's Ranked status is not known/open yet)\n");
+            *result = NULL; return result;
+        }
         /* A pending check never blocks or pops a notice: the search document carries the party,
          * and the server validates it in its own asynchronous startSearch, like the game does. */
-        if (ranked_party_check(raw) == 0) { *result = NULL; return result; }
+        if (ranked_party_check(raw) == 0) {
+            fprintf(stderr, "Public matchmaking: Ranked search refused (party check)\n");
+            *result = NULL; return result;
+        }
     }
     pthread_mutex_lock(&mode_lock);
     uint64_t previous_mark=public_search_since ? public_search_since : matchmaking_search ? search_mark : 0;
@@ -3365,6 +3779,18 @@ static void *ABI start_search(void **result, void *self, const char *raw, unsign
     if (!selected && !ranked_selected) matchmaking_search=1;
     pthread_mutex_unlock(&mode_lock);
     fprintf(stderr, "Public matchmaking: starting %s %s search\n", ranked_selected ? "RANKED" : "CASUAL", selected ? "ITEMLESS" : "NORMAL");
+    if (network_manager && *network_manager) {
+        const unsigned char *net = *network_manager;
+        int type = 0, playlist = 0;
+        memcpy(&type, net + 0x13c, sizeof type);
+        memcpy(&playlist, net + 0x140, sizeof playlist);
+        fprintf(stderr, "Public matchmaking: game type %d, playlist %d\n", type, playlist);
+        if (type != 2 && playlist >= 0 &&   /* 2: Battle */
+            (!mm_known || type != mm_game_type || playlist != mm_playlist)) {
+            mm_game_type = type; mm_playlist = playlist; mm_known = 1;
+            mm_values_save();
+        }
+    }
     if (!selected && !ranked_selected) {
         void *r = native_search(result, self, raw, limit, response);
         if (!*result) runtime_public_itemless_reset();
@@ -4223,6 +4649,7 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
     native_join=(Join)(image+targets[0]); native_create=(Create)(image+targets[1]);
     native_update=(Join)(image+targets[2]); native_merge=(Create)(image+targets[3]);
     network_manager=(void **)(image+0x2acb3d8);
+    lobby_state=(void **)(image+0x2ab3cd8);
     race_racers=(void **)(image+0x2ad4b70);
     race_object_root=(void **)(image+0x2a30500);
     native_take_racer_ownership=(uint64_t (ABI *)(void *,void *))(image+0x4332f0);
@@ -4244,6 +4671,24 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
         const unsigned char *load = image + (0x1043dd0 - shift);
         if (!memcmp(load, "\x55\x48\x89\xe5\x53\x50\x48\x89\xf8", 9))
             native_load_level = (void (ABI *)(const char *, void *))load;
+        /* setUseAsyncMatchMaking's setter (0x104bbb0): mov rcx,[rip+network]; mov al,[rcx+0x228]; test al,al */
+        const unsigned char *async = image + (0x104bbb0 - shift);
+        if (!memcmp(async, "\x48\x8b\x0d", 3) && !memcmp(async + 7, "\x8a\x81\x28\x02\x00\x00\x84\xc0", 8))
+            native_use_async_matchmaking = (void (ABI *)(unsigned char))async;
+        /* the menus' enter-the-lobby node (0xeb81c0): push rbp; mov rbp,rsp; push r15; push r14; push r12; push rbx;
+         * sub rsp,0x50 */
+        const unsigned char *enter = image + (0xeb81c0 - shift);
+        if (!memcmp(enter, "\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x54\x53\x48\x83\xec\x50", 15))
+            native_enter_lobby_node = (void (ABI *)(void *))enter;
+        /* the entered-the-lobby notice (0xebb080): the same prologue, sub rsp,0x10 */
+        const unsigned char *notice_fn = image + (0xebb080 - shift);
+        if (!memcmp(notice_fn, "\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x54\x53\x48\x83\xec\x10", 15))
+            native_enter_lobby_notice = (void (ABI *)(unsigned char))notice_fn;
+        /* its checks, logged (USA addresses only); the cast 0x3dbf90: push rbp; mov rbp,rsp */
+        if (!shift && !memcmp(image + 0x3dbf90, "\x55\x48\x89\xe5", 4)) {
+            enter_gate_image = image;
+            native_dynamic_cast = (void *(ABI *)(void *, void *, int))(image + 0x3dbf90);
+        }
     }
     native_return_to_lobby=(void (ABI *)(void))(image+0xa9cbe0);
     native_notice=(Notice)(image+0xa548e0);

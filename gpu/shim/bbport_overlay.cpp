@@ -39,6 +39,8 @@
 #include "../../src/runtime_replay_list.h"
 #include "../../src/runtime_net_ping.h"
 #include "../../src/runtime_avatars.h"
+#include "../../src/runtime_party_room.h"
+extern "C" int runtime_room_members(char out[][24], int max);   // src/runtime_public_itemless.c: the party's roster
 #include <cctype>
 #include <map>
 #include "imgui.h"
@@ -694,6 +696,7 @@ void PollFriends() {
     if (!privacy_sent) { // the server learns "appear offline" once per game
         privacy_sent = true;
         runtime_friends_set_hidden(s.friends_hide_me);
+        runtime_party_server_set_closed(s.room_closed);
         runtime_spectate_set_share(s.spectate_share);
         runtime_chat_set_enabled(s.chat_enabled);
         runtime_chat_set_public(s.chat_public);
@@ -717,7 +720,7 @@ void PollFriends() {
     }
     char name[RF_NAME];
     for (int kind; (kind = runtime_friends_take_event(name));) {
-        const bool own = kind == RF_EVENT_INVITED || kind == RF_EVENT_NO_ONE_ONLINE;
+        const bool own = kind == RF_EVENT_INVITED || kind == RF_EVENT_NO_ONE_ONLINE || kind >= RF_EVENT_ROOM_KICKED;
         if ((s.friends_no_notices && !own) || (s.friends_hide_activity && kind == RF_EVENT_ONLINE)) {
             continue;
         }
@@ -757,6 +760,24 @@ void PollFriends() {
         case RF_EVENT_ACCEPTED:
             title = BbSettings::MenuText("New friend", "Новый друг");
             detail = BbSettings::MenuText("accepted your request", "принял ваш запрос");
+            break;
+        // joining a room (src/runtime_party_room.h): name is its host
+        case RF_EVENT_ROOM_CLOSED:
+            title = BbSettings::MenuText("Closed group", "Закрытая группа");
+            detail = BbSettings::MenuText("this player has their group closed: ask them for an invitation",
+                                          "у этого игрока закрытая группа: попросите приглашение");
+            break;
+        case RF_EVENT_ROOM_KICKED:
+            title = BbSettings::MenuText("Can't join yet", "Пока нельзя войти");
+            detail = BbSettings::MenuText("kicked you: you can join again in a few seconds", "выгнал вас: войти снова можно через несколько секунд");
+            break;
+        case RF_EVENT_ROOM_FULL:
+            title = BbSettings::MenuText("Room full", "Комната заполнена");
+            detail = BbSettings::MenuText("has no free place in their room", "в комнате нет мест");
+            break;
+        case RF_EVENT_KICKED_OUT:
+            title = BbSettings::MenuText("Kicked from the room", "Вас выгнали из комнаты");
+            detail = BbSettings::MenuText("kicked you from their room", "выгнал вас из своей комнаты");
             break;
         default: continue;
         }
@@ -1122,9 +1143,69 @@ void RankedTab() {
         "в это время закрыт. Когда наберётся достаточно игроков, матч готов."));
 }
 
+/// The host's part of the Room tab (src/runtime_party_room.h): who may join their group or private room, and a
+/// Kick button by each player. Shown while this player owns the session they are in.
+void RoomHostSection() {
+    auto& s = BbSettings::Get();
+    int server_closed = 0;
+    if (!runtime_party_server_room_host(&server_closed)) return;
+    MenuSection(BbSettings::MenuText("Who can join your group", "Кто может войти в вашу группу"));
+    int closed = s.room_closed ? 1 : 0;
+    bool changed = ImGui::RadioButton(BbSettings::MenuText("Open: any friend can join", "Открытая: может войти любой друг"),
+                                      &closed, 0);
+    changed |= ImGui::RadioButton(BbSettings::MenuText("Closed: only players you invite", "Закрытая: только приглашённые"),
+                                  &closed, 1);
+    if (changed) {
+        s.room_closed = closed != 0;
+        BbSettings::Save();
+        runtime_party_server_set_closed(closed);
+    }
+    ImGui::TextDisabled("%s", BbSettings::MenuText(
+        "Closed: friends can't use Join on your group or private room; an invitation from you (Friends > Invite, or "
+        "the game's Invite) lets that player in for 5 minutes. It applies to every room you host.",
+        "Закрытая: друзья не могут нажать «Войти» в вашу группу или комнату; ваше приглашение (Друзья > Пригласить "
+        "или «Пригласить» в игре) впускает игрока на 5 минут. Действует для всех ваших комнат."));
+
+    // Kick: the party's roster (not in a public match: those players are the matchmaking's, not the host's)
+    if (runtime_public_match_active()) return;
+    char members[8][24];
+    const int n = runtime_room_members(members, 8);
+    const char* me = runtime_np_get_online_name();
+    static char asking[24] = "";   // the player whose kick waits for a confirmation
+    int shown = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!members[i][0] || (me && !SDL_strcasecmp(members[i], me))) continue;
+        if (!shown++) ImGui::Spacing();
+        ImGui::PushID(i);
+        ImGui::AlignTextToFramePadding();
+        Avatar(members[i]);
+        ImGui::TextUnformatted(members[i]);
+        ImGui::SameLine();
+        if (!std::strcmp(asking, members[i])) {
+            if (ImGui::Button(BbSettings::MenuText("Kick: yes", "Выгнать: да"))) {
+                runtime_party_server_kick(members[i]);
+                asking[0] = 0;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(BbSettings::MenuText("Cancel", "Отмена"))) asking[0] = 0;
+        } else if (ImGui::Button(BbSettings::MenuText("Kick", "Выгнать"))) {
+            std::snprintf(asking, sizeof asking, "%s", members[i]);
+        }
+        ImGui::PopID();
+    }
+    if (shown) {
+        ImGui::TextDisabled("%s", BbSettings::MenuText(
+            "A kicked player leaves the room and can't come back for 10 seconds. Players with an older version are "
+            "not sent out by their game.",
+            "Выгнанный игрок покидает комнату и не может вернуться 10 секунд. Игроков со старой версией "
+            "их игра не выводит."));
+    }
+}
+
 void RoomTab() {
     auto& s = BbSettings::Get();
     ChatSection();
+    RoomHostSection();
     MenuSection(BbSettings::MenuText("Players in the room", "Игроки в комнате"));
     if (!InOnlineRoom()) {
         ImGui::TextDisabled("%s", BbSettings::MenuText("You are not in an online room right now.",
@@ -1654,7 +1735,13 @@ void FriendsTab() {
                     char label[64];
                     std::snprintf(label, sizeof label, "\xE2\x9C\x89  %s###invite", BbSettings::MenuText("Invite", "Пригласить"));
                     if (ImGui::Button(label)) act("invite", f.name);
-                    if (f.players > 1) {   // en una sala: entrar directo a la de ese amigo
+                    if (f.players > 1 && f.closed) {   // sala cerrada: solo con invitacion de ese amigo
+                        ImGui::SameLine();
+                        ImGui::TextDisabled("%s", BbSettings::MenuText("Closed group", "Закрытая группа"));
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", BbSettings::MenuText("Only players this friend invites can join.",
+                                                                         "Войти могут только приглашённые этим другом."));
+                    } else if (f.players > 1) {   // en una sala: entrar directo a la de ese amigo
                         ImGui::SameLine();
                         std::snprintf(label, sizeof label, "\xE2\x96\xB6  %s###join", BbSettings::MenuText("Join", "Войти"));
                         if (ImGui::Button(label)) {

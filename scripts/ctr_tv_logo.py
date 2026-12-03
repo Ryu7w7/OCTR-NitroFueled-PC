@@ -24,6 +24,9 @@ from mod_file_paths import resolve
 ENTRY = 'octane_grandprix_crashtv_logo`tga,101.igz'
 ARCHIVES = ('update2.pak', 'update.pak')  # newest first
 ART = Path(__file__).resolve().parent / 'assets' / 'ctr_tv_logo.png'
+# The season's art while the title screen has that theme (scripts/season_art.py chosen_theme: the player's
+# title_theme, else the server's season), the same 512x360 layout.
+SEASON_ART = {'christmas': Path(__file__).resolve().parent / 'assets' / 'ctr_tv_logo_christmas.png'}
 OFF = ('0', 'off', 'no', 'false', 'original')
 FORMAT = 1
 
@@ -72,12 +75,17 @@ def with_art(template, png):
 
 def prepare(game, out, config, env, base):
     """{guest archive: patch file}; none when the game's logo is wanted."""
-    if not wanted(config, env) or not ART.is_file():
+    if not wanted(config, env):
+        return {}
+    from season_art import chosen_theme
+    season = SEASON_ART.get(chosen_theme(config, env))
+    art = season if season and season.is_file() else ART
+    if not art.is_file():
         return {}
     folder = Path(out) / 'ctr_tv_logo'
     archives = [resolve(Path(game) / 'archives' / name) for name in ARCHIVES]
     archives = [a for a in archives if a.is_file()]
-    stamp = {'format': FORMAT, 'art': hashlib.sha256(ART.read_bytes()).hexdigest(),
+    stamp = {'format': FORMAT, 'art': hashlib.sha256(art.read_bytes()).hexdigest(),
              'script': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
              'archives': {a.name: [a.stat().st_size, a.stat().st_mtime_ns] for a in archives},
              'base': {g: hashlib.sha256(Path(p).read_bytes()).hexdigest() for g, p in sorted(base.items())}}
@@ -94,13 +102,13 @@ def prepare(game, out, config, env, base):
                       if f['path'].replace('\\', '/').lower().endswith(ENTRY)), None)
         if entry is None:
             continue
-        new = with_art(bytes(archive.extract(entry)), ART)
+        new = with_art(bytes(archive.extract(entry)), art)
         folder.mkdir(parents=True, exist_ok=True)
         guest = f'/app0/archives/{path.name}'
         target = folder / (path.stem + '.bbpatch')
         archive_patch.write_entries_patch(target, path, guest, {entry['index']: new}, base.get(guest))
         stamp_file.write_text(json.dumps({'stamp': stamp, 'patches': {guest: str(target)}}), encoding='utf-8')
-        say('the port\'s own')
+        say('the season\'s' if art != ART else 'the port\'s own')
         return {guest: target}
     say("the logo is not in the archives; the game's own")
     return {}

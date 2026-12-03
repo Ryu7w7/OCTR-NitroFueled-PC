@@ -138,6 +138,7 @@ static void **gui_manager, **race_finished_type, **local_racers_finished_type;
 static void *cup_ranking_project, *cup_finish_project;
 static void *team_ranking_project;
 static void *lobby_members_project, *hof_project, *ranked_score_project, *matchmaking_project;
+static void *lobby_main_project;   /* the online menu (Octane_Lobby_Main) the game last opened */
 static void *lobby_timer_project;   /* ui/Octane_Lobby_Timer, the lobby's countdown: a project of its own */
 static int matchmaking_private_project;
 static uint64_t ranked_score_started;
@@ -1224,6 +1225,8 @@ static void ABI open_race_project(void **result, void *manager, const char *name
         printf("Online UI: opened %s project=%p root=%p flags=%x alpha=%g\n",
                name, project, root, flags, (double)alpha);
     }
+    if (name && !strcmp(name, "Octane_Lobby_Main"))
+        assign_handle((unsigned char *)&lobby_main_project, result ? *result : NULL);
     if (name && !strcasecmp(name, "Octane_Lobby_Timer")) {
         assign_handle((unsigned char *)&lobby_timer_project, result ? *result : NULL);
         printf("Online UI: lobby timer opened (%p)\n", (void *)handle_object(&lobby_timer_project));
@@ -3549,7 +3552,118 @@ void runtime_stutter_frame(const char *where) {
 #define TIMED(name, call) do { const uint64_t t0_ = runtime_stutter_clock_us(); call; \
     runtime_stutter_note(name, runtime_stutter_clock_us() - t0_); } while (0)
 
+/* The online lobby's karts (the menus' backdrop): now and then one falls through the floor (01/12, the user: on
+ * entering online or back from a race, at random; not seen before). Each racer's kart is watched there: its first
+ * place, the place it comes to rest, and a fall of 8 units below that (z is up: the game's gravity, see
+ * runtime_race_options.c kart_motion) is logged with the time since the lobby loaded and put back at that place,
+ * still, 5 times at most per kart (the backdrop only: no race runs there). A kart moved by the game (a jump of 3
+ * units in a frame, a new slot) starts over. */
+typedef void (ABI *LobbyKartRead)(float *, void *);
+typedef void (ABI *LobbyKartWrite)(void *, const float *);
+static LobbyKartRead lobby_kart_position;      /* 0x3dc720 */
+static LobbyKartWrite lobby_kart_place, lobby_kart_velocity;   /* 0x3dc8e0, 0xbb5060 */
+static struct LobbyKart {
+    void *kart;
+    float first[3], rest[3], last[3];
+    int resting, still_frames, rescues, given_up;
+    /* the height of its first place in this lobby, kept when the game moves it: the lobby's floor is level, and the
+     * game's move to its slot (2674, 7782) came with the height it had fallen to (02/12: -94, -270; -35 rested fine
+     * at -30), so the put-backs at that height fell again 5 times and the kart was gone */
+    float ground;
+    int has_ground;
+} lobby_karts[8];
+static uint64_t lobby_kart_since;
+
+static void lobby_kart_guard(void) {
+    const char *level = rr_current_level();
+    const int lobby = level && !strcasecmp(level, "octane/octane_onlinelobby/octane_onlinelobby") &&
+                      !runtime_level_loading();
+    if (!lobby || !lobby_kart_position || !lobby_kart_place || !lobby_kart_velocity || !racer_manager || !*racer_manager) {
+        if (lobby_kart_since) memset(lobby_karts, 0, sizeof lobby_karts);
+        lobby_kart_since = 0;
+        return;
+    }
+    const uint64_t now = monotonic_ms();
+    if (!lobby_kart_since) lobby_kart_since = now;
+    unsigned char *list = pointer_at(*racer_manager, 0x10);
+    const int count = list ? *(int *)(list + 12) : 0;
+    void **items = list ? pointer_at(list, 0x20) : NULL;
+    for (int i = 0; i < 8; ++i) {
+        struct LobbyKart *k = &lobby_karts[i];
+        unsigned char *racer = items && count <= 8 && i < count ? items[i] : NULL;
+        void *kart = racer ? handle_object((void **)(racer + 0x20)) : NULL;
+        if (kart != k->kart) { memset(k, 0, sizeof *k); k->kart = kart; }
+        if (!kart || k->given_up) continue;
+        float p[3];
+        lobby_kart_position(p, kart);
+        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) continue;
+        if (!k->still_frames && !k->resting && !k->first[0] && !k->first[1] && !k->first[2]) {
+            memcpy(k->first, p, sizeof p);
+            memcpy(k->last, p, sizeof p);
+            k->still_frames = 1;
+            k->ground = p[2];
+            k->has_ground = 1;
+            printf("Lobby kart %d: first at %.2f %.2f %.2f, %llu ms after the lobby loaded\n", i, (double)p[0],
+                   (double)p[1], (double)p[2], (unsigned long long)(now - lobby_kart_since));
+            continue;
+        }
+        const float dx = p[0] - k->last[0], dy = p[1] - k->last[1], dz = p[2] - k->last[2];
+        if (dx * dx + dy * dy + (dz > 0 ? dz * dz : 0) > 9.f) {   /* moved by the game: a new place */
+            const float ground = k->ground;
+            const int has_ground = k->has_ground;
+            memset(k, 0, sizeof *k);
+            k->kart = kart;
+            k->ground = ground;
+            k->has_ground = has_ground;
+            printf("Lobby kart %d: moved by the game to %.2f %.2f %.2f\n", i, (double)p[0], (double)p[1], (double)p[2]);
+            if (has_ground && p[2] < ground - 8.f) {   /* below the floor already: at the floor's height there */
+                static const float still[3] = {0, 0, 0};
+                p[2] = ground + 0.5f;
+                lobby_kart_place(kart, p);
+                lobby_kart_velocity(kart, still);
+                printf("Lobby kart %d: that is below the lobby's floor (first place at z %.2f): put at z %.2f\n", i,
+                       (double)ground, (double)p[2]);
+            }
+            memcpy(k->first, p, sizeof p);
+            memcpy(k->last, p, sizeof p);
+            k->still_frames = 1;
+            continue;
+        }
+        memcpy(k->last, p, sizeof p);
+        if (fabsf(dz) < 0.002f) {
+            if (++k->still_frames >= 20 && !k->resting) {
+                k->resting = 1;
+                memcpy(k->rest, p, sizeof p);
+                printf("Lobby kart %d: at rest at %.2f %.2f %.2f (%.2f below its first place)\n", i, (double)p[0],
+                       (double)p[1], (double)p[2], (double)(k->first[2] - p[2]));
+            }
+        } else {
+            k->still_frames = 1;
+        }
+        const float *home = k->resting ? k->rest : k->first;
+        if (p[2] < home[2] - 8.f) {
+            static const float still[3] = {0, 0, 0};
+            /* never below the lobby's floor: a home under it (a move that came with a fallen height) falls again */
+            const float back_z = k->has_ground && home[2] < k->ground - 8.f ? k->ground + 0.5f : home[2] + 0.5f;
+            const float back[3] = {home[0], home[1], back_z};
+            ++k->rescues;
+            printf("Lobby kart %d: FELL to z %.2f (%s %.2f), %llu ms after the lobby loaded; put back (%d/5)\n", i,
+                   (double)p[2], k->resting ? "rested at" : "first at", (double)home[2],
+                   (unsigned long long)(now - lobby_kart_since), k->rescues);
+            lobby_kart_place(kart, back);
+            lobby_kart_velocity(kart, still);
+            memcpy(k->last, back, sizeof back);
+            k->still_frames = 1;
+            if (k->rescues >= 5) {
+                k->given_up = 1;
+                printf("Lobby kart %d: fell 5 times, left as it is\n", i);
+            }
+        }
+    }
+}
+
 void runtime_online_mode_note_frame(void) {
+    TIMED("lobby karts", lobby_kart_guard());
     TIMED("ranked intro", ranked_intro_skip());
     TIMED("team lobby", team_lobby_frame());
     if (runtime_online_mode_race_running()) {
@@ -4585,6 +4699,59 @@ int runtime_online_mode_matchmaking_cancel(int route) {
     return 1;
 }
 
+/* The search / public room screen (Octane_Lobby_Matchmaking, root tag OCTR_PUBLIC_LOBBY) is open. */
+int runtime_online_mode_matchmaking_screen(void) {
+    return handle_object(&matchmaking_project) != NULL;
+}
+
+/* The room's screen opened for a player still on the online menu once in a matchmaking room (the Ranked background
+ * search's direct entry, runtime_public_itemless.c), as the menus' enter-the-lobby node 0xeb81c0 does it past its
+ * checks: Octane_Lobby_Matchmaking opened with 0x986820 (the node's options: +0x08 0xfffffffe00000005, +0x18 the
+ * first local player's +0xb0, +0x1c -1; player -1), then Octane_Lobby_Main closed with 0x97e200. The node itself
+ * returns at once for the session's host (its guests' side of the host's "go to the lobby"); run with the host flag
+ * cleared, the screen came up but no map countdown nor vote started (01/12 test 15). Returns 1 when opened. */
+int runtime_online_mode_open_matchmaking_room(void) {
+    if (handle_object(&matchmaking_project)) return 0;
+    if (!open_project || !gui_manager || !*gui_manager || !finish_project_context) {
+        puts("Online UI: the room's screen: no open function");
+        return 0;
+    }
+    int local = -1;
+    void *list = player_manager && *player_manager ? pointer_at(*player_manager, 0x10) : NULL;
+    const int count = list ? *(const int *)((unsigned char *)list + 0xc) : 0;
+    unsigned char **items = list ? pointer_at(list, 0x20) : NULL;
+    for (int i = 0; items && i < count && i < 64; ++i) {
+        unsigned slot = 0;
+        if (!items[i]) continue;
+        memcpy(&slot, items[i] + 0x20, 4);
+        if (slot < 8) { memcpy(&local, items[i] + 0xb0, 4); break; }
+    }
+    unsigned char options[0x28] = {0}, context[0x10] = {0};
+    const uint64_t kind = 0xfffffffe00000005ull;
+    const int none = -1;
+    memcpy(options + 0x08, &kind, 8);
+    memcpy(options + 0x18, &local, 4);
+    memcpy(options + 0x1c, &none, 4);
+    void *result = NULL;
+    printf("Online UI: opening Octane_Lobby_Matchmaking for the room (local player %d)\n", local);
+    open_project(&result, *gui_manager, "Octane_Lobby_Matchmaking", options, -1, context, 0.0f);
+    finish_project_context(context);
+    assign_handle(context + 8, NULL);
+    assign_handle(context, NULL);
+    const int opened = result != NULL;
+    assign_handle((unsigned char *)&result, NULL);
+    unsigned char *menu = handle_object(&lobby_main_project);
+    if (opened && menu && close_gui_project) {
+        void *keep = NULL;
+        make_handle(&keep, menu);   /* alive until the game is done with it */
+        close_gui_project(*gui_manager, NULL, 0, menu);
+        assign_handle((unsigned char *)&keep, NULL);
+        puts("Online UI: Octane_Lobby_Main closed under the room's screen");
+    }
+    assign_handle((unsigned char *)&lobby_main_project, NULL);
+    return opened;
+}
+
 int runtime_online_mode_matchmaking_timeout(void) {
     return runtime_online_mode_matchmaking_cancel(0);
 }
@@ -5381,10 +5548,15 @@ int runtime_online_mode_ranked_waiting(void) {
 
 /* The players shown in "WAITING x/y": the server's count when it has one (it counts a guest still
  * joining through the relay), else the game's own list. */
+/* The players "WAITING n/m" shows (only shown, nothing waits on it): the room's, and those of its mode waiting in
+ * the background, whose rows read "Reserved..." (02/12, the user: "2/4" with one reserved should read 3/4). */
+int runtime_ranked_queue_reserved(int mode);
 static int ranked_waiting_players(void) {
-    const int players = runtime_public_waiting_for_opponent();
-    if (players) return players;
-    return runtime_online_mode_room_players();
+    int players = runtime_public_waiting_for_opponent();
+    if (!players) players = runtime_online_mode_room_players();
+    if (runtime_ranked_active() && runtime_public_found_room() && !is_private() && !battle_selected())
+        players += runtime_ranked_queue_reserved(runtime_public_itemless_lobby_mode() ? 1 : 0);
+    return players;
 }
 
 /* Ranked: every game, host or guest, keeps its map countdown at 60 while its own list of the room's
@@ -6000,6 +6172,53 @@ static void ABI member_event(unsigned char *self, void *event, void *owner) {
     ranked_member_icons(self);
 }
 
+/* "Reserved..." on empty rows of a Ranked room (02/12, the user): as many as players of that mode wait in the
+ * background (runtime_ranked_queue_reserved, from the server). An empty row's name is the row's own
+ * _waitingForPlayerString (+0x28: the event handler 0x1281810 copies it when the member data's +0x9a is set,
+ * "Waiting on player..."); the rows written here are remembered and given that text back when fewer wait, when
+ * a player takes the row (the game writes the name) or out of the room. Rows not updated for a second are gone
+ * (the list is rebuilt when a player joins). */
+int runtime_ranked_queue_reserved(int mode);
+const char *runtime_text(const char *english);
+static struct { unsigned char *self; uint64_t seen; } reserved_rows[MEMBER_ROWS];
+static void reserved_row(unsigned char *self) {
+    unsigned char *name = pointer_at(self, 0x10);
+    const char *waiting = pointer_at(self, 0x28);
+    if (!name || !waiting) return;
+    const char *text = pointer_at(name, 0x30);
+    const uint64_t now = monotonic_ms();
+    int slot = -1, used = 0;
+    for (int i = 0; i < MEMBER_ROWS; ++i) {
+        if (reserved_rows[i].self && now - reserved_rows[i].seen > 1000) reserved_rows[i].self = NULL;
+        if (!reserved_rows[i].self) continue;
+        if (reserved_rows[i].self == self) slot = i;
+        ++used;
+    }
+    const int in_room = runtime_ranked_active() && runtime_public_found_room() && !is_private() && !battle_selected();
+    const int wanted = in_room ? runtime_ranked_queue_reserved(runtime_public_itemless_lobby_mode() ? 1 : 0) : 0;
+    const char *label = runtime_text("Reserved...");
+    if (slot >= 0) {
+        if (!text || strcmp(text, label)) { reserved_rows[slot].self = NULL; return; }   /* the game wrote it again */
+        if (used > wanted || !placeable_shown(name, NULL)) {   /* fewer wait, or a list not on screen */
+            set_text(name, waiting);
+            reserved_rows[slot].self = NULL;
+            return;
+        }
+        reserved_rows[slot].seen = now;
+        return;
+    }
+    if (used >= wanted || !text || strcmp(text, waiting)) return;   /* not an empty row, or enough reserved */
+    /* only a row on screen: the lobby keeps other member lists (02/12: the guest's reservation went to one not shown) */
+    if (!placeable_shown(name, NULL)) return;
+    for (int i = 0; i < MEMBER_ROWS; ++i) {
+        if (reserved_rows[i].self) continue;
+        set_text(name, label);
+        reserved_rows[i].self = self;
+        reserved_rows[i].seen = now;
+        return;
+    }
+}
+
 static void ABI member_update(unsigned char *self, unsigned char *owner, float dt) {
     original_member_update(self, owner, dt);
     if (runtime_online_mode_in_private()) runtime_public_itemless_guest_room(1);
@@ -6007,6 +6226,7 @@ static void ABI member_update(unsigned char *self, unsigned char *owner, float d
     clan_name(pointer_at(self, 0x10), 2);
     colored_name(pointer_at(self, 0x10), name_colors_allowed());
     ranked_member_icons(self);
+    reserved_row(self);
 }
 
 static void ABI marker_update(unsigned char *self, unsigned char *owner, float dt) {
@@ -6832,6 +7052,10 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     original_race_finished = (RaceFinished)(trampoline + 576);
     original_finish_racer = (SetSeason)(trampoline + 624);
     racer_manager = (void **)(image + 0x2ad4b70);
+    /* the lobby karts' watch: the same three as runtime_elimination.c (one address in both games) */
+    lobby_kart_position = (LobbyKartRead)(image + 0x3dc720);
+    lobby_kart_place = (LobbyKartWrite)(image + 0x3dc8e0);
+    lobby_kart_velocity = (LobbyKartWrite)(image + 0xbb5060);
     racer_faction = (RacerFaction)(image + (0xff1810 - shift));
     play_result_sound = (PlayResultSound)(image + (0x1024340 - shift));
     release_result_sound = (NativeEvent)(image + (0x149d260 - shift));
@@ -7011,8 +7235,15 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
         puts("Native Online: nicknames in color (lobby, race, results)");
     }
     /* the members rows' behavior: only when its slots hold the game's own functions */
+    /* the EU game's functions there start `shift` (16) bytes earlier: only the USA addresses were accepted, and on EU
+     * the rows had no rank icons, crown, speaker, clan tags or "Reserved..." (02/12, the user) */
     unsigned char *member_event_native = pointer_at(image, 0x2774d88), *member_update_native = pointer_at(image, 0x2774d98);
-    if (member_event_native == image + 0x1281810 && member_update_native == image + 0x273fc0) {
+    const int member_event_known = member_event_native == image + 0x1281810 || member_event_native == image + (0x1281810 - shift);
+    const int member_update_known = member_update_native == image + 0x273fc0 || member_update_native == image + (0x273fc0 - shift);
+    if (!member_event_known || !member_update_known)
+        printf("Native Online: the lobby members list keeps the game's rows (event +0x%llx, update +0x%llx)\n",
+               (unsigned long long)(member_event_native - image), (unsigned long long)(member_update_native - image));
+    if (member_event_known && member_update_known) {
         original_member_event = (EventHandler)member_event_native;
         original_member_update = (BehaviorUpdate)member_update_native;
         const EventHandler member_handler = member_event;

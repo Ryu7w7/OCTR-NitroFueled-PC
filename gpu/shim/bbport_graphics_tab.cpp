@@ -38,6 +38,7 @@ extern "C" const char* runtime_text(const char* english); // the game's language
 // only when every hook below is in: a tab or a Quit Game button without its hook would open a
 // menu or a map that does not exist.
 extern "C" int runtime_graphics_tab_ready;
+extern "C" int runtime_port_archive_plain;   // src/runtime_file.c
 
 namespace BbOverlay {
 void OpenMenu(); // bbport_overlay.h (Vulkan headers)
@@ -977,6 +978,9 @@ void PollRefresh() {
 
 void PatchImage(unsigned char* base, std::uint64_t size) {
     if (!BbSettings::Get().graphics_tab) {
+        // 29/11: silent before, and the port's archive (the new tracks' lists) was not served: no Neo Bowser City.
+        runtime_port_archive_plain = 1;
+        std::printf("Graphics tab: off (graphics_tab=0); the port's archive brings only the new tracks\n");
         return;
     }
     // Recognize both 1.21 layouts before installing anything; helpers must match too.

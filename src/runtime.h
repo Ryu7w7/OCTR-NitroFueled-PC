@@ -125,6 +125,7 @@ int runtime_online_team_screen(float rects[4][4]);   /* team screen columns to d
 int runtime_online_mode_room_on(void);           /* in_private as of the last frame, for any thread */
 int runtime_online_mode_public_on(void);         /* a public match's lobby as of the last frame */
 void runtime_load_guard_note(const void *buffer, size_t size); /* the game's stdout/stderr writes: a level load that cannot finish restarts the game (runtime_load_guard.c) */
+int runtime_level_loading(void); /* 1 while a level loads (runtime_load_guard.c) */
 void runtime_presence_tick(void);                /* the game's thread, every frame: Discord presence facts (runtime_presence.c) */
 int runtime_online_mode_private_cup_race(void); /* a race of a private room's CUP is loading or running */
 void runtime_room_mode_hosting(void);
@@ -224,6 +225,8 @@ void runtime_public_itemless_update(void);
 int runtime_matchmaking_view(int *elapsed, int *timeout, int *range, int *ranked);
 void runtime_online_mode_matchmaking_update(unsigned char *root);
 int runtime_online_mode_matchmaking_timeout(void);
+int runtime_online_mode_matchmaking_screen(void);   /* the search / public room screen is open */
+int runtime_online_mode_open_matchmaking_room(void);   /* opens the room's screen over the online menu (1 = opened) */
 int runtime_online_mode_matchmaking_cancel(int route); /* 0 search, 1 room leave, 2 host-closed/Waiting Room */
 void runtime_online_mode_set_return_mode(int index); /* 0 Casual, 1 Itemless, 2 Ranked */
 int runtime_online_mode_return_mode(void);
