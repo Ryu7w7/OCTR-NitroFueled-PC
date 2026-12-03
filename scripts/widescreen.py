@@ -348,7 +348,10 @@ def prepare(game, out, config, env, title_id, app_version, base_patches, *, boot
     effective_config = root / 'bbport.ini'
     effective_config.write_text('\n'.join(lines + [f'{k}={v}' for k, v in effective.items()]) + '\n',
                                 encoding='utf-8')
-    extra = dict(flat.get('environment', {}), BB_TEMPORAL='off', BB_HUD_SCALE=hud)
+    # Temporal AA stays off, except DLSS when the player chose it (experimental): it runs at the
+    # 16:9 scene's own size, DLAA when render_res is the display height (vk_ctr_fsr3.cpp).
+    temporal = 'dlss' if settings.get('temporal') == 'dlss' else 'off'
+    extra = dict(flat.get('environment', {}), BB_TEMPORAL=temporal, BB_HUD_SCALE=hud)
     try:
         extra.update(graphics_overlay(game, out, env, EU if eu else folder, assets))
     except (OSError, ValueError, KeyError, struct_error) as error:

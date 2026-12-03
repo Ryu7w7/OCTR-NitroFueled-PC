@@ -773,6 +773,19 @@ vk::ImageView CtrFsr3::Upscale(VideoCore::ImageId source_id, vk::Format view_for
     auto& depth = *depth_ptr;
     auto& vel = *vel_ptr;
     const u32 w = source.info.size.width, h = source.info.size.height;
+    // sacredfire: a widescreen layout (scripts/widescreen.py) stretches the 16:9 scene to a wider
+    // display. Experimental: upscale at the scene's own shape (DLAA when the heights match); the
+    // display pass then stretches the result as it stretches the scene.
+    if (w && h && out.height >= h &&
+        std::abs(double(w) / h - double(out.width) / out.height) > 0.02) {
+        out = vk::Extent2D{u32(std::lround(double(out.height) * w / h)), out.height};
+        static bool told = false;
+        if (!told) {
+            told = true;
+            std::printf("FSR 3/DLSS: layout display, output kept at the scene's shape %ux%u\n",
+                        out.width, out.height);
+        }
+    }
     // The finished frame, the depth and the velocity share the render size; FSR 3 does not
     // downscale.
     if (depth.info.size.width != w || depth.info.size.height != h ||
