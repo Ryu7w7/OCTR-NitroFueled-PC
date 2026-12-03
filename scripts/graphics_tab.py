@@ -603,7 +603,20 @@ def main():
                 if required:
                     sys.exit(3)
                 tracks = []
-            build(args.game, dest, folder / 'dump', tracks=tracks, menus=menus)
+            try:
+                build(args.game, dest, folder / 'dump', tracks=tracks, menus=menus)
+            except (struct.error, ValueError, IndexError, KeyError) as error:
+                # An Options menu that is not the one the tab is made for (another edition or dump of the game,
+                # 02/12: "pack_into requires a buffer of at least 23918 bytes ... 23890"): the game started with
+                # neither the tab nor the new tracks, which share this archive. The tracks and fixes without the tab.
+                if not menus:
+                    raise
+                print(f"Graphics tab: this game's Options menu is not the expected one ({error}); "
+                      'the tab is left out, the new tracks and game fixes are added')
+                menus = False
+                dest = folder / f'update3-{digest}-{stamp}-tracks.pak'
+                if not dest.is_file():
+                    build(args.game, dest, folder / 'dump', tracks=tracks, menus=False)
         from cache_cleanup import discard_files
         discard_files(folder, [old for old in folder.glob('update3-*.pak') if old != dest])
     except (OSError, ValueError, lzma.LZMAError, zlib.error) as error:
@@ -612,7 +625,7 @@ def main():
             sys.exit(3)
         return
     print(f'Graphics tab: Options menu tab relabelled ({dest.name})' if menus else
-          f'Graphics tab: off (graphics_tab=0); the new tracks and game fixes only ({dest.name})')
+          f'Graphics tab: off; the new tracks and game fixes only ({dest.name})')
     print(f'{output}={dest}')
 
 
