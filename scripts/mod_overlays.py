@@ -7,7 +7,7 @@ import archive_patch
 import mod_strings
 from archive_reader import Archive
 from archive_patch import MAX_ARCHIVE_OVERLAYS
-from mod_components import payload_bytes, under, sha_bytes, plain_path, long_path, replace_bytes
+from mod_components import payload_bytes, under, safe_path, sha_bytes, plain_path, long_path, replace_bytes
 
 
 def file_map(game, target, directories, replacements):
@@ -63,7 +63,11 @@ def compose(game, out, records, base_patches):
             groups.setdefault(op['archive'], []).append((op, Path(folder)))
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     for name, items in groups.items():
-        path = under(game, 'archives/' + name)
+        # The game folder may be the launcher's own view (scripts/mods.py, out/mod-game-*), whose
+        # archives are symbolic links to the real ones when Windows allows them (Developer Mode):
+        # under() resolves the link outside the view and refuses it ("Path escapes root"). The
+        # name is still validated; the link itself was made by the launcher.
+        path = Path(game).joinpath(*safe_path('archives/' + name).parts)
         archive = Archive(path)
         entries = {}
         texts = {}  # index -> {(object, field): text} of every package's localized_strings
