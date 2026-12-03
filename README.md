@@ -401,6 +401,11 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.7](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.7): closed groups and
+  kicks in private rooms and groups; Ranked background search with reserved seats in the room; the
+  lobby members list on the European game; 21:9/32:9 start crash fixed (#317); experimental DLSS/DLAA
+  with ultrawide layouts (#309, JustBuddy); character mods with Developer Mode (#307,
+  SoyAlejandroCalixto); Elimination fixes (Tacho).
 - [v0.9.6](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.6): hotfix: Neo Bowser
   City loads on the European game; Elimination cuts on time before the first lap; the native renderer's
   first shader build survives an antivirus or OneDrive holding its folder.
