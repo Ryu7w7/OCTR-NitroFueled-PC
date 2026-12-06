@@ -2,6 +2,13 @@
   <img src="docs/images/octr-banner.webp" alt="CTR Nitro-Fueled PC">
 </p>
 
+<p align="center">
+  <a href="https://discord.gg/PAT5SJzdXw"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord: Community"></a>
+  <a href="https://octr.ryu7w7.xyz/"><img src="https://img.shields.io/badge/Website-octr.ryu7w7.xyz-0B7DBE?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website: octr.ryu7w7.xyz"></a>
+  <a href="https://ko-fi.com/ryu7w7"><img src="https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Ko-fi: Support"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0%2B-D9A400?style=for-the-badge" alt="License: GPL-2.0+"></a>
+</p>
+
 # OCTR
 
 **Crash Team Racing: Nitro-Fueled (PS4, CUSA13795 v1.21) running natively on Windows and Linux,
