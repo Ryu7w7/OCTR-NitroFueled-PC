@@ -1008,6 +1008,90 @@ static void apply_custom_cup_request(void) {
     }
 }
 
+/* What the overlay reads (runtime_online_mode_cup_tracks, runtime_online_mode_custom_cup_state),
+ * written on the game's thread by the lobby's update; guarded by custom_cup_lock. */
+static CustomCupTrack listed_tracks[CUSTOM_CUP_TRACKS_MAX];
+static int listed_track_count;
+static int shown_can_choose, shown_custom_active;
+static CustomCup shown_custom_cup;
+
+static int track_by_name(const void *a, const void *b) {
+    return strcasecmp(((const CustomCupTrack *)a)->name, ((const CustomCupTrack *)b)->name);
+}
+
+/* The tracks of every game Cup (Gem Cups too), once: the game's Cups do not change. */
+static void list_cup_tracks(void) {
+    if (__atomic_load_n(&listed_track_count, __ATOMIC_ACQUIRE)) return;
+    unsigned char *system = system_data ? *system_data : NULL;
+    unsigned char *cups = system ? pointer_at(system, 0x188) : NULL;
+    if (!cups || !zone_manager) return;
+    int cup_count = 0;
+    memcpy(&cup_count, cups + 12, 4);
+    void **items = pointer_at(cups, 0x20);
+    if (!items || cup_count < 0 || cup_count > 64) return;
+    CustomCupTrack found[CUSTOM_CUP_TRACKS_MAX];
+    int count = 0;
+    for (int i = 0; i < cup_count; ++i) {
+        unsigned char *cup = items[i];
+        int tracks = 0;
+        if (cup) memcpy(&tracks, cup + 12, 4);
+        void **levels = cup ? pointer_at(cup, 0x20) : NULL;
+        for (int j = 0; levels && j < tracks && j < 8 && count < CUSTOM_CUP_TRACKS_MAX; ++j) {
+            const char *path = levels[j] ? pointer_at(levels[j], 0x10) : NULL;
+            if (!path || strlen(path) >= CUSTOM_CUP_PATH) continue;
+            int seen = 0;
+            for (int k = 0; k < count && !seen; ++k) seen = !strcasecmp(found[k].path, path);
+            unsigned char *zone = seen ? NULL : find_zone(*zone_manager, path);
+            if (!zone) continue;
+            const char *name = pointer_at(zone, 0xa0);
+            const char *id = strrchr(path, '/');
+            snprintf(found[count].path, sizeof found[count].path, "%s", path);
+            snprintf(found[count].name, sizeof found[count].name, "%s",
+                     name && *name ? name : id ? id + 1 : path);
+            ++count;
+        }
+    }
+    if (!count) return;
+    qsort(found, (size_t)count, sizeof *found, track_by_name);
+    pthread_mutex_lock(&custom_cup_lock);
+    memcpy(listed_tracks, found, (size_t)count * sizeof *found);
+    __atomic_store_n(&listed_track_count, count, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&custom_cup_lock);
+    printf("Custom Cup: %d race tracks from the game's Cups\n", count);
+}
+
+static void note_custom_cup_state(void) {
+    const int cup_mode = runtime_online_mode_private_cup();
+    const int can = cup_mode && is_private() && !runtime_room_mode_following();
+    const int active = cup_mode && custom_cup_active();
+    pthread_mutex_lock(&custom_cup_lock);
+    shown_can_choose = can;
+    shown_custom_active = active;
+    if (active) shown_custom_cup = active_custom_cup;
+    pthread_mutex_unlock(&custom_cup_lock);
+}
+
+int runtime_online_mode_cup_tracks(CustomCupTrack *tracks, int max) {
+    pthread_mutex_lock(&custom_cup_lock);
+    const int count = listed_track_count < max ? listed_track_count : max;
+    if (count > 0) memcpy(tracks, listed_tracks, (size_t)count * sizeof *tracks);
+    pthread_mutex_unlock(&custom_cup_lock);
+    return count > 0 ? count : 0;
+}
+
+/* Outside the online lobby (its update stopped) nothing can be chosen or is played. */
+int runtime_online_mode_custom_cup_state(int *active, CustomCup *cup) {
+    const uint64_t updated = __atomic_load_n(&lobby_updated_ms, __ATOMIC_RELAXED);
+    const int fresh = updated && monotonic_ms() - updated < 2000;
+    pthread_mutex_lock(&custom_cup_lock);
+    const int can = fresh && shown_can_choose;
+    const int playing = fresh && shown_custom_active;
+    if (cup && playing) *cup = shown_custom_cup;
+    pthread_mutex_unlock(&custom_cup_lock);
+    if (active) *active = playing;
+    return can;
+}
+
 static void ABI private_settings_received(unsigned char *event) {
     apply_pending_online_reset();
     int mode, type;
@@ -4707,6 +4791,8 @@ static void ranked_waiting_timer(void) {
 static void ABI lobby_update(unsigned char *self, unsigned char *owner, float dt) {
     __atomic_store_n(&lobby_updated_ms, monotonic_ms(), __ATOMIC_RELAXED);
     apply_custom_cup_request();
+    list_cup_tracks();
+    note_custom_cup_state();
     const char *tag = owner ? pointer_at(owner, 0x28) : NULL;
     if (tag && (uintptr_t)tag < 0x10000) tag = NULL;
     {   /* the menus this behavior runs in, by their tag: the private room's own (OCTR_PRIVATE_LOBBY) or any other,

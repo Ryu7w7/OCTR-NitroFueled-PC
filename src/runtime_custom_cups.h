@@ -11,6 +11,11 @@
  * game Cup starting with this string and refuses it, as it refuses any unknown Cup. */
 #define CUSTOM_CUP_WIRE_TAG "OCTRCUP1|"
 #define CUSTOM_CUP_WIRE_MAX 256
+#define CUSTOM_CUP_TRACKS_MAX 96
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 typedef struct {
     char name[CUSTOM_CUP_NAME + 1];
@@ -41,4 +46,19 @@ const char *runtime_custom_cups_path(void);
 /* runtime_online_mode.c: the host of a private room in CUP mode plays cup (copied), or a game
  * Cup again with NULL. Any thread; applied on the game's thread at the lobby's next update. */
 int runtime_online_mode_request_custom_cup(const CustomCup *cup);
+
+typedef struct {
+    char path[CUSTOM_CUP_PATH];
+    char name[48]; /* the game's name for it (its language), or the path's id */
+} CustomCupTrack;
+/* The race tracks of the game's Cups, by name, as the game's thread last listed them (any
+ * thread): the number copied, 0 before the game has loaded its Cups. */
+int runtime_online_mode_cup_tracks(CustomCupTrack *tracks, int max);
+/* The room's state as the lobby last saw it (any thread): 1 when this player hosts a private
+ * room in CUP mode and can choose; *active and *cup the custom Cup played there, if any. */
+int runtime_online_mode_custom_cup_state(int *active, CustomCup *cup);
+
+#ifdef __cplusplus
+}
+#endif
 #endif

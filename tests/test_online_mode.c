@@ -1800,6 +1800,37 @@ static void test_region(size_t shift) {
         send_settings(sent);
         assert(*(int *)(sent + 0x3c) == 6 && !strcmp(*(char **)(sent + 0x28), wire));
         free_string(NULL, *(char **)(sent + 0x28) - 16);
+        /* The overlay's view: the game Cups' tracks by name, and the room's custom Cup. */
+        CustomCupTrack listed[CUSTOM_CUP_TRACKS_MAX];
+        assert(runtime_online_mode_cup_tracks(listed, CUSTOM_CUP_TRACKS_MAX) == 4);
+        assert(!strcmp(listed[0].path, "0track") && !strcmp(listed[3].name, "3track"));
+        int playing = 0;
+        CustomCup shown;
+        memset(&shown, 0, sizeof shown);
+        assert(runtime_online_mode_custom_cup_state(&playing, &shown) && playing && custom_cup_equal(&shown, &custom));
+        /* The host chooses another Cup from the overlay's thread: the lobby's update applies it
+         * and publishes the first track, as a Cup change does. */
+        CustomCup other = custom;
+        const int other_order[4] = {0, 2, 3, 1};
+        strcpy(other.name, "Other Cup");
+        for (int i = 0; i < 4; ++i) strcpy(other.tracks[i], paths[other_order[i]]);
+        const int published = published_tracks;
+        assert(runtime_online_mode_request_custom_cup(&other));
+        assert(zone_items[1] == test_handles[3]); /* not before the update */
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        assert(published_tracks == published + 1);
+        assert(runtime_online_mode_custom_cup_state(&playing, &shown) && playing && !strcmp(shown.name, "Other Cup"));
+        assert(!strcmp(*(char **)(card_name + 0x30), "Other Cup"));
+        /* A guest of another host cannot choose. */
+        following_host = 1;
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        assert(zone_items[1] == test_handles[2] && !runtime_online_mode_custom_cup_state(&playing, NULL));
+        following_host = 0;
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
         /* The race index comes from the custom order: the fourth zone is race 2/4. */
         load_map(paths[3], 8);
         assert(runtime_online_mode_private_cup_race() && *(int *)(manager + 0xd68) == 1);
