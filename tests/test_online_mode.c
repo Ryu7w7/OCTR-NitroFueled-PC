@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "runtime_ranked.h"
 #include "runtime_name_colors.h"
+#include "runtime_custom_cups.h"
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
@@ -475,12 +476,17 @@ static void ABI dispatch_lobby(void *project, void *event) {
     ++gui_updates;
 }
 static void ABI publish_track(unsigned char *slot) {
-    assert(*(char **)slot && !strcmp(*(char **)slot, "0track"));
+    /* The first track's map ("0track", or its octane/ path in the custom Cup checks). */
+    assert(*(char **)slot && !strcmp(*(char **)slot, *(char **)(test_zones[0] + 0x10)));
     ++published_tracks;
 }
 static void *ABI lookup_zone(void *manager, const char *map) {
     (void)manager;
     if (map && !strcmp(map, "octane/octane_onlinelobby/octane_onlinelobby")) return lobby_zone;
+    for (int i = 0; map && i < 4; ++i) {
+        const char *path = *(char **)(test_zones[i] + 0x10);
+        if (path && !strcmp(path, map)) return test_zones[i];
+    }
     return map && map[0] >= '0' && map[0] <= '3' ? test_zones[map[0] - '0'] : NULL;
 }
 static void ABI clear_list(unsigned char *list) { memset(list + 12, 0, 4); }
@@ -1761,6 +1767,67 @@ static void test_region(size_t shift) {
     int (ABI *check_finished)(void *) = (void *)(image + (0xf34430 - shift));
     void (ABI *receive_results)(unsigned char *);
     memcpy(&receive_results, image + 0x254c430, sizeof receive_results);
+    {   /* Custom Cups: four tracks of this game in their own order, carried by the game Cup. */
+        const char *paths[4] = {"octane/0track/0track", "octane/1track/1track",
+                                "octane/2track/2track", "octane/3track/3track"};
+        for (int i = 0; i < 4; ++i) put_pointer(test_zones[i], 0x10, paths[i]);
+        const int order[4] = {0, 3, 1, 2};
+        CustomCup custom;
+        memset(&custom, 0, sizeof custom);
+        strcpy(custom.name, "Fede Cup");
+        for (int i = 0; i < 4; ++i) strcpy(custom.tracks[i], paths[order[i]]);
+        char wire[CUSTOM_CUP_WIRE_MAX];
+        assert(custom_cup_encode(&custom, wire, sizeof wire));
+        assert(!strcmp(wire, "OCTRCUP1|Fede Cup|0track|3track|1track|2track"));
+        /* A guest receives it: the carrier stays, the zone list takes the custom order, and the
+         * native receiver sees the first track as for a game Cup. */
+        unsigned char custom_packet[80] = {0};
+        memcpy(custom_packet + 0x20, &racing, 4);
+        memcpy(custom_packet + 0x3c, &cup_mode, 4);
+        put_pointer(custom_packet, 0x28, make_string(NULL, wire));
+        received(custom_packet);
+        assert(runtime_online_mode_private_cup() && *(void **)(manager + 0xd88) == cup_handle);
+        assert(!strcmp(*(char **)(custom_packet + 0x28), paths[0]));
+        assert(*(int *)(selected_list + 12) == 4);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* The lobby card shows the custom name. */
+        card_update(NULL, card, 0.25f);
+        assert(!strcmp(*(char **)(card_name + 0x30), "Fede Cup"));
+        /* Sending the room's settings again carries the custom Cup, not its first track. */
+        unsigned char sent[80] = {0};
+        memcpy(sent + 0x20, &racing, 4);
+        put_pointer(sent, 0x28, make_string(NULL, paths[0]));
+        send_settings(sent);
+        assert(*(int *)(sent + 0x3c) == 6 && !strcmp(*(char **)(sent + 0x28), wire));
+        free_string(NULL, *(char **)(sent + 0x28) - 16);
+        /* The race index comes from the custom order: the fourth zone is race 2/4. */
+        load_map(paths[3], 8);
+        assert(runtime_online_mode_private_cup_race() && *(int *)(manager + 0xd68) == 1);
+        load_map("octane/octane_onlinelobby/octane_onlinelobby", 8);
+        *(int *)(manager + 0xd68) = 0;
+        *race_mode = 1;
+        /* A repeated track, a missing one or a malformed message is refused like an unknown
+         * game Cup: the guest keeps its settings and returns from the race's load. */
+        const char *refused[] = {"OCTRCUP1|Bad|0track|0track|1track|2track",
+                                 "OCTRCUP1|Bad|0track|1track|2track|9track", "OCTRCUP1|Bad|0track"};
+        following_host = 1;
+        for (int i = 0; i < 3; ++i) {
+            put_pointer(custom_packet, 0x28, make_string(NULL, refused[i]));
+            received(custom_packet);
+            const int returns = lobby_returns;
+            load_map(paths[0], 8);
+            assert(lobby_returns == returns + 1);
+            free_string(NULL, *(char **)(custom_packet + 0x28) - 16);
+        }
+        following_host = 0;
+        /* A game Cup replaces the custom one, though it is the same carrier. */
+        for (int i = 0; i < 4; ++i) put_pointer(test_zones[i], 0x10, maps[i]);
+        put_pointer(packet, 0x28, maps[0]);
+        received(packet);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        card_update(NULL, card, 0.25f);
+        assert(!strcmp(*(char **)(card_name + 0x30), "WUMPA CUP"));
+    }
     /* Both confirmed Ranked queues override every track default, never spawn AI,
      * and restore native settings before returning to an unranked lobby. */
     void (ABI *ranked_spawn_ai)(void *) = (void *)(image + (0xfff740 - shift));

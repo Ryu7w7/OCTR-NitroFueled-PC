@@ -9,6 +9,7 @@
 #include "runtime_np_online.h"
 #include "runtime_ranked.h"
 #include "runtime_replay.h"
+#include "runtime_custom_cups.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
@@ -60,6 +61,17 @@ void runtime_online_mode_set_return_mode(int index) {
 int runtime_online_mode_return_mode(void) { return matchmaking_return_mode; }
 static int private_cup_selected;
 static int remote_cup_selected = -1;
+/* A custom Cup (runtime_custom_cups.c) keeps a game Cup object as current_cup(), the carrier,
+ * and plays its own four tracks from the race manager's zone list (+0xd80): the game's next-race
+ * function (0x1046200) reads only that list and the index (+0xd68). SacredFire takes the Cup's
+ * name and tracks from cup_title() and cup_track(). It is active while the zone list holds its
+ * tracks, so a game Cup chosen later in the Cup menu ends it. */
+static CustomCup active_custom_cup;
+static int custom_cup_selected;
+/* A host's choice from another thread (the overlay), applied in the lobby's update. */
+static pthread_mutex_t custom_cup_lock = PTHREAD_MUTEX_INITIALIZER;
+static CustomCup requested_custom_cup;
+static int custom_cup_request; /* 0 none, 1 this custom Cup, 2 back to a game Cup */
 static int private_settings_rejected;
 static int cup_reset_pending;
 static int private_cup_race_active;
@@ -750,7 +762,10 @@ static int adopt_native_cup(unsigned char *cup) {
         zones[i] = find_zone(*zone_manager, pointer_at(tracks[i], 0x10));
         if (!zones[i]) return 0;
     }
-    if (current_cup() == cup) return 1;
+    /* A custom Cup may carry this same Cup object: its own tracks must be replaced. */
+    const int was_custom = custom_cup_selected;
+    custom_cup_selected = 0;
+    if (current_cup() == cup && !was_custom) return 1;
     clear_zone_list(selected);
     resize_list(selected, 4, 8);
     void **handles = pointer_at(selected, 0x20);
@@ -765,7 +780,63 @@ static int adopt_native_cup(unsigned char *cup) {
     return current_cup() == cup;
 }
 
+static int custom_cup_active(void) {
+    if (!custom_cup_selected || !race_manager || !*race_manager) return 0;
+    unsigned char *levels = pointer_at(*race_manager, 0xd80);
+    int count = 0;
+    if (levels) memcpy(&count, levels + 12, 4);
+    void **items = levels ? pointer_at(levels, 0x20) : NULL;
+    if (count != 4 || !items) return 0;
+    for (int i = 0; i < 4; ++i) {
+        unsigned char *zone = handle_object(items + i);
+        const char *path = zone ? pointer_at(zone, 0x10) : NULL;
+        if (!path || strcasecmp(path, active_custom_cup.tracks[i])) return 0;
+    }
+    return 1;
+}
+
+/* The current Cup's name and tracks: the custom Cup's while it is active. */
+static const char *cup_title(unsigned char *cup) {
+    if (cup && custom_cup_active()) return active_custom_cup.name;
+    return cup ? pointer_at(cup, 0x30) : NULL;
+}
+
+static const char *cup_track(unsigned char *cup, int index) {
+    if (cup && custom_cup_active()) return active_custom_cup.tracks[index];
+    void **tracks = cup ? pointer_at(cup, 0x20) : NULL;
+    return tracks && tracks[index] ? pointer_at(tracks[index], 0x10) : NULL;
+}
+
+/* Every track must exist here (a mod's track may not). The carrier is the current Cup, or the
+ * first game Cup; it is never changed or copied. */
+static int adopt_custom_cup(const CustomCup *custom) {
+    unsigned char *manager = race_manager ? *race_manager : NULL;
+    unsigned char *selected = manager ? pointer_at(manager, 0xd80) : NULL;
+    unsigned char *carrier = current_cup();
+    if (!carrier) carrier = cup_for_first_track(NULL);
+    if (!selected || !carrier) return 0;
+    void *zones[4];
+    for (int i = 0; i < 4; ++i) {
+        zones[i] = find_zone(*zone_manager, custom->tracks[i]);
+        if (!zones[i]) return 0;
+    }
+    clear_zone_list(selected);
+    resize_list(selected, 4, 8);
+    void **handles = pointer_at(selected, 0x20);
+    for (int i = 0; i < 4; ++i) {
+        handles[i] = NULL;
+        make_handle(handles + i, zones[i]);
+    }
+    if (current_cup() != carrier) make_handle((void **)(manager + 0xd88), carrier);
+    const int first = 0;
+    memcpy(manager + 0xd68, &first, 4);
+    active_custom_cup = *custom;
+    custom_cup_selected = 1;
+    return custom_cup_active();
+}
+
 void runtime_online_mode_leave_cup(void) {
+    custom_cup_selected = 0;
     private_settings_rejected = 0;
     clear_team_selector();
     cup_timer_pending = 0;
@@ -904,18 +975,63 @@ static void ensure_default_cup(void) {
     if (cup && adopt_native_cup(cup)) update_private_cup_track();
 }
 
+int runtime_online_mode_request_custom_cup(const CustomCup *cup) {
+    pthread_mutex_lock(&custom_cup_lock);
+    if (cup) requested_custom_cup = *cup;
+    custom_cup_request = cup ? 1 : 2;
+    pthread_mutex_unlock(&custom_cup_lock);
+    return 1;
+}
+
+/* Only the host of a private room in CUP mode chooses; guests follow its settings message. */
+static void apply_custom_cup_request(void) {
+    pthread_mutex_lock(&custom_cup_lock);
+    const int request = custom_cup_request;
+    const CustomCup cup = requested_custom_cup;
+    custom_cup_request = 0;
+    pthread_mutex_unlock(&custom_cup_lock);
+    if (!request) return;
+    if (runtime_room_mode_following() || !is_private() || !runtime_online_mode_private_cup()) {
+        puts("Custom Cup: only the host of a private room in CUP mode chooses the Cup");
+        return;
+    }
+    if (request == 2) {
+        unsigned char *native = current_cup() ? current_cup() : cup_for_first_track(NULL);
+        if (custom_cup_selected && native && adopt_native_cup(native)) update_private_cup_track();
+        return;
+    }
+    if (adopt_custom_cup(&cup)) {
+        update_private_cup_track();
+        printf("Native private CUP: custom cup \"%s\" selected\n", cup.name);
+    } else {
+        printf("Custom Cup: \"%s\" not selected (a track is missing here)\n", cup.name);
+    }
+}
+
 static void ABI private_settings_received(unsigned char *event) {
     apply_pending_online_reset();
     int mode, type;
     memcpy(&type, event + 0x20, 4);
     memcpy(&mode, event + 0x3c, 4);
-    unsigned char *cup = type == 1 && mode == 6 && pointer_at(event, 0x28) ?
-        cup_for_first_track(pointer_at(event, 0x28)) : NULL;
-    if (type == 1 && mode == 6 && (!cup || !adopt_native_cup(cup))) {
+    /* A custom Cup's map string is its name and tracks (custom_cup_encode). The native receiver
+     * gets its first track instead, as for a game Cup. */
+    CustomCup custom;
+    memset(&custom, 0, sizeof custom);
+    const int custom_wire = type == 1 && mode == 6 ? custom_cup_decode(pointer_at(event, 0x28), &custom) : 0;
+    unsigned char *cup = NULL;
+    if (custom_wire > 0 && adopt_custom_cup(&custom)) {
+        cup = current_cup();
+        set_string(event + 0x28, custom.tracks[0]);
+    } else if (!custom_wire && type == 1 && mode == 6 && pointer_at(event, 0x28)) {
+        cup = cup_for_first_track(pointer_at(event, 0x28));
+    }
+    if (type == 1 && mode == 6 && (!cup || (!custom_wire && !adopt_native_cup(cup)))) {
         private_settings_rejected = 1;
-        puts("Native private CUP: rejected unsynchronized host cup; retaining native settings");
+        puts(custom_wire ? "Native private CUP: rejected host custom cup (a track is missing here or the cup is malformed)"
+                         : "Native private CUP: rejected unsynchronized host cup; retaining native settings");
         return;
     }
+    if (type == 1 && mode != 6) custom_cup_selected = 0;
     private_settings_rejected = 0;
     /* Private settings use the racing UI mode; native CUP mode is for the race. */
     if (type == 1 && mode == 6) {
@@ -926,8 +1042,9 @@ static void ABI private_settings_received(unsigned char *event) {
     receive_private_settings(event);
     if (type == 1 && (mode == 1 || mode == 6)) normalize_race_teams();
     memcpy(event + 0x3c, &mode, 4);
-    printf("Native private CUP: received %s\n", remote_cup_selected ?
-           (const char *)pointer_at(cup, 0x28) : "SINGLE");
+    if (custom_wire > 0) printf("Native private CUP: received custom cup \"%s\"\n", custom.name);
+    else printf("Native private CUP: received %s\n", remote_cup_selected ?
+                (const char *)pointer_at(cup, 0x28) : "SINGLE");
 }
 
 /* arenaStartingLives is an igInt32 snapshot field, unused outside Battle.
@@ -967,6 +1084,11 @@ static void ABI private_settings_sending(unsigned char *event) {
     memcpy(event + 0x3c, &mode, 4);
     int type;
     memcpy(&type, event + 0x20, sizeof type);
+    /* The native sender copied the private settings' map (the first track) to +0x28. */
+    if (type == 1 && mode == 6 && custom_cup_active()) {
+        char wire[CUSTOM_CUP_WIRE_MAX];
+        if (custom_cup_encode(&active_custom_cup, wire, sizeof wire)) set_string(event + 0x28, wire);
+    }
     /* Native lobby changes broadcast this payload only for Battle. Racing
      * and CUP need the same native event to carry settings to existing/joining peers. */
     if (type == 1 && (mode == 1 || mode == 6) && is_private() && race_settings && *race_settings)
@@ -1055,9 +1177,8 @@ static void ABI load_private_map(const char *map, int reason) {
     }
     unsigned char *cup = runtime_online_mode_private_cup() ? current_cup() : NULL;
     private_cup_race_active = 0;
-    void **tracks = cup ? pointer_at(cup, 0x20) : NULL;
-    for (int i = 0; tracks && map && i < 4; ++i) {
-        const char *path = pointer_at(tracks[i], 0x10);
+    for (int i = 0; cup && map && i < 4; ++i) {
+        const char *path = cup_track(cup, i);
         if (path && !strcasecmp(path, map)) {
             private_cup_race_active = 1;
             cup_final_results_ready = 0;
@@ -1406,7 +1527,7 @@ static void ABI cup_project_event(void *self, void *event) {
     original_project_event(self, event);
     if (private_cup_race_active && self==handle_object(&cup_ranking_project)) {
         unsigned char *cup=current_cup();
-        const char *title=cup ? pointer_at(cup,0x30) : NULL;
+        const char *title=cup_title(cup);
         if (title && *title) refresh_cup_title(pointer_at(self,0x10),title,0);
     }
     name_color_project(self);
@@ -2915,10 +3036,11 @@ static void ABI level_button_event(unsigned char *self, void *event, void *owner
     GetType *vtable = *(GetType **)event;
     if (!runtime_online_mode_private_cup() || vtable[0](event) != *initialize_type) return;
     unsigned char *cup = current_cup();
-    set_text(pointer_at(self, 0x10), cup ? pointer_at(cup, 0x30) : "SELECT CUP");
+    set_text(pointer_at(self, 0x10), cup ? cup_title(cup) : "SELECT CUP");
     unsigned char *icon = pointer_at(self, 0x18);
     unsigned char *sprite = icon ? sprite_asset(icon) : NULL;
-    if (cup && sprite) assign_handle(sprite + 0x20, pointer_at(cup, 0x40));
+    /* A custom Cup has no icon of its own; the carrier's would name another Cup. */
+    if (cup && sprite && !custom_cup_active()) assign_handle(sprite + 0x20, pointer_at(cup, 0x40));
     unsigned char *children = owner ? pointer_at(owner, 0x48) : NULL;
     int count = 0;
     if (children) memcpy(&count, children + 12, 4);
@@ -4584,6 +4706,7 @@ static void ranked_waiting_timer(void) {
 
 static void ABI lobby_update(unsigned char *self, unsigned char *owner, float dt) {
     __atomic_store_n(&lobby_updated_ms, monotonic_ms(), __ATOMIC_RELAXED);
+    apply_custom_cup_request();
     const char *tag = owner ? pointer_at(owner, 0x28) : NULL;
     if (tag && (uintptr_t)tag < 0x10000) tag = NULL;
     {   /* the menus this behavior runs in, by their tag: the private room's own (OCTR_PRIVATE_LOBBY) or any other,
@@ -4810,14 +4933,16 @@ static void refresh_lobby_card(unsigned char *owner) {
     if (!tag || strcmp(tag, "OCTR_PRIVATE_LOBBY")) return;
     const int cup_mode = runtime_online_mode_private_cup();
     unsigned char *cup = cup_mode ? current_cup() : NULL;
-    void *preview = cup ? pointer_at(cup, 0x58) : NULL;
-    const char *name = cup ? pointer_at(cup, 0x30) : cup_mode ? "SELECT CUP" : NULL;
-    if (!cup_mode && race_manager && *race_manager) {
+    const int custom = cup && custom_cup_active();
+    void *preview = cup && !custom ? pointer_at(cup, 0x58) : NULL;
+    const char *name = cup ? cup_title(cup) : cup_mode ? "SELECT CUP" : NULL;
+    /* A custom Cup shows its first track's preview, as a single race does. */
+    if ((!cup_mode || custom) && race_manager && *race_manager) {
         unsigned char *settings = pointer_at(*race_manager, 0xde8);
         const char *map = settings ? pointer_at(settings, 0x10) : NULL;
         unsigned char *zone = map ? find_zone(*zone_manager, map) : NULL;
         unsigned char *data = zone ? pointer_at(zone, 0x1b8) : NULL;
-        if (zone) name = pointer_at(zone, 0xa0);
+        if (zone && !custom) name = pointer_at(zone, 0xa0);
         if (data) preview = pointer_at(data, 0x18);
     }
     char mode[48];
@@ -4833,8 +4958,9 @@ static void refresh_lobby_card(unsigned char *owner) {
 static void ABI private_lobby_update(unsigned char *project, unsigned char *event) {
     unsigned char *cup = runtime_online_mode_private_cup() ? current_cup() : NULL;
     if (cup) {
-        set_string(event + 0x18, pointer_at(cup, 0x30));
-        assign_handle(event + 0x20, pointer_at(cup, 0x58));
+        set_string(event + 0x18, cup_title(cup));
+        /* A custom Cup keeps the native preview of its first track (the settings' map). */
+        if (!custom_cup_active()) assign_handle(event + 0x20, pointer_at(cup, 0x58));
         const int cup_mode = 6;
         memcpy(event + 0x28, &cup_mode, 4);
     }
@@ -5292,6 +5418,7 @@ static void ABI select_mode(void *sender, int index) {
         if (is_private() && !battle_selected() && (index == 0 || index == 1)) {
             private_cup_selected = index;
             remote_cup_selected = -1;
+            if (!index) custom_cup_selected = 0;
             clear_team_selector();
             reset_team_count();
             if (index) { ensure_default_cup(); normalize_race_teams(); }

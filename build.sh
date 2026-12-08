@@ -154,8 +154,10 @@ echo "Version: $version (out/VERSION)"
 if [[ ${1:-} == --test ]]; then
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Isrc tests/test_online_race_transition.c -Wl,--gc-sections -lm -o out/online-race-transition-test
     out/online-race-transition-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_online_mode.c src/runtime_online_mode.c -lm -o out/online-mode-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_online_mode.c src/runtime_online_mode.c src/runtime_custom_cups.c -lm -o out/online-mode-test
     out/online-mode-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -D_POSIX_C_SOURCE=200809L -Isrc tests/test_custom_cups.c src/runtime_custom_cups.c -o out/custom-cups-test
+    TEST_TMP=out out/custom-cups-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_race_options.c src/runtime_tt_reference.c src/runtime_ai_catchup.c -lm -o out/race-options-test
     out/race-options-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_ai_catchup.c -lm -o out/ai-catchup-test
