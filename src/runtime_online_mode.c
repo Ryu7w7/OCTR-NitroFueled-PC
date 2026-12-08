@@ -5357,7 +5357,73 @@ void ranked_mode_select_layout(unsigned char *root, int ranked) {
 
 static int mode_selector(const unsigned char *self, int count);
 
+/* RACE TYPE: SINGLE, CUP, then the host's custom Cups. scripts/online_mode.py gives its two lists
+ * room for RACE_TYPE_SLOTS entries holding 2; the runtime fills the rest. RACE TYPE is told by its
+ * label, never by its number of options. */
+#define RACE_TYPE_SLOTS 10
+static CustomCup race_type_cups[RACE_TYPE_SLOTS - 2];
+static int race_type_cup_count;
+static unsigned race_type_generation;
+static char *race_type_labels[RACE_TYPE_SLOTS - 2]; /* interned here; the asset's own labels stay */
+
+static void load_race_type_cups(void) {
+    const unsigned generation = runtime_custom_cups_generation();
+    if (generation == race_type_generation) return;
+    race_type_generation = generation;
+    CustomCup cups[CUSTOM_CUP_MAX];
+    const int count = runtime_custom_cups_load(cups, CUSTOM_CUP_MAX);
+    race_type_cup_count = count < RACE_TYPE_SLOTS - 2 ? count : RACE_TYPE_SLOTS - 2;
+    memcpy(race_type_cups, cups, (size_t)race_type_cup_count * sizeof *cups);
+}
+
+/* The option the room plays: a custom Cup's (when it is in the list), CUP or SINGLE. */
+static int race_type_index(void) {
+    if (!private_cup_selected) return 0;
+    for (int i = 0; custom_cup_active() && i < race_type_cup_count; ++i)
+        if (custom_cup_equal(&race_type_cups[i], &active_custom_cup)) return 2 + i;
+    return 1;
+}
+
+static void refresh_race_type_options(unsigned char *self) {
+    unsigned char *options = pointer_at(self, 0x1a8), *available = pointer_at(self, 0x1b0);
+    char **labels = options ? pointer_at(options, 0x20) : NULL;
+    unsigned char *enabled = available ? pointer_at(available, 0x20) : NULL;
+    int capacity = 0, room = 0;
+    if (options) memcpy(&capacity, options + 0x10, 4);
+    if (available) memcpy(&room, available + 0x10, 4);
+    if (!labels || !enabled || capacity != RACE_TYPE_SLOTS || room != RACE_TYPE_SLOTS) return;
+    load_race_type_cups();
+    const int host = is_private() && !runtime_room_mode_following();
+    const int count = 2 + (host ? race_type_cup_count : 0);
+    for (int i = 0; i + 2 < count; ++i) {
+        const char *name = race_type_cups[i].name;
+        if (!race_type_labels[i] || strcmp(race_type_labels[i], name)) {
+            char *label = intern_string(*string_pool, name);
+            if (race_type_labels[i]) drop_string(*string_pool, race_type_labels[i] - 0x10);
+            race_type_labels[i] = label;
+        }
+        labels[2 + i] = race_type_labels[i];
+        enabled[2 + i] = 1;
+    }
+    int shown = 0, selected = 0;
+    memcpy(&shown, options + 12, 4);
+    memcpy(&selected, self + 0x190, 4);
+    const int wanted = race_type_index() < count ? race_type_index() : 1;
+    if (shown == count && selected == wanted) return;
+    memcpy(options + 12, &count, 4);
+    memcpy(available + 12, &count, 4);
+    memcpy(self + 0x190, &wanted, 4);
+    self[0x194] = 1;
+    if (pointer_at(self, 0x198)) {
+        const int previous = customized_selector;
+        customized_selector = 2;
+        refresh_selector(self);
+        customized_selector = previous;
+    }
+}
+
 static void refresh_mode_options(unsigned char *self) {
+    if (race_type_selector(self)) return;
     unsigned char *options = pointer_at(self, 0x1a8);
     const int count = options ? *(int *)(options + 12) : 0;
     /* NORMAL / ITEMLESS / BATTLE, and N.SANE as a fourth option (private rooms only). */
@@ -5388,7 +5454,8 @@ static void ABI selector_update(unsigned char *self, unsigned char *owner, float
     unsigned char *options = pointer_at(self, 0x1a8);
     int count = 0;
     if (options) memcpy(&count, options + 12, 4);
-    if (count == 3 || (count >= 4 && mode_selector(self, count))) {
+    const int race = race_type_selector(self);
+    if (!race && (count == 3 || (count >= 4 && mode_selector(self, count)))) {
         if (mode_select_active)
             __atomic_store_n(&mode_select_updated_ms, monotonic_ms(), __ATOMIC_RELAXED);
         race_type_visibility(self, owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
@@ -5400,10 +5467,11 @@ static void ABI selector_update(unsigned char *self, unsigned char *owner, float
             runtime_online_mode_ranked_menu_update(root, ranked,
                 runtime_public_itemless_selected());
         }
-    } else if (count == 2 && race_type_selector(self)) {
+    } else if (race) {
         unsigned char *mode_owner = pointer_at(self, 0x110);
         unsigned char *mode = row_behavior(mode_owner);
         if (mode) race_type_visibility(mode, mode_owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
+        refresh_race_type_options(self);
     }
 }
 
@@ -5501,14 +5569,23 @@ static int mode_selector(const unsigned char *self, int count) {
 
 static void ABI select_mode(void *sender, int index) {
     if (customized_selector == 2) {
-        if (is_private() && !battle_selected() && (index == 0 || index == 1)) {
-            private_cup_selected = index;
+        const int custom = index - 2; /* the host's custom Cups follow SINGLE and CUP */
+        if (is_private() && !battle_selected() && index >= 0 && (index < 2 || custom < race_type_cup_count)) {
+            private_cup_selected = index > 0;
             remote_cup_selected = -1;
             if (!index) custom_cup_selected = 0;
             clear_team_selector();
             reset_team_count();
             if (index) { ensure_default_cup(); normalize_race_teams(); }
-            printf("Native private Race Type: %s\n", index ? "CUP" : "SINGLE");
+            if (index == 1 && custom_cup_active()) {
+                unsigned char *native = current_cup();
+                if (native && adopt_native_cup(native)) update_private_cup_track();
+            }
+            if (custom >= 0 && !(custom_cup_active() && custom_cup_equal(&active_custom_cup, &race_type_cups[custom]))) {
+                if (adopt_custom_cup(&race_type_cups[custom])) update_private_cup_track();
+                else printf("Custom Cup: \"%s\" not selected (a track is missing here)\n", race_type_cups[custom].name);
+            }
+            printf("Native private Race Type: %s\n", custom >= 0 ? race_type_cups[custom].name : index ? "CUP" : "SINGLE");
         }
         return;
     }
@@ -5556,13 +5633,14 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
     int count;
     memcpy(&count, options + 0x0c, sizeof count);
     refresh_mode_options(self);
-    const int race = count == 2 && race_type_selector(self);
+    const int race = race_type_selector(self);
     GetType *vtable = *(GetType **)event;
     if (race && vtable[0](event) == *initialize_type) {
-        memcpy(self + 0x190, &private_cup_selected, sizeof private_cup_selected);
+        const int index = race_type_index() < count ? race_type_index() : private_cup_selected;
+        memcpy(self + 0x190, &index, sizeof index);
         base_event(self, event, owner);
         printf("Native Race Type selector initialized: %s\n", private_cup_selected ? "CUP" : "SINGLE");
-    } else if ((count == 3 || mode_selector(self, count)) && vtable[0](event) == *initialize_type) {
+    } else if (!race && (count == 3 || mode_selector(self, count)) && vtable[0](event) == *initialize_type) {
         if (ranked_mode_select_root(owner)) runtime_public_itemless_menu_return();
         fprintf(stderr, "ModeSelect selector: ranked=%d private=%d\n",
             runtime_ranked_selected(), is_private());

@@ -42,6 +42,8 @@ int runtime_custom_cups_load(CustomCup *cups, int max);
 int runtime_custom_cups_save(const CustomCup *cups, int count);
 /* The file's path, for messages. */
 const char *runtime_custom_cups_path(void);
+/* Changes with every save in this process (any thread): readers reload the file when it moved. */
+unsigned runtime_custom_cups_generation(void);
 
 /* runtime_online_mode.c: the host of a private room in CUP mode plays cup (copied), or a game
  * Cup again with NULL. Any thread; applied on the game's thread at the lobby's next update. */

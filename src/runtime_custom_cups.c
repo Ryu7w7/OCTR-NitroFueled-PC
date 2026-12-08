@@ -148,6 +148,9 @@ int runtime_custom_cups_load(CustomCup *cups, int max) {
     return count;
 }
 
+static unsigned saved_generation = 1;
+unsigned runtime_custom_cups_generation(void) { return __atomic_load_n(&saved_generation, __ATOMIC_ACQUIRE); }
+
 int runtime_custom_cups_save(const CustomCup *cups, int count) {
     const char *path = runtime_custom_cups_path();
     char temporary[620];
@@ -164,5 +167,6 @@ int runtime_custom_cups_save(const CustomCup *cups, int count) {
 #else
     if (rename(temporary, path)) { remove(temporary); return 0; }
 #endif
+    __atomic_add_fetch(&saved_generation, 1, __ATOMIC_ACQ_REL);
     return 1;
 }

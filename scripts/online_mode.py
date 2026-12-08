@@ -969,19 +969,24 @@ def hook_site(elf):
     return hits[0]
 
 
-def set_options(g, options, enabled, labels):
+def set_options(g, options, enabled, labels, capacity=None):
+    """The selector's labels and their availability. capacity > len(labels) reserves options the
+    runtime fills later (RACE TYPE's custom Cups: src/runtime_online_mode.c); until then the
+    lists hold len(labels) and the spare slots repeat the last label."""
+    capacity = max(capacity or 0, len(labels))
+    names = tuple(labels) + (labels[-1],) * (capacity - len(labels))
     for lst, raw, tag in (
-        (options, b''.join(struct.pack('<Q', g.string_index(s)) for s in labels), 'RSTT'),
-        (enabled, bytes([1] * len(labels)), None),
+        (options, b''.join(struct.pack('<Q', g.string_index(s)) for s in names), 'RSTT'),
+        (enabled, bytes([1] * capacity), None),
     ):
         array = g.append(raw)
         g.set_u32(lst + 0x0c, len(labels))
-        g.set_u32(lst + 0x10, len(labels))
+        g.set_u32(lst + 0x10, capacity)
         g.set_u64(lst + 0x18, (g.u64(lst + 0x18) & ~0xffffffff) | (1 << 56) | len(raw))
         g.set_u64(lst + 0x20, array)
         g.add_site('ROFS', lst + 0x20)
         if tag:
-            for i in range(len(labels)):
+            for i in range(capacity):
                 g.add_site(tag, array + i * 8)
 
 
@@ -1008,7 +1013,8 @@ def add_race_type(g):
     row, behavior = relocated(0x1000), relocated(0x1678)
     g.set_u64(behavior + 0x148, g.string_index(tr('RACE TYPE')))
     g.add_site('RSTT', behavior + 0x148)
-    set_options(g, relocated(0x1880), relocated(0x18a8), (tr('SINGLE'), tr('CUP')))
+    # SINGLE, CUP, then up to 8 of the host's custom Cups (RACE_TYPE_CUPS in runtime_online_mode.c).
+    set_options(g, relocated(0x1880), relocated(0x18a8), (tr('SINGLE'), tr('CUP')), capacity=10)
     mode_y = struct.unpack_from('<f', g.data, 0x1064)[0]
     lobby_y = struct.unpack_from('<f', g.data, 0xb74)[0]
     # Both native rows share an unshifted parent: preserve their existing pitch.

@@ -1831,6 +1831,53 @@ static void test_region(size_t shift) {
         runtime_online_mode_request_custom_cup(&custom);
         card_update(NULL, card, 0.25f);
         for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* RACE TYPE: the host's saved Cups after SINGLE and CUP, in the slots the asset reserves
+         * (scripts/online_mode.py: room for 10, holding 2). */
+        char config[256];
+        snprintf(config, sizeof config, "%s/bbport.ini", getenv("TEST_TMP") ? getenv("TEST_TMP") : ".");
+        setenv("BB_CONFIG", config, 1);
+        const CustomCup saved[2] = {custom, other};
+        assert(runtime_custom_cups_save(saved, 2));
+        unsigned char typed[0x1d0] = {0}, typed_options[40] = {0}, typed_available[40] = {0};
+        const char *typed_labels[10] = {"SINGLE", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP"};
+        unsigned char typed_flags[10] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+        const int two = 2, ten = 10;
+        put_pointer(typed, 0x148, "RACE TYPE");
+        put_pointer(typed, 0x1a8, typed_options);
+        put_pointer(typed, 0x1b0, typed_available);
+        memcpy(typed_options + 12, &two, 4);
+        memcpy(typed_options + 0x10, &ten, 4);
+        memcpy(typed_available + 12, &two, 4);
+        memcpy(typed_available + 0x10, &ten, 4);
+        put_pointer(typed_options, 0x20, typed_labels);
+        put_pointer(typed_available, 0x20, typed_flags);
+        void (ABI *update_race_type)(void *, void *, float);
+        memcpy(&update_race_type, image + 0x2773b50, 8);
+        update_race_type(typed, NULL, 0.25f);
+        assert(*(int *)(typed_options + 12) == 4 && *(int *)(typed_available + 12) == 4);
+        assert(!strcmp(typed_labels[2], "Fede Cup") && !strcmp(typed_labels[3], "Other Cup"));
+        assert(!strcmp(typed_labels[1], "CUP") && !strcmp(typed_labels[4], "CUP"));
+        /* Choosing the second saved Cup with the selector plays it; CUP plays the game Cup again. */
+        event.index = 3;
+        handle(typed, &event, race_row);
+        assert(runtime_online_mode_private_cup());
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        update_race_type(typed, NULL, 0.25f);
+        assert(*(int *)(typed + 0x190) == 3);
+        event.index = 1;
+        handle(typed, &event, race_row);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        update_race_type(typed, NULL, 0.25f);
+        assert(*(int *)(typed + 0x190) == 1);
+        /* A guest of another host is offered SINGLE and CUP only. */
+        following_host = 1;
+        update_race_type(typed, NULL, 0.25f);
+        assert(*(int *)(typed_options + 12) == 2);
+        following_host = 0;
+        remove(runtime_custom_cups_path());
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
         /* The race index comes from the custom order: the fourth zone is race 2/4. */
         load_map(paths[3], 8);
         assert(runtime_online_mode_private_cup_race() && *(int *)(manager + 0xd68) == 1);
