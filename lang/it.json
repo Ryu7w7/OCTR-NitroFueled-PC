@@ -3,6 +3,7 @@
   "RACE TYPE": "TIPO DI GARA",
   "SINGLE": "SINGOLA",
   "CUP": "COPPA",
+  "CUSTOM CUP": "COPPA PERSONALIZZATA",
   "NORMAL": "NORMALE",
   "ITEMLESS": "SENZA OGGETTI",
   "BATTLE": "BATTAGLIA",
@@ -163,5 +164,6 @@
   "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Sì: mostra la barra della derapata accanto al tuo kart (verde, giallo turbo, arancione perfetto). No: la nasconde.",
   "Entering the room in %d s": "Ingresso nella stanza tra %d s",
   "Entering the Ranked room...": "Ingresso nella stanza Classificata...",
-  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Impossibile entrare nella stanza Classificata. Apri Online > Classificata per unirti."
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Impossibile entrare nella stanza Classificata. Apri Online > Classificata per unirti.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Nessuna coppa personalizzata: creane una nel menu (Insert o L3+R3) > Custom Cups."
 }

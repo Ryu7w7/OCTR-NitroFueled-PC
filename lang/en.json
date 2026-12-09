@@ -3,6 +3,7 @@
   "RACE TYPE": "RACE TYPE",
   "SINGLE": "SINGLE",
   "CUP": "CUP",
+  "CUSTOM CUP": "CUSTOM CUP",
   "NORMAL": "NORMAL",
   "ITEMLESS": "ITEMLESS",
   "BATTLE": "BATTLE",
@@ -163,5 +164,6 @@
   "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.",
   "Entering the room in %d s": "Entering the room in %d s",
   "Entering the Ranked room...": "Entering the Ranked room...",
-  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Could not enter the Ranked room. Open Online > Ranked to join it."
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Could not enter the Ranked room. Open Online > Ranked to join it.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups."
 }

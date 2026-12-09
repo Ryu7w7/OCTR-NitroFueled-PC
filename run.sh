@@ -284,6 +284,20 @@ if [[ -n ${BB_ITEM_RULES:-} && -f $BB_ITEM_RULES ]]; then
 elif [[ ${BB_ITEM_RULES_SERVER_ID:-} == none ]]; then
     export BB_ITEM_RULES_ID=none
 fi
+# The saved custom Cups' 4-track pictures for the Cup screen (scripts/custom_cup_art.py), as run.py:
+# their textures are the port's own files, their materials and handles go over the item rules
+# (whose raw writes are made for the game's own systemData.igz). On an error each Cup shows its first track.
+unset BB_CUSTOM_CUP_ART
+if [[ ($title_id == CUSA13795 || $title_id == CUSA14876) && $app_version == 01.21 ]]; then
+    while IFS= read -r line; do
+        case $line in
+            BB_CONTENT_FILES=*) export "BB_CONTENT_FILES=${BB_CONTENT_FILES:+$BB_CONTENT_FILES|}${line#BB_CONTENT_FILES=}" ;;
+            BB_CUSTOM_CUP_ART=*|BB_ARCHIVE_PATCHES=*) export "$line" ;;
+            *) echo "$line" ;;
+        esac
+    done < <(startup_python scripts/custom_cup_art.py "$game" --out "$out" \
+                 --cups "$(dirname "$BB_CONFIG")/custom_cups.txt" --archive-patches "${BB_ARCHIVE_PATCHES:-}")
+fi
 # Prepare local TT references for Private Itemless AI guidance.
 unset BB_TT_REFERENCE
 if [[ ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01.21 ]]; then

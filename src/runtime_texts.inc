@@ -4,6 +4,7 @@
 {"RACE TYPE", "TIPO DE CARRERA", "TIPO DE CARRERA", "TYPE DE COURSE", "TIPO DE CORRIDA", "RENNTYP", "TIPO DI GARA"},
 {"SINGLE", "INDIVIDUAL", "INDIVIDUAL", "SIMPLE", "\303\232NICA", "EINZELN", "SINGOLA"},
 {"CUP", "COPA", "COPA", "COUPE", "COPA", "POKAL", "COPPA"},
+{"CUSTOM CUP", "COPA PERSONALIZADA", "COPA PERSONALIZADA", "COUPE PERSO", "COPA PERSONALIZADA", "EIGENER POKAL", "COPPA PERSONALIZZATA"},
 {"NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMAL", "NORMALE"},
 {"ITEMLESS", "SIN \303\215TEMS", "SIN OBJETOS", "SANS OBJETS", "SEM ITENS", "OHNE ITEMS", "SENZA OGGETTI"},
 {"BATTLE", "BATALLA", "BATALLA", "BATAILLE", "BATALHA", "KAMPF", "BATTAGLIA"},
@@ -165,3 +166,4 @@
 {"Entering the room in %d s", "Entrando a la sala en %d s", "Entrando a la sala en %d s", "Entr\303\251e dans le salon dans %d s", "Entrando na sala em %d s", "Betritt den Raum in %d s", "Ingresso nella stanza tra %d s"},
 {"Entering the Ranked room...", "Entrando a la sala Clasificatoria...", "Entrando a la sala Clasificatoria...", "Entr\303\251e dans le salon Class\303\251...", "Entrando na sala Ranqueada...", "Betritt den Ranglisten-Raum...", "Ingresso nella stanza Classificata..."},
 {"Could not enter the Ranked room. Open Online > Ranked to join it.", "No se pudo entrar a la sala Clasificatoria. Abre Online > Clasificatoria para unirte.", "No se pudo entrar a la sala Clasificatoria. Abre Online > Clasificatoria para unirte.", "Impossible d'entrer dans le salon Class\303\251. Ouvrez En ligne > Class\303\251 pour le rejoindre.", "N\303\243o foi poss\303\255vel entrar na sala Ranqueada. Abra Online > Ranqueada para entrar.", "Der Ranglisten-Raum konnte nicht betreten werden. \303\226ffne Online > Rangliste, um beizutreten.", "Impossibile entrare nella stanza Classificata. Apri Online > Classificata per unirti."},
+{"No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.", "A\303\272n no hay copas personalizadas: crea una en el men\303\272 (Insert o L3+R3) > Custom Cups.", "A\303\272n no hay copas personalizadas: crea una en el men\303\272 (Insert o L3+R3) > Custom Cups.", "Aucune coupe perso : cr\303\251ez-en une dans le menu (Insert ou L3+R3) > Custom Cups.", "Nenhuma copa personalizada: crie uma no menu (Insert ou L3+R3) > Custom Cups.", "Noch kein eigener Pokal: erstelle einen im Men\303\274 (Insert oder L3+R3) > Custom Cups.", "Nessuna coppa personalizzata: creane una nel menu (Insert o L3+R3) > Custom Cups."},

@@ -1779,6 +1779,26 @@ static void test_region(size_t shift) {
         char wire[CUSTOM_CUP_WIRE_MAX];
         assert(custom_cup_encode(&custom, wire, sizeof wire));
         assert(!strcmp(wire, "OCTRCUP1|Fede Cup|0track|3track|1track|2track"));
+        /* The picture launch made for it (scripts/custom_cup_art.py): slot 3's handle is in a copy
+         * of a game Cup past the Cup list's count (entry capacity - 16 + 3). */
+        char art_path[256];
+        snprintf(art_path, sizeof art_path, "%s/custom-cup-slots.txt", getenv("TEST_TMP") ? getenv("TEST_TMP") : ".");
+        FILE *art_file = fopen(art_path, "w");
+        assert(art_file);
+        fprintf(art_file, "3|%s|%s|%s|%s|%s\n", custom.name, custom.tracks[0], custom.tracks[1], custom.tracks[2], custom.tracks[3]);
+        fclose(art_file);
+        setenv("BB_CUSTOM_CUP_ART", art_path, 1);
+        unsigned char art_cup[0x90] = {0}, art_handle[48] = {0}, art_material[16] = {0};
+        const unsigned registered = 1; /* the game's name table holds one reference of its own */
+        memcpy(art_handle, &registered, 4);
+        put_pointer(art_handle, 0x28, art_material);
+        put_pointer(art_cup, 0x28, "OCTRCustom3");
+        put_pointer(art_cup, 0x58, art_handle);
+        void *art_items[32] = {cup_data};
+        art_items[32 - 16 + 3] = art_cup;
+        const int art_capacity = 32;
+        memcpy(cup_list + 0x10, &art_capacity, 4);
+        put_pointer(cup_list, 0x20, art_items);
         /* A guest receives it: the carrier stays, the zone list takes the custom order, and the
          * native receiver sees the first track as for a game Cup. */
         unsigned char custom_packet[80] = {0};
@@ -1790,9 +1810,19 @@ static void test_region(size_t shift) {
         assert(!strcmp(*(char **)(custom_packet + 0x28), paths[0]));
         assert(*(int *)(selected_list + 12) == 4);
         for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
-        /* The lobby card shows the custom name. */
+        /* The lobby card shows the custom name and the picture made for it. */
         card_update(NULL, card, 0.25f);
         assert(!strcmp(*(char **)(card_name + 0x30), "Fede Cup"));
+        assert(*(void **)(image_asset + 0x20) == art_handle);
+        /* The runtime keeps its own reference: the card letting it go never destroys it. */
+        assert(*(unsigned *)art_handle == 3);
+        /* A copy that is not slot 3's (another launch's list) is not used. */
+        put_pointer(art_cup, 0x28, "OCTRCustom4");
+        put_pointer(image_asset, 0x20, NULL);
+        --*(unsigned *)art_handle;
+        card_update(NULL, card, 0.25f);
+        assert(*(void **)(image_asset + 0x20) != art_handle);
+        put_pointer(art_cup, 0x28, "OCTRCustom3");
         /* Sending the room's settings again carries the custom Cup, not its first track. */
         unsigned char sent[80] = {0};
         memcpy(sent + 0x20, &racing, 4);
@@ -1831,49 +1861,54 @@ static void test_region(size_t shift) {
         runtime_online_mode_request_custom_cup(&custom);
         card_update(NULL, card, 0.25f);
         for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
-        /* RACE TYPE: the host's saved Cups after SINGLE and CUP, in the slots the asset reserves
-         * (scripts/online_mode.py: room for 10, holding 2). */
+        /* RACE TYPE: SINGLE, CUP, CUSTOM CUP. CUSTOM CUP plays the room's custom Cup, or the
+         * first saved one; CUP plays the game Cup again; the overlay's choice moves the row. */
         char config[256];
         snprintf(config, sizeof config, "%s/bbport.ini", getenv("TEST_TMP") ? getenv("TEST_TMP") : ".");
         setenv("BB_CONFIG", config, 1);
-        const CustomCup saved[2] = {custom, other};
+        const CustomCup saved[2] = {other, custom};
         assert(runtime_custom_cups_save(saved, 2));
-        unsigned char typed[0x1d0] = {0}, typed_options[40] = {0}, typed_available[40] = {0};
-        const char *typed_labels[10] = {"SINGLE", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP", "CUP"};
-        unsigned char typed_flags[10] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-        const int two = 2, ten = 10;
+        unsigned char typed[0x1d0] = {0}, typed_options[40] = {0};
+        const char *typed_labels[3] = {"SINGLE", "CUP", "CUSTOM CUP"};
+        const int three = 3;
         put_pointer(typed, 0x148, "RACE TYPE");
         put_pointer(typed, 0x1a8, typed_options);
-        put_pointer(typed, 0x1b0, typed_available);
-        memcpy(typed_options + 12, &two, 4);
-        memcpy(typed_options + 0x10, &ten, 4);
-        memcpy(typed_available + 12, &two, 4);
-        memcpy(typed_available + 0x10, &ten, 4);
+        memcpy(typed_options + 12, &three, 4);
         put_pointer(typed_options, 0x20, typed_labels);
-        put_pointer(typed_available, 0x20, typed_flags);
         void (ABI *update_race_type)(void *, void *, float);
         memcpy(&update_race_type, image + 0x2773b50, 8);
-        update_race_type(typed, NULL, 0.25f);
-        assert(*(int *)(typed_options + 12) == 4 && *(int *)(typed_available + 12) == 4);
-        assert(!strcmp(typed_labels[2], "Fede Cup") && !strcmp(typed_labels[3], "Other Cup"));
-        assert(!strcmp(typed_labels[1], "CUP") && !strcmp(typed_labels[4], "CUP"));
-        /* Choosing the second saved Cup with the selector plays it; CUP plays the game Cup again. */
-        event.index = 3;
-        handle(typed, &event, race_row);
-        assert(runtime_online_mode_private_cup());
-        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
-        update_race_type(typed, NULL, 0.25f);
-        assert(*(int *)(typed + 0x190) == 3);
         event.index = 1;
         handle(typed, &event, race_row);
         for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        event.index = 2;
+        handle(typed, &event, race_row);
+        assert(runtime_online_mode_private_cup());
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        event.index = 1;
+        handle(typed, &event, race_row);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        /* CUSTOM CUP chosen before the room has its Cup (the screen that creates it) plays once the
+         * room has one, with the lobby's updates. */
+        put_pointer(manager, 0xd80, NULL);
+        event.index = 2;
+        handle(typed, &event, race_row);
+        put_pointer(manager, 0xd80, selected_list);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]); /* tried again in a second */
+        usleep(1100 * 1000);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        event.index = 1;
+        handle(typed, &event, race_row);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* The race starts on the race settings' zone (+0x18): the custom Cup's first track. */
+        assert(*(void **)(native_settings + 0x18) == test_handles[order[0]]);
         update_race_type(typed, NULL, 0.25f);
-        assert(*(int *)(typed + 0x190) == 1);
-        /* A guest of another host is offered SINGLE and CUP only. */
-        following_host = 1;
-        update_race_type(typed, NULL, 0.25f);
-        assert(*(int *)(typed_options + 12) == 2);
-        following_host = 0;
+        assert(*(int *)(typed + 0x190) == 2);
         remove(runtime_custom_cups_path());
         runtime_online_mode_request_custom_cup(&custom);
         card_update(NULL, card, 0.25f);
@@ -1905,6 +1940,12 @@ static void test_region(size_t shift) {
         for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
         card_update(NULL, card, 0.25f);
         assert(!strcmp(*(char **)(card_name + 0x30), "WUMPA CUP"));
+        /* The Cup list's own items again (art_items lives in this block). */
+        const int no_capacity = 0;
+        memcpy(cup_list + 0x10, &no_capacity, 4);
+        put_pointer(cup_list, 0x20, cup_items);
+        unsetenv("BB_CUSTOM_CUP_ART");
+        remove(art_path);
     }
     /* Both confirmed Ranked queues override every track default, never spawn AI,
      * and restore native settings before returning to an unranked lobby. */

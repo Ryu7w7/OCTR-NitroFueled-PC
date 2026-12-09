@@ -56,6 +56,7 @@ import track_names  # noqa: E402
 import track_content  # noqa: E402
 import speed_mode  # noqa: E402
 import item_rules  # noqa: E402
+import custom_cup_art  # noqa: E402
 import online_mode  # noqa: E402
 import perf_report  # noqa: E402
 import native_shaders  # noqa: E402
@@ -1328,6 +1329,24 @@ def launch(args, restarted=False):
             fail(f'Pack Tacho: {error}')
         except (OSError, ValueError, KeyError) as error:
             say(f"Pack Tacho: {error}; the game's own files")
+        # The saved custom Cups' 4-track pictures for the Cup screen (scripts/custom_cup_art.py): their
+        # textures are files of the port's own (BB_CONTENT_FILES); their materials and the handles the
+        # runtime reads (BB_CUSTOM_CUP_ART: which Cup each was made for) go in after the item rules.
+        env.pop('BB_CUSTOM_CUP_ART', None)
+        cup_art = []
+        if title_id in ('CUSA13795', 'CUSA14876') and app_version == '01.21':
+            try:
+                # beside the settings the game is given (a mod session's own), where the runtime keeps it
+                saved_cups = custom_cup_art.cups_path(env.get('BB_CONFIG', config))
+                cup_art, cup_textures, cup_slots = startup_call('custom_cup_art.prepare', custom_cup_art.prepare,
+                                                                game, out, saved_cups, log=say)
+                if cup_art:
+                    env['BB_CONTENT_FILES'] = '|'.join(filter(None, [env.get('BB_CONTENT_FILES', ''),
+                                                                     *custom_cup_art.content_files(cup_textures)]))
+                    env['BB_CUSTOM_CUP_ART'] = str(cup_slots.resolve())
+            except (OSError, ValueError, KeyError, IndexError) as error:
+                cup_art = []
+                say(f'Custom Cup pictures: {error}; each shows its first track')
         # Discord presence (the launchers): the game writes what the player does to BB_PRESENCE_FILE
         # (src/runtime_presence.c), and the tracks' own names go beside it (scripts/track_names.py).
         presence = Path(env.setdefault('BB_PRESENCE_FILE', str((out / 'presence' / 'presence.txt').resolve())))
@@ -1390,6 +1409,15 @@ def launch(args, restarted=False):
                     env['BB_ITEM_RULES_ID'] = server_id
             except (OSError, ValueError, KeyError, TypeError) as error:
                 say(f"Item rules: {error}; the game's own odds")
+            # The custom Cups' materials and handles (scripts/custom_cup_art.py), after the item rules: the
+            # server's raw writes are made for the game's own systemData.igz, which this changes.
+            if cup_art:
+                try:
+                    archives = startup_call('custom_cup_art.with_cups', custom_cup_art.with_cups,
+                                            game, out, cup_art, archives, log=say)
+                except (OSError, ValueError, KeyError, IndexError) as error:
+                    env.pop('BB_CUSTOM_CUP_ART', None)
+                    say(f'Custom Cup pictures: {error}; each shows its first track')
             env.pop('BB_PRIVATE_ARCHIVE_PATCHES', None)
             env.pop('BB_NSANE_ARCHIVE_PATCHES', None)
             env.pop('BB_ONLINE_MODE_HOOK', None)
