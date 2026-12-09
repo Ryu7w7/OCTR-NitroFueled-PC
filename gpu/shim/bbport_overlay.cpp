@@ -37,6 +37,7 @@
 #include "../../src/runtime_chat.h"
 #include "../../src/runtime_name_colors.h"
 #include "../../src/runtime_replay_list.h"
+#include "../../src/runtime_custom_cups.h"
 #include "../../src/runtime_net_ping.h"
 #include "../../src/runtime_avatars.h"
 #include "../../src/runtime_party_room.h"
@@ -1565,6 +1566,175 @@ void ReplaysTab() {
     }
 }
 
+// Custom Cups (src/runtime_custom_cups.c): saved in custom_cups.txt next to bbport.ini; the host
+// of a private room in CUP mode plays one (runtime_online_mode_request_custom_cup, applied on the
+// game's thread), and the room's guests receive it with the room's settings.
+void CustomCupsTab() {
+    static CustomCup cups[CUSTOM_CUP_MAX];
+    static int count = -1;
+    static CustomCupTrack tracks[CUSTOM_CUP_TRACKS_MAX];
+    static char name[CUSTOM_CUP_NAME + 1] = "";
+    static int picks[4] = {-1, -1, -1, -1};
+    static int editing = -1, confirm_delete = -1;
+    static std::string status;
+    static double status_at = -100.0;
+    const double now = ImGui::GetTime();
+    const auto say = [&](const char* text) {
+        status = text;
+        status_at = now;
+    };
+    if (count < 0) count = runtime_custom_cups_load(cups, CUSTOM_CUP_MAX);
+    const int track_count = runtime_online_mode_cup_tracks(tracks, CUSTOM_CUP_TRACKS_MAX);
+    const auto track_name = [&](const char* path) -> const char* {
+        for (int t = 0; t < track_count; ++t)
+            if (!std::strcmp(tracks[t].path, path)) return tracks[t].name;
+        const char* id = std::strrchr(path, '/');
+        return id ? id + 1 : path;
+    };
+    const auto clear_editor = [&]() {
+        name[0] = 0;
+        for (int& p : picks) p = -1;
+        editing = -1;
+    };
+
+    ImGui::TextWrapped("%s", BbSettings::MenuText(
+        "Make your own Cup: a name and four different race tracks. To play one online, host a private room, set "
+        "RACE TYPE to CUP and choose it here. Your guests need a SacredFire with custom Cups: an older one shows "
+        "\"Cannot synchronize the host's cup\".",
+        "Создайте свой кубок: название и четыре разные трассы. Чтобы сыграть онлайн, создайте приватную комнату, "
+        "выберите RACE TYPE: CUP и выберите кубок здесь. Гостям нужен SacredFire со своими кубками: в старой версии "
+        "будет «Cannot synchronize the host's cup»."));
+    int active = 0;
+    CustomCup playing{};
+    const bool can_choose = runtime_online_mode_custom_cup_state(&active, &playing) != 0;
+    if (active) {
+        ImGui::TextColored(kFriendGreen, "%s %s", BbSettings::MenuText("In this room:", "В этой комнате:"), playing.name);
+        if (can_choose) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(BbSettings::MenuText("Play a game Cup again", "Вернуть обычный кубок"))) {
+                runtime_online_mode_request_custom_cup(nullptr);
+                say(BbSettings::MenuText("Back to the game's Cup.", "Снова обычный кубок."));
+            }
+        }
+    } else if (can_choose) {
+        ImGui::TextColored(kFriendGreen, "%s", BbSettings::MenuText("You host this room in CUP mode: choose a Cup below.",
+                                                                     "Вы хозяин комнаты в режиме CUP: выберите кубок ниже."));
+    } else {
+        ImGui::TextColored(kMenuYellow, "%s", BbSettings::MenuText("To play one: host a private room and set RACE TYPE to CUP.",
+                                                                    "Чтобы сыграть: создайте приватную комнату и выберите RACE TYPE: CUP."));
+    }
+
+    MenuSection(BbSettings::MenuText("Saved Cups", "Сохранённые кубки"));
+    if (!count) ImGui::TextDisabled("%s", BbSettings::MenuText("None yet.", "Пока нет."));
+    for (int i = 0; i < count; ++i) {
+        ImGui::PushID(i);
+        ImGui::TextUnformatted(cups[i].name);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s / %s / %s / %s", track_name(cups[i].tracks[0]), track_name(cups[i].tracks[1]),
+                            track_name(cups[i].tracks[2]), track_name(cups[i].tracks[3]));
+        if (can_choose) {
+            if (ImGui::SmallButton(BbSettings::MenuText("Play in my room", "Играть в комнате"))) {
+                runtime_online_mode_request_custom_cup(&cups[i]);
+                say(BbSettings::MenuText("Chosen for the room.", "Кубок выбран для комнаты."));
+            }
+            ImGui::SameLine();
+        }
+        if (ImGui::SmallButton(BbSettings::MenuText("Edit", "Изменить"))) {
+            std::snprintf(name, sizeof name, "%s", cups[i].name);
+            for (int k = 0; k < 4; ++k) {
+                picks[k] = -1;
+                for (int t = 0; t < track_count; ++t)
+                    if (!std::strcmp(tracks[t].path, cups[i].tracks[k])) picks[k] = t;
+            }
+            editing = i;
+            confirm_delete = -1;
+        }
+        ImGui::SameLine();
+        if (confirm_delete == i) {
+            if (ImGui::SmallButton(BbSettings::MenuText("Delete? Press again", "Удалить? Нажмите ещё раз"))) {
+                for (int j = i; j + 1 < count; ++j) cups[j] = cups[j + 1];
+                --count;
+                const bool saved = runtime_custom_cups_save(cups, count) != 0;
+                say(saved ? BbSettings::MenuText("Deleted.", "Удалено.")
+                          : BbSettings::MenuText("Could not save the list.", "Не удалось сохранить список."));
+                if (editing == i) clear_editor();
+                else if (editing > i) --editing;
+                confirm_delete = -1;
+                ImGui::PopID();
+                break;
+            }
+        } else if (ImGui::SmallButton(BbSettings::MenuText("Delete", "Удалить"))) {
+            confirm_delete = i;
+        }
+        ImGui::PopID();
+    }
+
+    MenuSection(editing >= 0 ? BbSettings::MenuText("Edit Cup", "Изменить кубок")
+                             : BbSettings::MenuText("New Cup", "Новый кубок"));
+    if (!track_count) {
+        ImGui::TextDisabled("%s", BbSettings::MenuText("The track list appears once the online menus have opened.",
+                                                       "Список трасс появится, когда откроется онлайн-меню."));
+    } else {
+        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+        ImGui::InputTextWithHint("##cup_name", BbSettings::MenuText("Name", "Название"), name, sizeof name);
+        for (int k = 0; k < 4; ++k) {
+            char label[48];
+            std::snprintf(label, sizeof label, "%s %d##cup_track_%d", BbSettings::MenuText("Race", "Гонка"), k + 1, k);
+            ImGui::SetNextItemWidth(ImGui::GetFontSize() * 14.0f);
+            const char* shown = picks[k] >= 0 ? tracks[picks[k]].name
+                                              : BbSettings::MenuText("Choose a track", "Выберите трассу");
+            if (ImGui::BeginCombo(label, shown)) {
+                for (int t = 0; t < track_count; ++t) {
+                    ImGui::PushID(t);
+                    if (ImGui::Selectable(tracks[t].name, picks[k] == t)) picks[k] = t;
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+        }
+        if (ImGui::Button(BbSettings::MenuText("Save", "Сохранить"))) {
+            CustomCup cup{};
+            custom_cup_clean_name(name, cup.name);
+            bool different = true;
+            for (int k = 0; k < 4; ++k) {
+                if (picks[k] < 0) different = false;
+                for (int j = 0; j < k; ++j)
+                    if (picks[k] == picks[j]) different = false;
+            }
+            const auto same_name = [](const char* a, const char* b) {
+                for (; *a && *b; ++a, ++b)
+                    if (std::tolower(static_cast<unsigned char>(*a)) != std::tolower(static_cast<unsigned char>(*b)))
+                        return false;
+                return *a == *b;
+            };
+            bool taken = false;
+            for (int i = 0; i < count; ++i)
+                if (i != editing && same_name(cups[i].name, cup.name)) taken = true;
+            if (!cup.name[0]) {
+                say(BbSettings::MenuText("Give the Cup a name.", "Дайте кубку название."));
+            } else if (!different) {
+                say(BbSettings::MenuText("Choose four different tracks.", "Выберите четыре разные трассы."));
+            } else if (taken) {
+                say(BbSettings::MenuText("Another Cup has this name.", "Кубок с таким названием уже есть."));
+            } else if (editing < 0 && count >= CUSTOM_CUP_MAX) {
+                say(BbSettings::MenuText("The list is full.", "Список полон."));
+            } else {
+                for (int k = 0; k < 4; ++k) std::snprintf(cup.tracks[k], sizeof cup.tracks[k], "%s", tracks[picks[k]].path);
+                if (editing >= 0) cups[editing] = cup;
+                else cups[count++] = cup;
+                const bool saved = runtime_custom_cups_save(cups, count) != 0;
+                say(saved ? BbSettings::MenuText("Saved.", "Сохранено.")
+                          : BbSettings::MenuText("Could not save the list.", "Не удалось сохранить список."));
+                clear_editor();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(BbSettings::MenuText("Clear", "Очистить"))) clear_editor();
+    }
+    if (!status.empty() && now - status_at < 6.0) ImGui::TextColored(kMenuYellow, "%s", status.c_str());
+    ImGui::TextDisabled("%s", runtime_custom_cups_path());
+}
+
 void FriendsTab() {
     static RfView view;
     static unsigned seen = ~0u;
@@ -2242,6 +2412,7 @@ void Menu() {
     g_show_report_tab = false;
     const bool friends_page = SideTab("\xE2\x98\xBA", BbSettings::MenuText("Friends", "Друзья"));       // carita
     const bool room_page = SideTab("\xE2\x9A\x91", BbSettings::MenuText("Room", "Комната"));            // bandera
+    const bool cups_page = SideTab("\xE2\x97\x8E", BbSettings::MenuText("Custom Cups", "Свои кубки"));   // diana
     // estrella; the background search is still in development: no page unless BB_RANKED_QUEUE=1
     const bool ranked_page = runtime_ranked_queue_available() &&
                              SideTab("\xE2\x98\x85", BbSettings::MenuText("Ranked", "Рейтинг"));
@@ -2336,6 +2507,7 @@ void Menu() {
 
     if (friends_page) FriendsTab();
     if (room_page) RoomTab();
+    if (cups_page) CustomCupsTab();
     if (ranked_page) RankedTab();
     if (voice_page) VoiceTab();
     else if (BbVoice::Testing()) BbVoice::SetTest(false); // the test ends with the tab

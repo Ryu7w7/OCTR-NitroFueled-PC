@@ -1008,7 +1008,8 @@ def add_race_type(g):
     row, behavior = relocated(0x1000), relocated(0x1678)
     g.set_u64(behavior + 0x148, g.string_index(tr('RACE TYPE')))
     g.add_site('RSTT', behavior + 0x148)
-    set_options(g, relocated(0x1880), relocated(0x18a8), (tr('SINGLE'), tr('CUP')))
+    # CUSTOM CUP: the host's saved Cups, chosen in a list (src/runtime_online_mode.c).
+    set_options(g, relocated(0x1880), relocated(0x18a8), (tr('SINGLE'), tr('CUP'), tr('CUSTOM CUP')))
     mode_y = struct.unpack_from('<f', g.data, 0x1064)[0]
     lobby_y = struct.unpack_from('<f', g.data, 0xb74)[0]
     # Both native rows share an unshifted parent: preserve their existing pitch.

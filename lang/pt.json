@@ -3,6 +3,7 @@
   "RACE TYPE": "TIPO DE CORRIDA",
   "SINGLE": "ÚNICA",
   "CUP": "COPA",
+  "CUSTOM CUP": "COPA PERSONALIZADA",
   "NORMAL": "NORMAL",
   "ITEMLESS": "SEM ITENS",
   "BATTLE": "BATALHA",
@@ -163,5 +164,6 @@
   "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Sim: mostra a barra de derrapagem ao lado do seu kart (verde, amarelo turbo, laranja perfeito). Não: oculta.",
   "Entering the room in %d s": "Entrando na sala em %d s",
   "Entering the Ranked room...": "Entrando na sala Ranqueada...",
-  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Não foi possível entrar na sala Ranqueada. Abra Online > Ranqueada para entrar."
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Não foi possível entrar na sala Ranqueada. Abra Online > Ranqueada para entrar.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Nenhuma copa personalizada: crie uma no menu (Insert ou L3+R3) > Custom Cups."
 }

@@ -1769,9 +1769,9 @@ unset BB_ARCHIVE_PATCHES BB_PRIVATE_ARCHIVE_PATCHES
         for obj in (row, behavior_list, behavior):
             self.assertEqual(new.u32(obj + 8) & 0x7ffff, 1)
         race_options = new.u64(behavior + 0x1a8)
-        self.assertEqual(new.u32(race_options + 12), 2)
-        self.assertEqual([new.string_at(new.u64(race_options + 32) + i * 8) for i in range(2)],
-                         ['SINGLE', 'CUP'])
+        self.assertEqual(new.u32(race_options + 12), 3)
+        self.assertEqual([new.string_at(new.u64(race_options + 32) + i * 8) for i in range(3)],
+                         ['SINGLE', 'CUP', 'CUSTOM CUP'])
         self.assertNotEqual(new.u64(behavior + 0x58), old.u64(0x1678 + 0x58))
         self.assertIn(row + 0x38, new.read_list('RHND', unpack_offsets))
         self.assertIn(behavior + 0x150, new.read_list('RNEX', unpack_offsets))

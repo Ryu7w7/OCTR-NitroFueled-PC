@@ -3,6 +3,7 @@
   "RACE TYPE": "TYPE DE COURSE",
   "SINGLE": "SIMPLE",
   "CUP": "COUPE",
+  "CUSTOM CUP": "COUPE PERSO",
   "NORMAL": "NORMAL",
   "ITEMLESS": "SANS OBJETS",
   "BATTLE": "BATAILLE",
@@ -163,5 +164,6 @@
   "Yes: shows the drift bar next to your kart (green, yellow boost, orange perfect). No: hides it.": "Oui : affiche la barre de dérapage à côté de ton kart (vert, jaune turbo, orange parfait). Non : la masque.",
   "Entering the room in %d s": "Entrée dans le salon dans %d s",
   "Entering the Ranked room...": "Entrée dans le salon Classé...",
-  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Impossible d'entrer dans le salon Classé. Ouvrez En ligne > Classé pour le rejoindre."
+  "Could not enter the Ranked room. Open Online > Ranked to join it.": "Impossible d'entrer dans le salon Classé. Ouvrez En ligne > Classé pour le rejoindre.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Aucune coupe perso : créez-en une dans le menu (Insert ou L3+R3) > Custom Cups."
 }
