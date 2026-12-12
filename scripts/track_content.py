@@ -291,7 +291,23 @@ def with_name(lng, name, rename):
         raise ValueError('a zone text file without a name')
     g.strings = [rename(s) for s in g.strings]
     g.strings[0] = name
-    return g.build()
+    return with_area_name(g.build())
+
+
+AREA_NAME_FIELD = 'COctaneZoneData::_levelAreaName'
+
+
+def with_area_name(lng, area=AREA_TITLE):
+    """A zone text file whose area (the line under the track's name in the race intro) is the new
+    tracks' area, as in track select (12/12: the source track's showed, "N. Sanity Beach", "Bonus Circuit")."""
+    z = File(lng)
+    lst = z.find('igLocalizedStringDataList')
+    found = [o for o in z.items(lst) if z.handle(z.u32(o + 0x20))[0] == AREA_NAME_FIELD]
+    if not found:
+        return lng
+    for o in found:
+        z.set_u64(o + 0x10, z.string_index(area))
+    return z.build()
 
 
 def with_texts(zoneinfo, rename, texts):

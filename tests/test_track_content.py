@@ -208,6 +208,24 @@ class HiddenFileTests(unittest.TestCase):
             self.assertIn(archive_patch.path_hash(names[1]), hashes)
 
 
+class AreaNameTests(unittest.TestCase):
+    @unittest.skipUnless(__import__('os').environ.get('BB_TEST_GAME'), 'needs the game (BB_TEST_GAME)')
+    def test_the_intro_area_is_the_new_tracks_area(self):
+        # the line under the name in the race intro: Power Charged in every language, not the source track's area
+        import os
+        import re
+        from racer_registry import File
+        pattern = re.compile(r'maps/octane/t114_sewer_speedway/t114_sewer_speedway_zoneinfo_([a-z]+)\.lng\Z')
+        texts = tc.newest(os.environ['BB_TEST_GAME'], pattern)
+        self.assertTrue(texts)
+        for _low, (_full, _logical, data) in texts.items():
+            z = File(tc.with_name(data, 'Neo Bowser City', lambda s: s))
+            fields = {z.handle(z.u32(o + 0x20))[0]: z.string_at(o + 0x10)
+                      for o in z.items(z.find('igLocalizedStringDataList'))}
+            self.assertEqual(fields['CZoneInfo::_displayName'], 'Neo Bowser City')
+            self.assertEqual(fields[tc.AREA_NAME_FIELD], tc.AREA_TITLE)
+
+
 class LevelFileTests(unittest.TestCase):
     """track.json level_files: the registration's copy replaces the level archive's (Baku's intro icon)."""
 
