@@ -130,7 +130,7 @@ def approved_track_file(relative, path):
 
 
 # The patches scripts/patches.py writes itself (render_plan_patches, theme_patches, end_race_patches)
-PORT_PATCHES = ('render/', 'theme/', 'end_race/')
+PORT_PATCHES = ('render/', 'theme/', 'end_race/', 'mask/')
 
 
 def patch_digest(meta, value=True):

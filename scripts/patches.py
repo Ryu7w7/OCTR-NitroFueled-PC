@@ -221,6 +221,27 @@ def end_race_patches():
     return [(f'end_race/{seconds:g}',None,meta)]
 
 
+# The invincibility mask of a FullyMixed racer (King Chicken, Iron Checkpoint Crate...): the racer's
+# faction (eboot.elf 0xfe5790, EU 0x10 lower) draws one of five from a table in the read-only data:
+# Aku Aku, Uka Uka, Velo, Sparx, Apo Apo. The port's content gives Apo Apo to Miku (tools/miku_mask.py:
+# Aku Aku's look with her song), so a fifth of those racers' masks played her music (12/12); Aku Aku
+# takes Apo Apo's place in the draw.
+MASK_TABLE={'CUSA13795':'0x0219da20','CUSA14876':'0x0219d9e0'}
+MASK_DRAW='01000000020000000300000005000000'
+MASK_ORIGINAL_SHA='8f0a4d3e6c46d5c9c13221c8d48e97537bf2daf5f55e742c3ab4ba276e52c18e'   # 1, 2, 3, 5, 6
+
+
+def mask_patches(title_id=TITLE_ID):
+    """The built-in patch element that keeps Apo Apo (Miku's mask) out of the FullyMixed draw."""
+    address=MASK_TABLE.get(title_id)
+    if address is None:
+        return []
+    meta=ET.Element('Metadata',Name='FullyMixed mask draw',AppVer=APP_VERSION,AppElf='eboot.bin')
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address=address,
+                  Value=MASK_DRAW+'01000000',ExpectedSHA256=MASK_ORIGINAL_SHA)
+    return [('mask/fully_mixed',None,meta)]
+
+
 def read_settings(path):
     """bbport.ini as a dict (key=value lines; # comments)."""
     settings={}
@@ -686,7 +707,7 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches(),
+                            +theme_patches(settings)+end_race_patches()+mask_patches(a.title_id),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

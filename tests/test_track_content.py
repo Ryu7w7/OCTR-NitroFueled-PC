@@ -208,6 +208,51 @@ class HiddenFileTests(unittest.TestCase):
             self.assertIn(archive_patch.path_hash(names[1]), hashes)
 
 
+class LevelFileTests(unittest.TestCase):
+    """track.json level_files: the registration's copy replaces the level archive's (Baku's intro icon)."""
+
+    def archive(self, path, files):
+        from graphics_tab import write_archive
+
+        class Template:
+            flags = 1
+        write_archive(path, [(name, name, 0, data) for name, data in files.items()], Template())
+
+    def test_the_registration_copy_replaces_the_level_one(self):
+        import os
+        from unittest.mock import patch
+        import archive_patch
+        from graphics_tab import Archive
+        material = 'materialinstances/UI/T506_Luminous_Minimap_materials.igz'
+        with tempfile.TemporaryDirectory() as root:
+            folder = package(root, level_files=[material], name_source='')
+            self.archive(folder / 'archives' / 'update3.pak', {material: b'new material'})
+            level = folder / 'archives' / 't929_neo_bowser_city.pak'
+            self.archive(level, {material: b'old material', 'maps/other.igz': b'other'})
+            (Path(root) / 'game' / 'archives').mkdir(parents=True)
+            with patch.dict(os.environ, {'BB_CONTENT_DIR': root}):
+                found = tc.prepare(Path(root) / 'game', Path(root) / 'out', None, {}, {})
+            target = found['/app0/archives/t929_neo_bowser_city.pak']
+            a = Archive(level)
+            try:
+                index = {a.logical(i): i for i in range(len(a.names))}
+                count = len(a.names)
+            finally:
+                a.f.close()
+            self.assertEqual(archive_patch.replaced_entry(level, count, index[material], target), b'new material')
+            self.assertIsNone(archive_patch.replaced_entry(level, count, index['maps/other.igz'], target))
+
+    def test_a_level_file_missing_from_the_registration_is_refused(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            folder = package(root, level_files=['materialinstances/ui/missing.igz'])
+            self.archive(folder / 'archives' / 'update3.pak', {'maps/x.igz': b'x'})
+            (Path(root) / 'game' / 'archives').mkdir(parents=True)
+            with patch.dict(os.environ, {'BB_CONTENT_DIR': root}), self.assertRaises(ValueError):
+                tc.prepare(Path(root) / 'game', Path(root) / 'out', None, {}, {})
+
+
 class PackageTests(unittest.TestCase):
     def test_a_package_is_found(self):
         with tempfile.TemporaryDirectory() as root:

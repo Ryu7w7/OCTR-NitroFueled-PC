@@ -267,6 +267,21 @@ class ThemeTests(unittest.TestCase):
         with patch.dict('os.environ', {'BB_THEME': 'default'}):
             self.assertEqual(patches.theme_patches({'theme': 'golden'}), [])
 
+    def test_fully_mixed_draw_leaves_out_apo_apo(self):
+        # Miku's mask is Apo Apo: the FullyMixed racers draw Aku Aku in its place (USA and EU).
+        table = struct.pack('<5i', 1, 2, 3, 5, 6)
+        for title, address in patches.MASK_TABLE.items():
+            vaddr = int(address, 16) - EBOOT_BASE
+            elf = tiny_elf(b'\0' * 0x20 + table + b'\0' * 12, vaddr=vaddr - 0x20)
+            self.assertEqual(compile_external(patches.mask_patches(title), eboot_segments(elf), elf,
+                                              strict=True, require_verification=True),
+                             [(vaddr, struct.pack('<5i', 1, 2, 3, 5, 1))])
+        # another table there (another build): nothing written
+        elf = tiny_elf(b'\0' * 0x20 + struct.pack('<5i', 1, 2, 3, 5, 7) + b'\0' * 12,
+                       vaddr=int(patches.MASK_TABLE['CUSA13795'], 16) - EBOOT_BASE - 0x20)
+        self.assertEqual(compile_external(patches.mask_patches('CUSA13795'), eboot_segments(elf), elf), [])
+        self.assertEqual(patches.mask_patches('CUSA00000'), [])
+
     def test_replacement_keeps_the_call(self):
         # 13 bytes replaced, so the call to setMode (e8, the signature's last byte) stays in place.
         self.assertEqual(len(bytes.fromhex('4c89efbe010000000f1f440000')), 13)

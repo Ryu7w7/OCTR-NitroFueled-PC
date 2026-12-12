@@ -761,6 +761,12 @@ def prepare(game, out, config, env, base):
         reg = archive_entries(folder / m['registration'])
         files, _texts = own_files(game, m, reg, folder)
         zinfo = files.get(zone_info_path(m))
+        # track.json "level_files": the registration's copies of files of the level archive, which replace
+        # them there (12/12: Baku's race intro showed Gingerbread Joyride's icon, named by a material only
+        # its encrypted level archive carries; the registration brings that material pointed at its own icon)
+        level_files = {p.lower() for p in m.get('level_files', [])}
+        if level_files - set(reg):
+            raise ValueError(f'{m["id"]}: level files missing from its registration')
         for rel in m['archives']:
             path = folder / rel
             archive = Archive(path)
@@ -770,11 +776,13 @@ def prepare(game, out, config, env, base):
                 # an encrypted level archive (tools/content_crypt.py): its data is not readable here; the
                 # zone info is replaced by the patch anyway
                 current = archive.read(index) if index is not None and not archive_patch.encrypted(path) else None
-                carried = {archive.logical(i).lower() for i in range(len(archive.names))}
+                positions = {archive.logical(i).lower(): i for i in range(len(archive.names))}
+                carried = set(positions)
             finally:
                 archive.f.close()
             entries = {index: zinfo[2]} if zinfo is not None and index is not None and current != zinfo[2] else {}
-            own = {f.lower() for f in m.get('files', [])} | {zone_info_path(m)}
+            entries.update({i: reg[low][2] for low, i in positions.items() if low in level_files})
+            own = {f.lower() for f in m.get('files', [])} | {zone_info_path(m)} | level_files
             names = sorted((carried & wide) - own | set(HIDDEN_FILES.get(zone(m), ())))
             hidden = hidden_ranges(path, names, avoid)
             if not entries and not hidden:
