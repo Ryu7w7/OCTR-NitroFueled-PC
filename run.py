@@ -1207,6 +1207,7 @@ def launch(args, restarted=False):
     import mod_file_paths
     mod_file_paths.configure(env)
     import mods
+    mods.remove_stale_views(out, game, log=say)
     if env.get('BB_MODS_ENABLED', '1') == '0' and (os.environ.get('BB_NO_FILE_LINKS') == '1'
                                                    or not mods.links_available(out, game)):
         # A drive without links (FAT32/exFAT, 12/12): no view of the game; the new tracks go through
@@ -1692,7 +1693,8 @@ def launch(args, restarted=False):
             say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} (restart from the menu)')
     finally:
         if mod_view:
-            shutil.rmtree(mod_view, ignore_errors=True)
+            import mods
+            mods.remove_view(mod_view)   # its links only, never the game's files
 
 
 if __name__ == '__main__':

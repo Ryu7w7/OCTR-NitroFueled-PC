@@ -143,9 +143,20 @@ original_game=$game
 # run.py): what is missing or changed, before anything reads the content folder.
 # They are part of the game: without all of them, whole, it does not start (track_content.py says why).
 startup_python scripts/track_content.py --sync --settings "$BB_CONFIG" || exit 1
+# A drive without links (exFAT/FAT32, a Steam Deck's SD card): mods.py writes the file map's settings to
+# $map_env instead of making a view, as run.py does (scripts/mods.py file_map_view).
+map_env="$out/mods-map.env"
+rm -f "$map_env"
 game=$(startup_python scripts/mods.py "$game" --out "$out" \
     --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \
-    --enabled "${BB_MODS_ENABLED:-1}")
+    --enabled "${BB_MODS_ENABLED:-1}" --env-out "$map_env")
+if [[ -f $map_env ]]; then
+    while IFS= read -r setting; do
+        [[ $setting == BB_MOD_FILE_MAP=* || $setting == BB_MOD_FILE_DIRS=* || $setting == BB_MOD_SOURCE_GAME=* ]] &&
+            export "$setting"
+    done < "$map_env"
+    rm -f "$map_env"
+fi
 # The Options menu's Graphics tab, the main menu's Quit Game and the new tracks' lists
 # (scripts/graphics_tab.py, as in run.py): an extra archive the runtime serves as
 # archives/update3.pak, or after a mod's own update archives (BB_GRAPHICS_TAB_SLOT: update4.pak...),
@@ -200,7 +211,8 @@ print("BB_RANKED_ONLY_TRACKS=" + ",".join(ranked))
 # A private merged view lasts for this launch, including restarts. Cleanup only our own view.
 if [[ $game != "$(realpath "$original_game")" ]]; then
     mod_game=$game
-    trap 'startup_python -c '\''import shutil,sys; shutil.rmtree(sys.argv[1])'\'' "$mod_game"' EXIT
+    # its links only, never the game's files (scripts/mods.py remove_view)
+    trap 'startup_python -c '\''import sys; sys.path.insert(0, "scripts"); import mods; mods.remove_view(sys.argv[1])'\'' "$mod_game"' EXIT
 fi
 boot=$(startup_python scripts/boot_cache.py "$game" --out "$out") || exit 1
 # SacredFire: symbol names for this eboot's host-side imports (shadPS4's aerolib list, fetched once).

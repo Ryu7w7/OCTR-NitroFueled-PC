@@ -112,6 +112,21 @@ class ModTests(unittest.TestCase):
         finally:
             mod_file_paths.configure(None)
 
+    def test_stale_views_removed_without_touching_the_game(self):
+        a = self.mod('A', b'new', 'new.dcx')
+        out = self.root / 'out'
+        view = mods.build_overlay(self.game, out, [('A', a)])
+        self.assertTrue(mods.VIEW_NAME.fullmatch(view.name))
+        (out / 'mod-overlays').mkdir()               # not a view: stays
+        removed = mods.remove_stale_views(out, self.game, log=lambda *_: None)
+        self.assertEqual(removed, 1)
+        self.assertFalse(view.exists())
+        self.assertTrue((out / 'mod-overlays').is_dir())
+        self.assertEqual((self.assets / 'a.dcx').read_bytes(), b'original')
+        self.assertEqual((self.assets / 'b.dcx').read_bytes(), b'untouched')
+        self.assertEqual((self.game / 'eboot.bin').read_bytes(), b'original executable')
+        self.assertEqual((a / 'dvdroot_ps4' / 'chr' / 'new.dcx').read_bytes(), b'new')
+
     def test_no_mod_returns_original_game(self):
         self.assertEqual(mods.build_overlay(self.game, self.root / 'out', []), self.game)
         self.assertFalse((self.root / 'out').exists())

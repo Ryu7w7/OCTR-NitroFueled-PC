@@ -2575,9 +2575,6 @@ constexpr std::pair<const char*, const char*> kIniPatches[] = {
     // The European edition's files: the same switches (scripts/patches.py BUNDLED_FILES).
     {"CrashTeamRacingUnlockAllEU.xml/Unlock Everything", "patch_unlock_all"},
     {"CrashTeamRacingEU.xml/60 FPS Unlock", "patch_60fps"},
-    // Test builds only (test-patches/): a release has neither file, so its launcher lists nothing.
-    {"CrashTeamRacingUnlockOCTR.xml/Unlock OCTR Content", "patch_unlock_octr"},
-    {"CrashTeamRacingUnlockOCTREU.xml/Unlock OCTR Content", "patch_unlock_octr"},
     {"CrashTeamRacingEU.xml/Disable Motion Blur", "patch_no_motion_blur"},
     {"CrashTeamRacingEU.xml/Resolution Patch (1080p for PS4 Pro)", "patch_pro_1080p"},
 };
@@ -5281,9 +5278,6 @@ bool ModCard(const PatchInfo& p) {
     const bool unlock = p.ini_key && std::strcmp(p.ini_key,"patch_unlock_all")==0;
     if (unlock) description = T("Desbloquea el contenido que el juego concede al cumplir sus condiciones, con el interruptor de las demos E3/PAX.",
                                "Unlocks what the game normally grants for meeting its unlock conditions, using the same switch as the E3/PAX demos.");
-    if (p.ini_key && std::strcmp(p.ini_key,"patch_unlock_octr")==0)
-        description = T("Solo para pruebas: abre los personajes, aspectos, karts, pinturas y ruedas nuevos del Gran Premio. Con esto activo, online solo puedes jugar en salas privadas.",
-                        "For testing only: opens the Grand Prix's new racers, skins, karts, paints and wheels. While it is on, online play is limited to private rooms.");
     if (details && description) ImGui::TextWrapped("%s",description);
     if (unlock && details) {
         ImGui::Spacing();

@@ -974,9 +974,6 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
-#ifndef SACREDFIRE_RELEASE
-#define SACREDFIRE_RELEASE "unversioned"
-#endif
 /* The unlock rules of items bought or won (COctanePitStopUnlockable, 1.21; EU 0x10 lower): a player's patch may open
  * them all but the Grand Prix season's (marked at +0x1b, tools/gp_season.py). Checked here and not only in
  * patches/CrashTeamRacingUnlockAll.xml, which is edited to open those too. Image offsets. */
@@ -985,8 +982,6 @@ static const uint32_t season_checks[]={0xfa39de,0xfa3a40,0xfa3c5a,0xfa3cbd,0xfa3
                                        0xfa414a,0xfa41a4,0xfa43ca,0xfa4424,0xfa465d,0xfa46fd};
 static const unsigned char season_original[SEASON_CHECK]={0x80,0xbb,0x81,0,0,0,0};          /* cmp byte [rbx+0x81], 0 */
 static const unsigned char season_kept[SEASON_CHECK]={0x41,0x80,0x7e,0x1b,1,0x66,0x90};     /* cmp byte [r14+0x1b], 1 */
-/* test-patches/ (Unlock OCTR Content), in test builds only: the season's items; everything, with Unlock Everything. */
-static const unsigned char season_test[2][SEASON_CHECK]={{0x41,0xf6,0x46,0x1b,1,0x66,0x90},{0x48,0x85,0xe4,0x66,0x90,0x66,0x90}};
 /* How much lower this edition's checks are (0 USA, 0x10 EU); -1: another game version, nothing to keep. */
 static int season_shift(Segment *segments, uint64_t ns) {
     for (int shift=0;shift<=0x10;shift+=0x10) {
@@ -1004,8 +999,6 @@ static int season_write(int shift, uint64_t offset, uint64_t length, unsigned ch
     for (size_t i=0;i<sizeof(season_checks)/sizeof(*season_checks);++i) {
         if (offset!=season_checks[i]-(uint64_t)shift || length!=SEASON_CHECK) continue;
         if (!memcmp(data,season_kept,SEASON_CHECK)) return 1;
-        if (!strncmp(SACREDFIRE_RELEASE,"dev-",4) &&
-            (!memcmp(data,season_test[0],SEASON_CHECK) || !memcmp(data,season_test[1],SEASON_CHECK))) return 1;
         memcpy(data,season_kept,SEASON_CHECK);
         printf("Patches: the write at 0x%" PRIx64 " leaves the Grand Prix season's items locked\n",offset+0x400000);
         return 1;

@@ -23,7 +23,6 @@ lists it under "enabled", or when its file marks it isEnabled and patches.json d
 """
 import hashlib
 import argparse
-import copy
 import json
 import os
 import re
@@ -44,9 +43,6 @@ GAME_PATCH_KEYS={'patch_60fps':'CrashTeamRacing.xml/60 FPS Unlock',
                  'patch_pro_1080p':'CrashTeamRacing.xml/Resolution Patch (1080p for PS4 Pro)',
                  'patch_unlock_all':'CrashTeamRacingUnlockAll.xml/Unlock Everything',
                  'patch_online_key':'CrashTeamRacingOnline.xml/Online: custom Demonware key'}
-# Test builds only (test-patches/*.xml, copied into their patches/): opens the Grand Prix season's items.
-UNLOCK_OCTR='CrashTeamRacingUnlockOCTR.xml/Unlock OCTR Content'
-TEST_PATCH_KEYS={'patch_unlock_octr':UNLOCK_OCTR}
 # Pack Tacho's executable patches (scripts/tacho_pack.py): part of the port, always applied (no
 # launcher toggle), from their own folder, which the launchers' patch lists do not read.
 TACHO_PACK_FILES=('RaceLeaders_hud.xml','HudOriginal.xml','ItemsMejorados.xml','NtropyPosicion.xml',
@@ -57,8 +53,7 @@ TACHO_PACK_EU_DIR=Path(__file__).resolve().parent/'tacho_pack'/'patches_eu'
 # The bundled files of other editions: their patches are selected under the USA files' keys.
 BUNDLED_FILES={'CrashTeamRacingEU.xml':'CrashTeamRacing.xml',
                'CrashTeamRacingUnlockAllEU.xml':'CrashTeamRacingUnlockAll.xml',
-               'CrashTeamRacingOnlineEU.xml':'CrashTeamRacingOnline.xml',
-               'CrashTeamRacingUnlockOCTREU.xml':'CrashTeamRacingUnlockOCTR.xml'}
+               'CrashTeamRacingOnlineEU.xml':'CrashTeamRacingOnline.xml'}
 
 
 def selection_key(key):
@@ -511,7 +506,7 @@ def external_selection(found, config, ini=None):
     if config and Path(config).is_file():
         settings=json.loads(Path(config).read_text())
     enabled,disabled=set(settings.get('enabled',[])),set(settings.get('disabled',[]))
-    for key,patch in {**GAME_PATCH_KEYS,**TEST_PATCH_KEYS}.items():
+    for key,patch in GAME_PATCH_KEYS.items():
         if (ini or {}).get(key)=='1': enabled.add(patch); disabled.discard(patch)
     if os.environ.get('BB_ONLINE', (ini or {}).get('online', '0'))=='1':
         enabled.add('CrashTeamRacingOnline.xml/Online: custom Demonware key')
@@ -528,32 +523,9 @@ def external_selection(found, config, ini=None):
     # Pack Tacho's patches come from tacho_pack_patches() only: a copy elsewhere (the old Pack Tacho
     # mod still installed) would apply them twice.
     found=[patch for patch in found if not tacho_pack_patch(patch[0])]
-    return join_unlocks([(key,path,meta) for key,path,meta in found
-                         if selection_key(key) in enabled
-                         or (selection_key(key) not in disabled and meta.get('isEnabled','false').lower()=='true')])
-
-
-ALWAYS_UNLOCKED='4885E466906690'    # test rsp, rsp; two nops: the check always passes (src/probe.c knows it by them)
-
-
-def join_unlocks(selected):
-    """Unlock Everything and Unlock OCTR Content write the same 12 checks (all but the season's items / only
-    them). With both on, the second one's open everything and the first leaves them to it: both stay in the
-    list, so the launch still counts as one with the test patch (online_content.py)."""
-    octr=next((meta for key,_,meta in selected if selection_key(key)==UNLOCK_OCTR),None)
-    unlock_all=GAME_PATCH_KEYS['patch_unlock_all']
-    if octr is None or not any(selection_key(key)==unlock_all for key,_,_ in selected): return selected
-    shared={line.get('Address') for line in octr.iter('Line')}
-    out=[]
-    for key,path,meta in selected:
-        if selection_key(key) in (UNLOCK_OCTR,unlock_all):
-            meta=copy.deepcopy(meta)
-            for lines in meta.iter('PatchList'):
-                for line in list(lines):
-                    if selection_key(key)==UNLOCK_OCTR: line.set('Value',ALWAYS_UNLOCKED)
-                    elif line.get('Address') in shared: lines.remove(line)
-        out.append((key,path,meta))
-    return out
+    return [(key,path,meta) for key,path,meta in found
+            if selection_key(key) in enabled
+            or (selection_key(key) not in disabled and meta.get('isEnabled','false').lower()=='true')]
 
 
 def tacho_pack_patch(key):

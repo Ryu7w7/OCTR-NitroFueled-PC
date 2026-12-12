@@ -2258,15 +2258,22 @@ static uint64_t check_clock(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
+#define PRIVATE_CHECK_MS 45000u   /* how long entering a room waits for the server's checks (defer_private) */
+#define CHECK_RETRY_MS 30000u     /* no new try after this: the answer would come after the room's wait */
+
 static void *check_worker(void *arg) {
     struct CheckRequest *request=arg;
     char *key=request->key, body[512]="";
+    const uint64_t started=check_clock();
     /* A request that failed (no answer, the lobby connection not back yet: 409 "connect first", a 5xx) is tried
      * again twice, 1.5 s apart; every failure is logged with the server's answer (02/12: "Cannot verify Ranked server
      * and party compatibility" after switching Ranked mode, with nothing in the log to say why). */
     int status=0;
     for (int attempt=0; attempt<3; ++attempt) {
-        if (attempt) { struct timespec pause={1,500000000}; nanosleep(&pause,NULL); }
+        if (attempt) {
+            if (check_clock()-started >= CHECK_RETRY_MS) break;
+            struct timespec pause={1,500000000}; nanosleep(&pause,NULL);
+        }
         body[0]=0;
         const int announced=runtime_public_itemless_announce();
         status=announced ? runtime_ryunet_request("GET",key,body,sizeof body) : 0;
@@ -2540,7 +2547,9 @@ static void defer_private(void *self, void *event, void (ABI *resume)(void *)) {
     }
     pending_private.resume=resume;
     pending_private.generation=__atomic_load_n(&session_generation,__ATOMIC_SEQ_CST);
-    pending_private.deadline=check_clock()+15000;
+    /* 45 s (12/12: 15 were too few for a player whose connection drops packets: each try can wait 8 s per form
+     * of the request, runtime_http.c, and check_worker tries three times; "Ranked status check timed out" was common) */
+    pending_private.deadline=check_clock()+PRIVATE_CHECK_MS;
     snprintf(pending_private.party,sizeof pending_private.party,"%s",checked_party);
     fputs("Lobby entry: waiting for server check\n",stderr);
 }
