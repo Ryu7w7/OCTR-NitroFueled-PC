@@ -516,7 +516,11 @@ static float wrap_pi(float a) {
     return a;
 }
 
+void runtime_free_camera(unsigned char *camera);   /* Tacho: runtime_free_camera.c */
+
 static void ABI camera_after(unsigned char *camera) {
+    runtime_free_camera(camera);
+    if (runtime_free_camera_on()) return;
     if (!camera || camera != runtime_replay_wide_camera() || !orbit_kart) return;
     float kart[3], *at = (float *)(camera + 0x100), *angles = (float *)(camera + 0x10c);
     get_position(kart, orbit_kart);
@@ -587,6 +591,14 @@ static void spectator_show(int on, unsigned char *racer, int wide_on) {
     pthread_mutex_unlock(&spectator_lock);
 }
 
+/* 1 while the local player out watches the race, notices on screen or not (runtime_free_camera.c) */
+int runtime_elimination_watching(void) {
+    pthread_mutex_lock(&spectator_lock);
+    const int on = spectator_on;
+    pthread_mutex_unlock(&spectator_lock);
+    return on;
+}
+
 /* For the overlay: 1 while the local player out watches the race; the racer watched, its place and lap, and whether
  * the wide view (L3) is on. NULL buffers: only whether it shows. */
 int runtime_elimination_spectator(char *name, size_t size, int *place, int *lap, int *wide_on) {
@@ -608,7 +620,8 @@ static void spectate(unsigned char **items, int count) {
     static uint32_t buttons_seen;
     const uint32_t buttons = runtime_pad_host_buttons();
     static int wide_wanted;
-    if ((buttons & 0x2) && !(buttons_seen & 0x2)) {
+    const int free_camera = runtime_free_camera_on();   /* L3 and the sticks are the free camera's */
+    if ((buttons & 0x2) && !(buttons_seen & 0x2) && !free_camera) {
         wide_wanted = !wide_wanted;
         printf("Elimination: L3, wide view %s\n", wide_wanted ? "on" : "off");
     }
@@ -621,7 +634,7 @@ static void spectate(unsigned char **items, int count) {
         const double dt = stick_ms && now > stick_ms && now - stick_ms < 250 ? (double)(now - stick_ms) / 1000.0 : 0.0;
         stick_ms = now;
         const int x = (int)(runtime_pad_host_right_stick() & 0xff) - 128;
-        const double v = x > 24 || x < -24 ? x / 127.0 : 0.0;
+        const double v = !free_camera && (x > 24 || x < -24) ? x / 127.0 : 0.0;
         if (wide_wanted) orbit += v * dt * 2.5;
         else orbit = 0.0;
         while (orbit > 3.14159265) orbit -= 6.2831853;
@@ -834,7 +847,10 @@ void runtime_elimination_tick(void) {
     const unsigned long long now = now_ms();
     const double dt = last_ms && now > last_ms ? (double)(now - last_ms) / 1000.0 : 0;
     last_ms = now;
-    if (moving && dt < 0.25) race_clock += dt;
+    /* the game's own race clock when it runs: karts standing still on this PC (both test games read the same pad,
+     * a player waiting) stopped the clock here, and the host cut 20 s late. Before it runs: the karts moving. */
+    if (game_clock > 0.5f) race_clock = game_clock;
+    else if (moving && dt < 0.25) race_clock += dt;
     if (race_over) {   /* results, retry: the karts are the game's again */
         static unsigned long long told;
         const unsigned long long t = now_ms();
@@ -917,6 +933,19 @@ void runtime_elimination_tick(void) {
                 if (!items[i][0x8c]) finish(items[i], 1);
                 printf("Elimination: the game %s the race\n", rules && ((unsigned char *)rules)[0x25] ? "ended" : "did NOT end");
             }
+        /* the racers out of other PCs: finished here too, in their places. Their own PC finishes them, but the game
+         * does not send that finish to the host (a finish is each PC's own line check), and the host's race waited
+         * for them for ever ("[player racing 0]") when a guest was out. */
+        for (int k = 0; k < out_count; ++k) {
+            unsigned char *o = out_racers[k];
+            int here = 0;
+            for (int i = 0; i < count && !here; ++i) here = items[i] == o;
+            if (!o || !here || o == out_player || o[0x8c]) continue;
+            printf("Elimination: racer out in place %d finished here too\n", count - k);
+            finish(o, count - k);
+        }
+        if (rules) printf("Elimination: after the racers out, the game %s the race\n",
+                          ((unsigned char *)rules)[0x25] ? "ended" : "did NOT end");
         race_over = 1;
         spectator_show(0, NULL, 0);
         runtime_replay_spectate_wide(0);
@@ -1211,13 +1240,27 @@ static void install_lap_menu(unsigned char *image, unsigned char *stub) {
     static const unsigned char digits_room[] = {0x48,0x85,0xf6,0x48,0x8d,0x57,0x18,0x48,0xb9,0,0,0,0,0x02,0,0,0,0x48,0x8b,0x03};
     static const unsigned char digits_guard[] = {0xc6,0x47,0x18,0x00,0xc6,0x47,0x1a,0xfd};
     unsigned char *a = at(image, 0x1268440, 1), *b = at(image, 0x128d380, 1);   /* EU-0x10 */
-    if (memcmp(a, first, sizeof first) || memcmp(b, second, sizeof second) ||
+    /* Customisation Loadouts (Tacho's moved copy, cave 0x232c000) jumps from here and comes back at +17: called first,
+     * then on to it. Any other change leaves the list as it is. */
+    const unsigned char *chained = NULL;
+    if (a[0] == 0xe9 && !memcmp(a + 6, first + 6, sizeof first - 6)) {
+        int32_t away;
+        memcpy(&away, a + 1, 4);
+        const unsigned char *to = a + 5 + away;
+        if (to >= image + 0x232c000 && to < image + 0x232d400) chained = to;
+    }
+    if ((!chained && memcmp(a, first, sizeof first)) || memcmp(b, second, sizeof second) ||
         memcmp(a + 0x11, "\x4c\x8b\x25", 3) || memcmp(b + 0x11, "\x4c\x8b\x2d", 3)) {
         puts("Elimination: the lap selector is patched already (another lap mod?): its list is left as it is");
         return;
     }
     if (!writable(a, 14) || !writable(b, 14)) return;
-    const size_t used = gate(stub, a, sizeof first, lap_menu);
+    size_t used = gate(stub, a, sizeof first, lap_menu);
+    if (chained) {          /* instead of the moved instructions (17 + the jump back): on to the mod's code */
+        used -= sizeof first + 14;
+        jump(stub + used, chained);
+        used += 14;
+    }
     gate(stub + used, b, sizeof second, lap_menu);
     jump(a, stub);
     jump(b, stub + used);
@@ -1229,6 +1272,52 @@ static void install_lap_menu(unsigned char *image, unsigned char *stub) {
         guard[6] = 0x1c;
     }
     puts("Elimination: lap selector hooks installed");
+}
+
+/* ---- item odds by the racers still in ------------------------------------------------------------
+ * 0xe38030 (weights, race position, race mode, flag) picks the odds table of a race position; the roulette's end
+ * (0xe37e60) and N.Sane's second item ask it. With racers out, the ones still in hold places 1..n (hold_places)
+ * of a race of `count`: the last one still in got a leader's odds (potions, TNT) and no way back. In an
+ * elimination race with racers out, a place among the n left is spread over 1..count (the last one left gets the
+ * odds of last place). */
+typedef void *(ABI *OddsTable)(void *, int, int, int);
+static OddsTable native_odds_table;
+static void *ABI odds_table(void *weights, int position, int mode, int flag) {
+    if (installed && out_count && !race_over && elimination_race()) {
+        unsigned char **items;
+        const int count = racers(&items), left = count - out_count;
+        if (left >= 2 && left < count && position >= 1 && position <= left) {
+            const int spread = 1 + (int)lroundf((float)(position - 1) * (float)(count - 1) / (float)(left - 1));
+            static int told_left = -1, told_position = -1;
+            if (told_left != left || told_position != position) {
+                told_left = left; told_position = position;
+                printf("Elimination: item odds of place %d of %d left as place %d of %d\n", position, left, spread, count);
+            }
+            position = spread;
+        }
+    }
+    return native_odds_table(weights, position, mode, flag);
+}
+
+static void install_item_odds(unsigned char *image) {
+    /* push rbp; mov rbp,rsp; push r15; push r14; push r13; push r12; push rbx; sub rsp,0x18 */
+    static const unsigned char code[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,
+                                         0x48,0x83,0xec,0x18};
+    unsigned char *at = image + 0xe38030;
+    if (memcmp(at, code, sizeof code)) { puts("Elimination: item odds unchanged (unexpected code at 0xe38030)"); return; }
+#ifdef _WIN32
+    unsigned char *stub = VirtualAlloc(NULL, 64, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+#else
+    unsigned char *stub = mmap(NULL, 64, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stub == MAP_FAILED) stub = NULL;
+#endif
+    if (!stub || !writable(at, sizeof code)) return;
+    memcpy(stub, code, sizeof code);
+    jump(stub + sizeof code, at + sizeof code);
+    native_odds_table = (OddsTable)stub;
+    jump(at, (void *)odds_table);
+    memset(at + 14, 0x90, sizeof code - 14);
+    puts("Elimination: item odds follow the racers still in");
 }
 
 /* ---- install ------------------------------------------------------------------------------- */
@@ -1315,6 +1404,7 @@ int runtime_elimination_start(unsigned char *image, size_t size) {
     if (turn == MAP_FAILED) turn = NULL;
 #endif
     if (turn) install_camera_turn(image, turn);
+    install_item_odds(image);   /* same place on the EU game (runtime_nsane.c) */
     installed = 1;
     printf("Elimination mode: installed (%s 1.21; a private room's Game Mode ELIMINATION)\n", game_eu ? "EU" : "USA");
     return 1;

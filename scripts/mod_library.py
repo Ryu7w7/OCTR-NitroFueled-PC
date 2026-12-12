@@ -2,6 +2,7 @@
 Author: tcosi. SPDX-License-Identifier: GPL-2.0-or-later
 """
 from pathlib import Path
+import time
 import hashlib,json,os,re,shutil,stat,struct,tempfile,uuid,zipfile
 import xml.etree.ElementTree as ET
 import mod_format as fmt
@@ -128,13 +129,28 @@ def sync_xml(root,patchdir):
     save_json(state,imported)
     return messages
 
-def scan(root,patchdir):
+def move_tree(staging,dest,wait=8.0):
+    """staging renamed to dest. Windows refuses it while another program (an antivirus) reads the files just written:
+    tried again for a few seconds, then copied (07/12: one refusal on a first launch left out all the port's content)."""
+    end=time.monotonic()+wait
+    while True:
+        try:
+            os.replace(staging,dest);return
+        except PermissionError:
+            if time.monotonic()>=end:break
+            time.sleep(0.2)
+    try:copy_tree(staging,dest)
+    except BaseException:
+        shutil.rmtree(dest,ignore_errors=True);raise
+
+def scan(root,patchdir,builtin=()):
+    # builtin: packages that are part of the port (scripts/tacho_cnk.py), not in the mods folder nor in its patch list
     from mod_options import load as load_options,effective
     saved_options=load_options(storage(Path(root))/'options.json')
     root=Path(root);root.mkdir(parents=True,exist_ok=True);patchdir=Path(patchdir)
     cache=storage(root)/'packages';cache.mkdir(parents=True,exist_ok=True)
     found={};messages=sync_xml(root,patchdir);candidates={}
-    for source in sorted(root.iterdir(),key=lambda p:p.name.casefold()):
+    for source in [*builtin,*sorted(root.iterdir(),key=lambda p:p.name.casefold())]:
         if not source.is_dir() and source.suffix.lower() not in ('.zip','.pak'):continue
         try:
             if source.is_symlink() or (hasattr(source,'is_junction') and source.is_junction()):raise ValueError('Linked mod inputs unsupported')
@@ -164,7 +180,7 @@ def scan(root,patchdir):
                         for name,p in legacy_files(logical):
                             target=under(staging,name);target.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(p,target)
                         save_json(dest.parent/(ident+'.sha256.json'),{p.relative_to(staging).as_posix():sha(p) for p in regular_tree(staging)})
-                    os.replace(staging,dest)
+                    move_tree(staging,dest)
             if manifest:fmt.validate_folder(dest)
             else:
                 expected=json.loads((dest.parent/(ident+'.sha256.json')).read_text())
@@ -175,6 +191,7 @@ def scan(root,patchdir):
             item=dict(source=source.name,sha256=digest,name=manifest['name'] if manifest else source.stem,
                 version=manifest['version'] if manifest else '1.0.0',author=manifest['author'] if manifest else 'Local asset mod',
                 description=manifest['description'] if manifest else '',kind='package' if manifest else 'assets')
+            if source in builtin:item['builtin']=True
             if manifest and manifest.get('configuration'):
                 item['configuration']=manifest['configuration']
                 item['option_values']=effective(manifest,saved_options.get(ident))
@@ -199,6 +216,7 @@ def scan(root,patchdir):
     # hide a multi-ID catalog on the other edition. Executable XML is checked separately.
     xml=ET.Element('Patch')
     for ident,item in sorted(found.items()):
+        if item.get('builtin'):continue
         meta=ET.SubElement(xml,'Metadata',Title='Crash Team Racing Nitro-Fueled',Name='Mod: '+ident,
             Author=item['author'],PatchVer=item['version'],AppVer='01.21',AppElf='eboot.bin',isEnabled='false',
             ModName=item['name'],ModHash=item['sha256'],ModSource=item['source'],ModDescription=item['description'],Note='OCTR mod: assets and any logic patches switch together. Relaunch after changes.')

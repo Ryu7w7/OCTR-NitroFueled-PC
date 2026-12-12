@@ -38,6 +38,7 @@ extern "C" const char* runtime_text(const char* english); // the game's language
 // only when every hook below is in: a tab or a Quit Game button without its hook would open a
 // menu or a map that does not exist.
 extern "C" int runtime_graphics_tab_ready;
+extern "C" int runtime_port_archive_plain;   // src/runtime_file.c
 
 namespace BbOverlay {
 void OpenMenu(); // bbport_overlay.h (Vulkan headers)
@@ -378,13 +379,23 @@ const char* OnOff(bool on) {
     return on ? "On" : "Off";
 }
 
+/// Tacho's option bytes (src/runtime_tacho_options.c, .bss of either 1.21 edition): +5 the original online menus.
+constexpr u64 TachoOptions = 0x2beeff8;
+u8 online_menu_at_start = 0xff;
+u8* OnlineMenuByte() {
+    if (!image) return nullptr;
+    u8* byte = image + TachoOptions + 5;
+    if (online_menu_at_start == 0xff) online_menu_at_start = *byte;
+    return byte;
+}
+
 /// Native selector value; its title and arrow sprites are separate placeables.
 std::string Row(std::size_t row, int change) {
     auto& v = BbSettings::Get();
     char text[96];
     // The page's rows, top to bottom: Resolution, Aspect Ratio, Upscaling, Upscale Quality,
     // FPS Unlock, Motion blur, FPS limit (the cases below; 6 is Aspect Ratio).
-    static constexpr std::size_t kSetting[] = {0, 6, 1, 2, 3, 4, 5};
+    static constexpr std::size_t kSetting[] = {0, 6, 1, 2, 3, 4, 5, 7};
     if (row >= std::size(kSetting)) {
         return "";
     }
@@ -481,6 +492,15 @@ std::string Row(std::size_t row, int change) {
         std::snprintf(text, sizeof(text), "%s", BbSettings::AspectRatioNames[ratio]);
         return text;
     }
+    case 7: {
+        // Tacho: the online menus as the game has them (no card buttons, no lobby layout), from the next
+        // start (scripts/online_mode.py reads tacho_options.txt, src/runtime_tacho_options.c keeps the byte).
+        u8* byte = OnlineMenuByte();
+        if (!byte) return "";
+        if (change) *byte = *byte ? 0 : 1;
+        std::snprintf(text, sizeof(text), "%s", *byte ? "Original" : "New");
+        return text;
+    }
     default:
         return "";
     }
@@ -488,7 +508,7 @@ std::string Row(std::size_t row, int change) {
 
 constexpr const char* Titles[] = {
     "Resolution", "Aspect Ratio", "Upscaling", "Upscale Quality",
-    "FPS Unlock", "Motion Blur", "FPS Limit",
+    "FPS Unlock", "Motion Blur", "FPS Limit", "Online Menu",
 };
 
 std::string Description(std::size_t index) {
@@ -508,6 +528,7 @@ std::string Description(std::size_t index) {
         "Unlock the game's frame rate. Restart to apply.",
         "Enable or disable motion blur. Restart to apply.",
         "Limit the number of frames rendered per second. Applies immediately.",
+        "Original: the online menus as the game has them. New: the card buttons and layout. Restart to apply.",
         "Restart the game to apply your saved graphics settings.",
     };
 
@@ -643,11 +664,11 @@ void UpdateWidgets(u64 item, std::size_t index) {
     if (!controls.selector || !controls.button) return;
     const bool setting = index < std::size(Titles);
     ShowVisual(controls.selector, setting);
-    ShowVisual(controls.button, index == 7);
+    ShowVisual(controls.button, index == 8);
     if (setting) {
         SetText(FindNativeChild(controls.selector, "[NameText]"), Titles[index]);
         SetText(FindNativeChild(controls.selector, "[ItemText]"), Row(index, 0).c_str());
-    } else if (index == 7) {
+    } else if (index == 8) {
         SetText(FindNativeChild(controls.button, "[LevelListName]"), "RESTART TO APPLY");
         SetText(FindNativeChild(controls.button, "LevelListName_focused"), "RESTART TO APPLY");
     }
@@ -691,12 +712,13 @@ void UpdateDescription(u64 item, std::size_t index) {
 /// Settings on the page that apply only after a restart (as the settings menu counts them).
 bool NeedsRestart() {
     auto& v = BbSettings::Get();
+    const u8* online = OnlineMenuByte();
     return BbSettings::ResolutionNeedsRestart() || BbSettings::RenderSizeNeedsRestart() ||
-           v.GraphicsRestartRequired();
+           v.GraphicsRestartRequired() || (online && *online != online_menu_at_start);
 }
 
-constexpr std::size_t SettingRows = 7;  ///< rows 0..6: the settings
-constexpr std::size_t RestartRow = 7;   ///< "RESTART TO APPLY", shown while a change waits
+constexpr std::size_t SettingRows = 8;  ///< rows 0..7: the settings (7: Tacho's online menu)
+constexpr std::size_t RestartRow = 8;   ///< "RESTART TO APPLY", shown while a change waits
 
 /// A row's visibility: its placeable (CGuiBehaviorLanguageItem::_placeable, +0x30) and text
 /// placeable (+0x10), with hidePlaceable/showPlaceable's flags (+0xc: 0x1400 hidden, 0x1000 shown).
@@ -899,12 +921,63 @@ u64 PS4_SYSV_ABI LoadMapHook(void* context, void* args, void* a2, void* a3, void
     return false;
 }
 
+/// Tacho: the Options menu's Privacy button (hidden by the game in this region, below Graphics, one
+/// more hop from the group's end) becomes "Crash Nitro Kart": kept shown, relabelled; its own page
+/// (Null_Asset_OptionPage003, SetOptionPage 5) carries the CNK switches (Pack Tacho's options page,
+/// tools/build_opcion14.py).
+bool IsCnkTab(void* object) {
+    u64 parent = 0, current = reinterpret_cast<u64>(object);
+    float anchor[2] = {}, position[2] = {};
+    if (!object || !SafeRead(static_cast<u8*>(object) + 0x40, &parent, 8) || !parent ||
+        !SafeRead(reinterpret_cast<void*>(parent + 0x60), anchor, sizeof(anchor)) ||
+        anchor[0] != 510.0f || anchor[1] != -9.0f ||
+        !SafeRead(static_cast<u8*>(object) + 0x60, position, sizeof(position))) {
+        return false;
+    }
+    int hops = 0;
+    while (hops < 12) {
+        u64 owner = 0, next = 0;
+        if (!SafeRead(reinterpret_cast<void*>(current + 0x40), &owner, 8) || owner != parent ||
+            !SafeRead(reinterpret_cast<void*>(current + 0x50), &next, 8) || !next) {
+            return false;
+        }
+        ++hops;
+        current = next;
+        if (current == parent) break;
+    }
+    // Privacy: one more hop than Graphics (7), at y 316 before the menu's layout animation and 420 after it.
+    const bool ours = hops != 6 && (hops == 7 || (position[1] > 400.0f && position[1] < 440.0f));
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 6) {
+        std::printf("Graphics tab: button at (%g, %g), %d hops%s\n", position[0], position[1], hops,
+                    ours ? " -> Crash Nitro Kart" : "");
+        std::fflush(stdout);
+    }
+    return ours;
+}
+
+void RelabelCnk(void* tab) {
+    const u64 item = NavItem(reinterpret_cast<u64>(tab));
+    if (!item) return;
+    SetStringField(item + 0xe8, "Crash Nitro Kart");
+    SetText(*reinterpret_cast<u64*>(item + 0xf0), "Crash Nitro Kart");
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 2) {
+        std::printf("Graphics tab: Crash Nitro Kart button shown\n");
+        std::fflush(stdout);
+    }
+}
+
 u64 PS4_SYSV_ABI HideHook(void* context, void* args, void* a2, void* a3, void* a4, void* a5) {
     void* object = Input(context, args);
     // OCTR v0.7.1: no Quit Game button (scripts/graphics_tab.py), so no placeable is kept shown
     // for it: its label test ("Salir", "Sair"...) also matched the game's own buttons.
     if (IsTab(object, "hide")) {
         Relabel(object);
+        return 0; // stays shown
+    }
+    if (IsCnkTab(object)) {
+        RelabelCnk(object);
         return 0; // stays shown
     }
     return hide_original(context, args, a2, a3, a4, a5);
@@ -977,6 +1050,9 @@ void PollRefresh() {
 
 void PatchImage(unsigned char* base, std::uint64_t size) {
     if (!BbSettings::Get().graphics_tab) {
+        // 29/11: silent before, and the port's archive (the new tracks' lists) was not served: no Neo Bowser City.
+        runtime_port_archive_plain = 1;
+        std::printf("Graphics tab: off (graphics_tab=0); the port's archive brings only the new tracks\n");
         return;
     }
     // Recognize both 1.21 layouts before installing anything; helpers must match too.

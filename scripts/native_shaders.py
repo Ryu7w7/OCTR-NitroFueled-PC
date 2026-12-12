@@ -163,12 +163,10 @@ def build(port, game, folder, say, python=None, progress=None):
     port, folder = Path(port), Path(folder)
     dxc = find_dxc(port)
     if not dxc:
-        # Not in the package since 27/11 (scripts/components.py): downloaded once, before the first build.
-        try:
-            import components
-            components.ensure('dxc', port, log=say)
-        except ImportError:
-            pass
+        # Not in the package since 27/11 (scripts/components.py): downloaded once, before the first build;
+        # a download that does not arrive whole raises components.MissingComponent (run.py stops the launch).
+        import components
+        components.require('dxc', port, log=say)
         dxc = find_dxc(port)
     if not dxc:
         say('Native Vulkan: DXC (the shader compiler) is missing from bin/dxc')

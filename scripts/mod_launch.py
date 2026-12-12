@@ -24,8 +24,12 @@ def prepare(a):
     env = dict(os.environ)
     before = dict(env)
     log = lambda message: print(message, file=sys.stderr, flush=True)  # noqa: E731
+    import components
     try:
         game, config = mod_packages.prepare(PORT, Path(a.data), env, Path(a.game), Path(a.config), log=log)
+    except components.MissingComponent as error:  # the port's content did not arrive: no launch without it
+        print(components.missing_message(error), file=sys.stderr)
+        return 3
     except (ValueError, RuntimeError, OSError) as error:
         print('Mod launch blocked: ' + str(error) + '\nChoose compatible settings or disable the indicated mod in Mods.',
               file=sys.stderr)
@@ -53,7 +57,9 @@ def overlays(a):
 def preflight(a):
     import mod_packages
     import aspect_ratio
-    if aspect_ratio.selection(aspect_ratio.read_ini(a.config)) and not a.layout_patches:
+    import tacho_cnk
+    if aspect_ratio.selection(aspect_ratio.read_ini(a.config)) and not a.layout_patches \
+            and not tacho_cnk.only_built_in(os.environ):
         print('Mod launch blocked: the selected mods cannot use this aspect ratio; see the preparation message above.',
               file=sys.stderr)
         return 3

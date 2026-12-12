@@ -142,6 +142,55 @@ def symlinks_work(directory):
         shutil.rmtree(probe, ignore_errors=True)
 
 
+def links_available(out, game):
+    """Whether build_overlay can make its view: FAT32/exFAT drives (and others without links) cannot hold
+    symbolic links, junctions or hard links (12/12: players' external drives no longer started since the
+    new tracks made the view on every launch, v0.9.5)."""
+    out = Path(out).resolve(); game = Path(game).resolve(strict=True)
+    out.mkdir(parents=True, exist_ok=True)
+    if symlinks_work(out):
+        return True
+    if os.name != 'nt':
+        return False
+    place = out if out.drive.casefold() == game.drive.casefold() else game.parent
+    try:
+        probe = Path(tempfile.mkdtemp(prefix='link-test-', dir=place))
+    except OSError:
+        return False
+    try:
+        import _winapi
+        (probe / 'file').write_bytes(b'')
+        _winapi.CreateJunction(str(probe), str(probe / 'junction'))
+        os.rmdir(probe / 'junction')
+        os.link(probe / 'file', probe / 'hard')
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def file_map_view(game, out, content, env):
+    """The game as it is, with the port's new tracks (content: [(relative path, file)]) served by the
+    runtime's file map (BB_MOD_FILE_MAP, scripts/mod_overlays.py) beside the packages' files: no view and
+    no links, for drives without them. The tracks come first, as in the view."""
+    from mod_file_paths import records
+    from mod_overlays import file_map
+    game = Path(game).resolve(strict=True)
+    files = dict(records()[1])
+    for relative, source in content:
+        files[relative.as_posix().casefold()] = Path(source)
+    target = Path(out) / 'track-files' / 'files.map'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dirs = target.parent / 'dirs'
+    shutil.rmtree(dirs, ignore_errors=True)
+    file_map(game, target, dirs, [(Path(name), source) for name, source in files.items()])
+    env['BB_MOD_FILE_MAP'] = str(target.resolve())
+    env['BB_MOD_FILE_DIRS'] = str(dirs.resolve())
+    env.setdefault('BB_MOD_SOURCE_GAME', str(game))
+    return game
+
+
 def is_link(path):
     return path.is_symlink() or str(path) in LINKED or (hasattr(path, 'is_junction') and path.is_junction())
 

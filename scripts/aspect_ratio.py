@@ -103,7 +103,7 @@ def prepare(game, out, config, env, title_id, app_version, base_patches, *, boot
     say(f'16:10 at {output}, internal {internal}p: display and camera; '
         f'{"corrected collectibles and boost gauge" if hud else "original HUD (no archives)"}')
     return {'config': effective_config, 'patches_dir': patches_dir, 'archive_patches': hud,
-            'env': {'BB_TEMPORAL': 'off', 'BB_HUD_SCALE': ''}}
+            'env': {'BB_TEMPORAL': 'off', 'BB_HUD_SCALE': '', 'BB_PICTURE': output}}
 
 
 def main():

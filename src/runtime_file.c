@@ -169,6 +169,9 @@ void runtime_file_configure(const char *app0,const char *user) {
 }
 /* Resolve a guest path to a host path; returns 0 or a host errno. */
 int runtime_graphics_tab_ready;
+/* graphics_tab=0 (gpu/shim/bbport_graphics_tab.cpp): no menu hooks, and the port's archive is the one
+ * scripts/graphics_tab.py made without menus ("-tracks"): served all the same, it has the new tracks. */
+int runtime_port_archive_plain;
 #ifdef _WIN32
 /* A host path of MAX_PATH or more is not found by the CRT's open/stat (ENOENT), unless it is in
  * extended-length form: \\?\C:\... with backslashes only (v0.8.5). The files the Online menus
@@ -314,7 +317,8 @@ static void find_port_archive_slot(void) {
                "the update archives before it are a mod's\n",port_archive_slot,wanted);
 }
 static void graphics_tab_archive(const char *guest,char *out,size_t size) {
-    if (!__atomic_load_n(&runtime_graphics_tab_ready,__ATOMIC_ACQUIRE) ||
+    if (!(__atomic_load_n(&runtime_graphics_tab_ready,__ATOMIC_ACQUIRE) ||
+          __atomic_load_n(&runtime_port_archive_plain,__ATOMIC_ACQUIRE)) ||
         strncasecmp(guest,"/app0/archives/update",21)) return;
     const char *archive=getenv("BB_GRAPHICS_TAB_ARCHIVE");
     struct stat s;

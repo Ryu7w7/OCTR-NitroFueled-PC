@@ -68,6 +68,7 @@ enum {
 static struct {
     struct rr_header header;
     struct rr_frame *frames;
+    float mean_step;            /* the frames' mean time */
     void *race;
     uint8_t uses[RR_RACERS];
     uint8_t pressed[RR_RACERS];         /* the item button with nothing stored since the last sample */
@@ -410,6 +411,8 @@ static void start(void *race) {
     rr.header.version = RR_VERSION;
     rr.header.header_size = sizeof rr.header;
     rr.header.frame_size = sizeof(struct rr_frame);
+    rr.header.reserved[0] = 1;          /* frames stamped with the time their karts are at (below) */
+    rr.mean_step = 1.0f / 60.0f;
     char *game = PTR(D_GAME), *settings = PTR(D_RACE_SETTINGS);
     rr.header.mode = game ? AT(game, 0xd4c, int32_t) : -1;
     rr.header.go_time = -1.0f;
@@ -691,6 +694,9 @@ const char *rr_current_level(void) {
 }
 
 /* ---- hooks: the game calls these on its own threads ---- */
+int runtime_quick_restart(int running);         /* Tacho: runtime_quick_restart.c */
+static int restarted;
+
 void ABI runtime_replay_level_end(void) {
     runtime_replay_play_level_end();
     if (!rr.recording) return;
@@ -701,7 +707,9 @@ void ABI runtime_replay_level_end(void) {
     live.frames = rr.header.frames;
     live.ended = 1;
     pthread_mutex_unlock(&live.lock);
-    if (rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
+    const int dropped = restarted;              /* a Time Trial given up with the restart button: no recording of it */
+    restarted = 0;
+    if (dropped || rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
     save();
 }
 
@@ -720,8 +728,10 @@ void ABI runtime_replay_race_frame(void *race) {
         start(race);
     }
     const float dt = frame && !AT(frame, 0x28, uint8_t) ? AT(frame, 0x24, float) : 0.0f;
+    if (runtime_quick_restart(dt > 0.0f && rr.end_local == 0.0f && race_clock() > 0.0f)) restarted = 1;
     if (dt <= 0.0f || rr.header.frames >= RR_MAX_FRAMES || rr.done) return;
     rr.time += dt;
+    if (dt < 0.1f) rr.mean_step += (dt - rr.mean_step) * 0.05f;
     for (int i = 0; i < RR_RACERS; i++) {
         void *kart = kart_of(i, 0), *input = kart ? AT(kart, 0x1a0, void *) : 0, *command = input ? AT(input, 0x10, void *) : 0;
         void *controller = kart ? component(kart, D_KART_CONTROLLER_META) : 0;
@@ -733,7 +743,10 @@ void ABI runtime_replay_race_frame(void *race) {
     rr.next += 1.0f / RR_RATE;
     if (rr.next < rr.time) rr.next = rr.time;
     struct rr_frame *f = &rr.frames[rr.header.frames++];
-    f->time = rr.time;
+    /* The karts have not moved by this frame's time yet: they are where they were at its start. Frames do not last the
+     * same, so stamped with its end a kart went ahead and back in the replay (the mean frame keeps the clock as it was) */
+    f->time = rr.time - dt + rr.mean_step;
+    if (rr.header.frames > 1 && f->time <= f[-1].time) f->time = f[-1].time + 0.0001f;
     f->race_time = race_clock();
     if (f->race_time > 0.0f && rr.header.go_time < 0.0f) rr.header.go_time = rr.time - f->race_time;
     int racers = 0, finished = 0, local_finished = 0;
@@ -1005,12 +1018,18 @@ static int hook_entry(size_t usa, void (*stub)(void), void **cont) {
     return rel32(at, 0xe9, t);
 }
 
+int rr_hook_entry(size_t usa, void (*stub)(void), void **cont) { return hook_entry(usa, stub, cont); }
+
 /* Replaces 6 known bytes at `at` (the same in both editions) by a jump to `stub`; it goes on at at + 6. */
 static int hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), void **cont) {
     unsigned char *p = G(at), *t;
     if (memcmp(p, expected, 6) || !(t = trampoline(stub))) return 0;
     *cont = p + 6;
     return rel32(p, 0xe9, t);
+}
+
+int rr_hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), void **cont) {
+    return hook_bytes(at, expected, stub, cont);
 }
 
 int runtime_replay_start(unsigned char *base, size_t size) {
@@ -1096,6 +1115,9 @@ int runtime_replay_start(unsigned char *base, size_t size) {
     if (player && ai_t && !items) printf("Native Replay: the item hooks are not there: items in replays are the game's own\n");
     runtime_item_lead_install(eu);
     runtime_tips_install(eu);
+    runtime_tacho_options_start(eu);   /* Tacho: options 14.. (runtime_tacho_options.c) */
+    runtime_menu_music_install(eu);    /* Tacho: the Sound page's "Menu music" (runtime_menu_music.c) */
+    runtime_loadouts_install(eu);
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif

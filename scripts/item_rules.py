@@ -42,7 +42,7 @@ from pathlib import Path
 import archive_patch
 from archive_reader import Archive
 from igz_file import Igz
-from mod_file_paths import resolve
+from mod_file_paths import resolve, file_stamp
 
 ARCHIVE = 'update2.pak'
 ENTRY = 'loosedata/systemdata.igz'
@@ -262,7 +262,7 @@ def prepare(game, out, rules, base, log=print):
         target = folder / (Path(name).stem.lower() + '.bbpatch')
         base_patch = base.get(guest)
         stamp = {'code': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                 'archive': [str(path), path.stat().st_size, path.stat().st_mtime_ns, path.stat().st_ctime_ns], 'rules': digest,
+                 'archive': file_stamp(path), 'rules': digest,
                  'base': hashlib.sha256(Path(base_patch).read_bytes()).hexdigest() if base_patch else None}
         stamp_file = folder / (Path(name).stem.lower() + '.stamp.json')
         try:

@@ -103,6 +103,13 @@ static void root(int32_t user, const char *title, char *out, size_t size) {
     }
     snprintf(out,size,"%s/savedata/%d/%s",dir,user,title && *title ? title : title_id);
 }
+int runtime_savedata_file(const char *dir, const char *name, char *out, size_t size) {
+    char base[700];
+    struct stat st;
+    root(1,NULL,base,sizeof(base));
+    if ((size_t)snprintf(out,size,"%s/%s",base,dir)>=size || stat(out,&st) || !S_ISDIR(st.st_mode)) return 0;
+    return (size_t)snprintf(out,size,"%s/%s/%s",base,dir,name)<size;
+}
 static int valid_name(const char *name, size_t max) {
     size_t n=strnlen(name,max);
     if (!n || n==max) return 0;

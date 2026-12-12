@@ -1,5 +1,5 @@
-/* Clan tags in front of the players' names (27/11, the user: "si entras a un clan, automáticamente en el juego se
- * te añade el prefijo del clan tipo [MC] Ryu7w7"). The clans live on the RyuNET site (the server's clans.go); the
+/* Clan tags in front of the players' names (27/11: a clan member gets the clan's
+ * prefix in the game by itself, e.g. [MC] Ryu7w7). The clans live on the RyuNET site (the server's clans.go); the
  * game asks /ryunet/clan-tags?names=a,b,c for the names it shows, a few at a time on a thread of its own, and the
  * name texts of the lobby, the karts' markers, the position list and the results read "(MC) Ryu7w7" (in
  * parentheses: the game's fonts draw "[" and "]" as the L1 and R1 buttons; the user chose them, 27/11)

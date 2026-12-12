@@ -276,12 +276,12 @@ def source_stamp(game):
     """What the references are made from: this script and the game's archives (path, size, time),
     so a launch with the same game reuses them (the export takes seconds and writes ~50 MB)."""
     import hashlib
+    from mod_file_paths import file_stamp
     archives = sorted((Path(game) / 'archives').glob('*.pak'))
     scripts = Path(__file__).resolve().parent
     code = b''.join((scripts/name).read_bytes() for name in ('tt_reference.py','gcn_shaders.py','igz_file.py'))
     return {'script': hashlib.sha256(code).hexdigest(),
-            'game': str(Path(game).resolve()),
-            'archives': [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns] for p in archives],
+            'archives': [file_stamp(p) for p in archives],   # mod_file_paths.file_stamp: not the view's path
             'ghosts': [[p.name, p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns]
                        for p in sorted((Path(game)/'ghosts').glob('*')) if p.is_file()]}
 

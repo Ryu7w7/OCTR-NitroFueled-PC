@@ -145,6 +145,8 @@ struct Values {
     std::atomic<bool> show_fps{false};
     /// show_ping: the round trip to the players in the online room, under the FPS counter.
     std::atomic<bool> show_ping{false};
+    /// room_closed: the player's own group / private rooms take invited players only (src/runtime_party_room.h).
+    std::atomic<bool> room_closed{false};
     /// Voice chat in private rooms (bbport_voice.cpp): off by default. Push to talk with voice_key
     /// (an SDL scancode, V) or an open microphone above voice_threshold; voice_input is the
     /// microphone by name ("" the system's), guarded by PortsMutex().

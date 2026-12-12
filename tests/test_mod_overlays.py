@@ -68,6 +68,24 @@ class OverlayTests(unittest.TestCase):
                 self.assertEqual(mod_file_paths.extra_updates(view),['update3.pak'])
                 self.assertEqual(graphics_tab.slot(view),'update4.pak')
                 self.assertIn(mod,mod_file_paths.archives(view/'archives'))
+    def test_archive_overlay_from_the_tracks_view(self):
+        # A character mod's archive_asset with the new tracks' view (mods.py): with symbolic links
+        # (Windows Developer Mode) the view's archives resolve to the game folder, outside the view,
+        # and compose() refused them ("Launch failed: Path escapes root").
+        import mods
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);game=root/'game';(game/'archives').mkdir(parents=True)
+            (game/'eboot.bin').write_bytes(b'EBOOT');(game/'archives/update2.pak').write_bytes(pak(b'ORIGINAL'))
+            level=root/'t929.pak';level.write_bytes(b'LEVEL')
+            view=mods.build_overlay(game,root/'out',[],[(Path('archives/t929.pak'),level)])
+            folder=root/'mod';folder.mkdir();(folder/'payload').write_bytes(b'CUSTOM')
+            op={'kind':'archive_asset','archive':'update2.pak','asset':'ui/example.igz','index':0,
+                'original_sha256':sha_bytes(b'ORIGINAL'),'patched_sha256':sha_bytes(b'CUSTOM'),'payload':'payload'}
+            made=compose(view,root/'overlays',[(op,folder)],{})
+            self.assertIn('/app0/archives/update2.pak',made)
+            for bad in ('../update2.pak','sub/../update2.pak'):
+                with self.assertRaises(ValueError):
+                    compose(view,root/'bad',[(dict(op,archive=bad),folder)],{})
     def test_file_map_redirects_host_reads_without_game_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);game=root/'game';game.mkdir();(game/'original').write_bytes(b'SOURCE')

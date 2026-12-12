@@ -157,12 +157,18 @@ if [[ ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01
             export BB_GRAPHICS_TAB_SLOT=${BASH_REMATCH[1]} BB_GRAPHICS_TAB_ARCHIVE=${BASH_REMATCH[2]}
         elif [[ -n $line ]]; then
             echo "$line"
+            if [[ $line =~ \(([^ ]+\.pak)\ is\ incomplete ]]; then incomplete_pak=${BASH_REMATCH[1]}; fi
         fi
     done < <(startup_python scripts/graphics_tab.py "$game" --out "$out" --settings "$BB_CONFIG" ||
              echo "Graphics tab: off (scripts/graphics_tab.py stopped)")
 fi
 # The port's tracks are in that archive: without it the game would start without them (as run.py, 26/11).
 if [[ -z ${BB_GRAPHICS_TAB_ARCHIVE:-} ]] && compgen -G "${BB_CONTENT_DIR:-content}/tracks/*/track.json" > /dev/null; then
+    if [[ -n ${incomplete_pak:-} ]]; then
+        echo "The game's file $incomplete_pak is incomplete: copy or extract the game again." >&2
+        echo "El archivo $incomplete_pak del juego está incompleto: vuelve a copiar o extraer el juego." >&2
+        exit 1
+    fi
     echo "The game could not add its tracks (graphics_tab.py). It does not start without them." >&2
     echo "El juego no pudo añadir sus pistas (graphics_tab.py). No arranca sin ellas." >&2
     exit 1
@@ -331,6 +337,28 @@ if [[ ${BB_ONLINE:-0} == 1 || ${BB_SPEED_SOLO_TEST:-0} == 1 ]]; then
             esac
         done <<< "$speed_result"
     fi
+fi
+# The Sound page's menu music for a game started offline (scripts/tacho_cnk.py offline_map), as run.py: online,
+# online_mode.py serves it.
+if [[ ${BB_ONLINE:-0} != 1 && ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01.21 ]]; then
+    while IFS= read -r line; do
+        case $line in
+            BB_MOD_*=*) export "$line" ;;
+            ?*) echo "$line" ;;
+        esac
+    done < <(startup_python -c '
+import os, sys
+sys.path.insert(0, "scripts")
+import mod_file_paths, tacho_cnk
+env = dict(os.environ)
+try:
+    mod_file_paths.configure(env)
+    tacho_cnk.offline_map(sys.argv[1], sys.argv[2], env)
+    for key in ("BB_MOD_FILE_MAP", "BB_MOD_SOURCE_GAME"):
+        print(key + "=" + env[key])
+except (OSError, ValueError, KeyError) as error:
+    print("Menu music: only the game own one (" + str(error) + ")")
+' "$game" "$out")
 fi
 # The game runs at its own 30 FPS against a 60 Hz vblank unless the 60 FPS patch is on. Patches
 # come from patches/CrashTeamRacing.xml (community patches by illusion and TroyWarez, from

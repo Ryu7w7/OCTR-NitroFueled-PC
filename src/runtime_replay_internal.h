@@ -44,6 +44,15 @@ void rr_race_dir(char *out, size_t size);
 const char *rr_current_level(void);         /* the level loaded now, 0 none */
 uint32_t rr_world_id(void);
 /* Replaces the call at `site` (to `expected`) by a call to `target`, through a trampoline. 1 = done. */
+/* A jump at the entry of USA function `usa` (prologue push rbp; mov rbp, rsp; push r15) to `stub`; *cont = entry + 6 */
+int rr_hook_entry(size_t usa, void (*stub)(void), void **cont);
+/* 6 known bytes at `at` replaced by a jump to `stub` (which runs them itself); *cont = at + 6 */
+int rr_hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), void **cont);
+/* Tacho: the Sound page's "Menu music" selector (runtime_menu_music.c) */
+void runtime_menu_music_install(int eu);
+/* Tacho: the loadouts' file, written at once (runtime_loadouts.c) */
+void runtime_loadouts_install(int eu);
+void runtime_loadouts_keep(void);
 int rr_redirect_call(unsigned char *site, const unsigned char *expected, void (*target)(void));
 /* Points the handler registration `lea rcx, [rip + handler]` at USA `site` at `target` (EU: 0x10 lower). */
 int rr_redirect_lea(size_t site, size_t handler, void (*target)(void), void **original);
@@ -55,6 +64,8 @@ void runtime_item_lead_tick(int racing);
 /* loading-screen tips from RyuNET (runtime_tips.c) */
 void runtime_tips_install(int eu);
 void runtime_tips_tick(void);
+/* Tacho: the Game menu's options 14.. kept and applied (runtime_tacho_options.c) */
+void runtime_tacho_options_start(int eu);
 
 /* the player (runtime_replay_play.c) */
 int runtime_replay_play_install(int eu);

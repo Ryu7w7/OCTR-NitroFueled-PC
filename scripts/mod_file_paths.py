@@ -89,3 +89,15 @@ def archives(directory):
             if relative.startswith('archives/') and relative.count('/')==1 and relative.endswith('.pak'):
                 result[relative.split('/')[1]]=source
     return [result[key] for key in sorted(result)]
+
+
+def file_stamp(path):
+    """A game file in a cache key: its name, size and modification time, not its path or creation time.
+    With any mod or the port's new tracks the game is a view made anew each launch (scripts/mods.py,
+    out/mod-game-*): its folder name changes every launch and, on Windows without the symlink privilege,
+    its files are hard links whose creation/change time changes too. A key holding either never matched
+    again: every launch rebuilt the Online UI, the Time Trial references, the speed, item and playlist
+    overlays and the graphics tab (~250 MB written each start). As native_shaders.game_stamp: a hard link
+    or a copy keeps the name, size and modification time; a changed file does not."""
+    stat = Path(path).stat()
+    return [Path(path).name, stat.st_size, stat.st_mtime_ns]

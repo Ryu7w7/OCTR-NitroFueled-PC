@@ -103,6 +103,40 @@ class GrownPatchTests(unittest.TestCase):
             for i, h in enumerate(hashes):
                 self.assertLessEqual(abs(i - h // divider), slop)
 
+    def test_entries_over_a_grown_base(self):
+        """Issue #317: the 21:9 and 32:9 layouts' entries over the Christmas title's grown patch."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'title.pak'
+            files = {'a/one.igz': b'one', 'b/two.igz': b'two' * 10, 'd/four.igz': b'four'}
+            source.write_bytes(iga(files))
+            original = Archive(source)
+            index = {f['path']: f['index'] for f in original.files}
+            count = len(original.files)
+            original.data.close()
+            original._file.close()
+            guest = '/app0/archives/title.pak'
+            grown = folder / 'grown.bbpatch'
+            archive_patch.write_grown_patch(grown, source, guest, {index['b/two.igz']: b'TWO'},
+                                            {'c/Three.igz': b'three!', 'e/five.igz': b'5'})
+            self.assertEqual(archive_patch.replaced_entry(source, count, index['b/two.igz'], grown), b'TWO')
+            self.assertIsNone(archive_patch.replaced_entry(source, count, index['a/one.igz'], grown))
+            with self.assertRaises(ValueError):  # base's own entry, not named in override
+                archive_patch.write_entries_patch(folder / 'x', source, guest, {index['b/two.igz']: b'x'}, grown)
+            both = folder / 'both.bbpatch'
+            archive_patch.write_entries_patch(both, source, guest,
+                                              {index['a/one.igz']: b'ONE wide', index['b/two.igz']: b'TWO wide'},
+                                              grown, override={index['b/two.igz']})
+            size, _guest, ranges = archive_patch.read(both)
+            seen = folder / 'seen.pak'
+            seen.write_bytes(archive_patch.view(source, both, 0, max(o + len(d) for o, d in ranges)))
+            archive = Archive(seen)
+            got = {f['path']: bytes(archive.extract(f)) for f in archive.files}
+            archive.data.close()
+            archive._file.close()
+            self.assertEqual(got, {'a/one.igz': b'ONE wide', 'b/two.igz': b'TWO wide', 'd/four.igz': b'four',
+                                   'c/Three.igz': b'three!', 'e/five.igz': b'5'})
+
     def test_refuses_a_second_copy(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'title.pak'
