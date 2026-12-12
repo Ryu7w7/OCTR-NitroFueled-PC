@@ -516,7 +516,11 @@ static float wrap_pi(float a) {
     return a;
 }
 
+void runtime_free_camera(unsigned char *camera);   /* Tacho: runtime_free_camera.c */
+
 static void ABI camera_after(unsigned char *camera) {
+    runtime_free_camera(camera);
+    if (runtime_free_camera_on()) return;
     if (!camera || camera != runtime_replay_wide_camera() || !orbit_kart) return;
     float kart[3], *at = (float *)(camera + 0x100), *angles = (float *)(camera + 0x10c);
     get_position(kart, orbit_kart);
@@ -587,6 +591,14 @@ static void spectator_show(int on, unsigned char *racer, int wide_on) {
     pthread_mutex_unlock(&spectator_lock);
 }
 
+/* 1 while the local player out watches the race, notices on screen or not (runtime_free_camera.c) */
+int runtime_elimination_watching(void) {
+    pthread_mutex_lock(&spectator_lock);
+    const int on = spectator_on;
+    pthread_mutex_unlock(&spectator_lock);
+    return on;
+}
+
 /* For the overlay: 1 while the local player out watches the race; the racer watched, its place and lap, and whether
  * the wide view (L3) is on. NULL buffers: only whether it shows. */
 int runtime_elimination_spectator(char *name, size_t size, int *place, int *lap, int *wide_on) {
@@ -608,7 +620,8 @@ static void spectate(unsigned char **items, int count) {
     static uint32_t buttons_seen;
     const uint32_t buttons = runtime_pad_host_buttons();
     static int wide_wanted;
-    if ((buttons & 0x2) && !(buttons_seen & 0x2)) {
+    const int free_camera = runtime_free_camera_on();   /* L3 and the sticks are the free camera's */
+    if ((buttons & 0x2) && !(buttons_seen & 0x2) && !free_camera) {
         wide_wanted = !wide_wanted;
         printf("Elimination: L3, wide view %s\n", wide_wanted ? "on" : "off");
     }
@@ -621,7 +634,7 @@ static void spectate(unsigned char **items, int count) {
         const double dt = stick_ms && now > stick_ms && now - stick_ms < 250 ? (double)(now - stick_ms) / 1000.0 : 0.0;
         stick_ms = now;
         const int x = (int)(runtime_pad_host_right_stick() & 0xff) - 128;
-        const double v = x > 24 || x < -24 ? x / 127.0 : 0.0;
+        const double v = !free_camera && (x > 24 || x < -24) ? x / 127.0 : 0.0;
         if (wide_wanted) orbit += v * dt * 2.5;
         else orbit = 0.0;
         while (orbit > 3.14159265) orbit -= 6.2831853;
@@ -1227,13 +1240,27 @@ static void install_lap_menu(unsigned char *image, unsigned char *stub) {
     static const unsigned char digits_room[] = {0x48,0x85,0xf6,0x48,0x8d,0x57,0x18,0x48,0xb9,0,0,0,0,0x02,0,0,0,0x48,0x8b,0x03};
     static const unsigned char digits_guard[] = {0xc6,0x47,0x18,0x00,0xc6,0x47,0x1a,0xfd};
     unsigned char *a = at(image, 0x1268440, 1), *b = at(image, 0x128d380, 1);   /* EU-0x10 */
-    if (memcmp(a, first, sizeof first) || memcmp(b, second, sizeof second) ||
+    /* Customisation Loadouts (Tacho's moved copy, cave 0x232c000) jumps from here and comes back at +17: called first,
+     * then on to it. Any other change leaves the list as it is. */
+    const unsigned char *chained = NULL;
+    if (a[0] == 0xe9 && !memcmp(a + 6, first + 6, sizeof first - 6)) {
+        int32_t away;
+        memcpy(&away, a + 1, 4);
+        const unsigned char *to = a + 5 + away;
+        if (to >= image + 0x232c000 && to < image + 0x232d400) chained = to;
+    }
+    if ((!chained && memcmp(a, first, sizeof first)) || memcmp(b, second, sizeof second) ||
         memcmp(a + 0x11, "\x4c\x8b\x25", 3) || memcmp(b + 0x11, "\x4c\x8b\x2d", 3)) {
         puts("Elimination: the lap selector is patched already (another lap mod?): its list is left as it is");
         return;
     }
     if (!writable(a, 14) || !writable(b, 14)) return;
-    const size_t used = gate(stub, a, sizeof first, lap_menu);
+    size_t used = gate(stub, a, sizeof first, lap_menu);
+    if (chained) {          /* instead of the moved instructions (17 + the jump back): on to the mod's code */
+        used -= sizeof first + 14;
+        jump(stub + used, chained);
+        used += 14;
+    }
     gate(stub + used, b, sizeof second, lap_menu);
     jump(a, stub);
     jump(b, stub + used);

@@ -181,6 +181,10 @@ static void apply_reply(char *reply) {
             runtime_online_team_points_heard(nick, text + sizeof RC_TEAM_POINTS_TAG - 1);
             continue;
         }
+        if (!strncmp(text, RC_TEAM_DRAW_TAG, sizeof RC_TEAM_DRAW_TAG - 1)) {
+            runtime_online_team_draw_heard(nick, text + sizeof RC_TEAM_DRAW_TAG - 1);
+            continue;
+        }
         add_line((unsigned)strtoul(line, NULL, 10), nick, text), added = 1;
     }
     if (added) ++serial;
@@ -213,6 +217,23 @@ static void flush_outbox(const char *me) {
         size_t size = 0;
         const int status = runtime_ryunet_transfer("POST", target, text, strlen(text), &reply, &size, 256);
         free(reply);
+        /* a data line (team points, track draw) turned away for coming too fast (the server: 0.7 s apart, 8 in 20 s)
+         * goes again on a later pass, before anything newer; it was lost before (21/11) */
+        const int data = !strncmp(text, "~octr-", 6);
+        if (data && status != 200) {
+            printf("Room chat: a data line was turned away (%d)%s\n", status, status == 429 ? ", sent again later" : "");
+            fflush(stdout);
+        }
+        if (data && status == 429) {
+            pthread_mutex_lock(&lock);
+            if (outbox_count < OUTBOX) {
+                memmove(outbox + 1, outbox, sizeof outbox[0] * outbox_count++);
+                memcpy(outbox[0], text, sizeof text);
+            }
+            pthread_mutex_unlock(&lock);
+            set_status(RC_STATUS_WAIT);
+            return;
+        }
         set_status(status == 200 ? RC_STATUS_OK : status == 429 ? RC_STATUS_WAIT : status == 403 ? RC_STATUS_REFUSED : RC_STATUS_FAILED);
     }
 }
@@ -227,15 +248,37 @@ static void poll_room(const char *me) {
         PingPeer peers[PING_MAX_PEERS];
         const int count = runtime_net_ping_view(peers, PING_MAX_PEERS);
         used += snprintf(target + used, sizeof target - (size_t)used, "&roster=");
-        for (int i = 0, first = 1; i < count; i++) {
+        int first = 1;
+        for (int i = 0; i < count; i++) {
             if (!nick_ok(peers[i].name) || (size_t)used + 20 >= sizeof target) continue;
             used += snprintf(target + used, sizeof target - (size_t)used, "%s%s", first ? "" : ",", peers[i].name);
+            first = 0;
+        }
+        /* and the room's members as the game lists them: before a race the game exchanges no packets with them, and
+         * the server turned the guests away (403) until the race (21/11) */
+        char members[16][24];
+        const int member_count = runtime_online_room_members(members, 16);
+        for (int m = 0; m < member_count; m++) {
+            if (!nick_ok(members[m]) || !strcasecmp(members[m], me) || (size_t)used + 20 >= sizeof target) continue;
+            int listed = 0;
+            for (int i = 0; i < count && !listed; i++) listed = !strcasecmp(peers[i].name, members[m]);
+            if (listed) continue;
+            used += snprintf(target + used, sizeof target - (size_t)used, "%s%s", first ? "" : ",", members[m]);
             first = 0;
         }
     }
     char *reply = NULL;
     size_t size = 0;
     const int status = runtime_ryunet_transfer("GET", target, NULL, 0, &reply, &size, MAX_REPLY);
+    {   /* the room's answers in the log when they change (a guest left out of the host's list gets 403) */
+        static int told_status = -1;
+        if (!public_room && status != told_status) {
+            printf("Room chat: the room %s answers %d%s\n", room, status,
+                   runtime_room_mode_following() ? " (guest)" : " (host)");
+            fflush(stdout);
+            told_status = status;
+        }
+    }
     if (!public_room && status) refusals = status == 403 ? refusals + 1 : 0;   /* no longer in that room */
     if (public_room && status) {        /* (unreachable for a moment: as it was) */
         pthread_mutex_lock(&lock);

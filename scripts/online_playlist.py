@@ -176,7 +176,7 @@ def build(game, out, weight):
     ranked_only = content_tracks()
     stamp = {'format': FORMAT, 'weight': weight, 'ranked_only': sorted(ranked_only), 'factor': RANKED_FACTOR,
              'code': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-             'archives': [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns] for p in paks]}
+             'archives': [mod_file_paths.file_stamp(p) for p in paks]}
     try:
         if target.is_file() and json.loads(stamp_file.read_text())['stamp'] == stamp:
             return 0

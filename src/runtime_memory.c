@@ -27,6 +27,14 @@
 #endif
 /* sceKernelGetDirectMemorySize on retail PS4: 5056 MiB; on the PS4 Pro (BB_NEO=1) 5568 MiB.
  * BB_DMEM_MB raises it (the resolution patches above 1080p need about 4 GiB more; run.sh sets it). */
+/* Added to both, for the game's larger pools (runtime_memory_pools.c): 512 MiB for a level's memory by default (Twilight
+ * Tour ran out of it), 2048 for every pool's tests with BB_MEMORY_EXTRA_MB=1, none with BB_MEMORY_EXTRA_MB=0.
+ * Windows charges it all against RAM plus the page file when the game maps it, used or not. */
+uint64_t runtime_memory_extra(void) {
+    const char *env = getenv("BB_MEMORY_EXTRA_MB");
+    if (!env || !*env) return RUNTIME_MEMORY_LEVEL_EXTRA;
+    return strtoull(env, NULL, 10) ? RUNTIME_MEMORY_ALL_EXTRA : 0;   /* the pools' sizes go with these */
+}
 static uint64_t pool_size_bytes(void) {
     static uint64_t size;
     if (!size) {
@@ -34,7 +42,7 @@ static uint64_t pool_size_bytes(void) {
         const uint64_t base = neo && neo[0] == '1' ? 5568 : 5056;
         uint64_t mb = env ? strtoull(env, NULL, 10) : 0;
         if (mb < base || mb > 16384) mb = base;
-        size = mb * 1024 * 1024;
+        size = mb * 1024 * 1024 + runtime_memory_extra();
     }
     return size;
 }

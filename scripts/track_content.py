@@ -78,7 +78,7 @@ def packages(root=None):
             check(folder, manifest)
             found.append((folder, manifest))
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f'Tracks: {folder.name} skipped ({error})')
+            print(f'Content: a package skipped ({error})')
     return found
 
 
@@ -107,13 +107,40 @@ def archive_entries(path):
         archive.f.close()
 
 
+def mod_assets():
+    """{(archive, logical), lower case: file}: the files this launch's mods put in the game's archives
+    (BB_MOD_ARCHIVE_PLAN, scripts/mod_packages.py). The port's update3.pak loads after those archives, so its track
+    lists are made from the mods' copies: without this a mod's track order was never seen."""
+    plan = os.environ.get('BB_MOD_ARCHIVE_PLAN')
+    if not plan or not Path(plan).is_file():
+        return {}
+    found = {}
+    for record in json.loads(Path(plan).read_text(encoding='utf-8')):
+        op = record['operation']
+        if op.get('kind') == 'archive_asset' and op.get('payload'):
+            found[op['archive'].lower(), op['asset'].lower()] = (Path(record['folder']) / op['payload'],
+                                                                 op['patched_sha256'])
+    return found
+
+
+def mod_copy(mods, archive, logical, data):
+    """data, or the mods' copy of that file"""
+    path, sha = mods.get((archive.lower(), logical.lower()), (None, None))
+    if path is None:
+        return data
+    copy = path.read_bytes()
+    if hashlib.sha256(copy).hexdigest() != sha:
+        raise ValueError(f'{logical}: the mod\'s copy is damaged')
+    return copy
+
+
 def newest(game, wanted):
     """{logical (lower case): (full, logical, bytes)}: the game's newest copy of each wanted file
     (wanted: a set of lower-case logical names, or a pattern they match)."""
     if hasattr(wanted, 'match'):
         pattern = wanted
         wanted = type('Matching', (), {'__contains__': lambda _self, low: bool(pattern.match(low))})()
-    found = {}
+    found, mods = {}, mod_assets()
     from mod_file_paths import extra_updates
     for name in list(reversed(extra_updates(game))) + list(NEWEST):   # a track mod's own lists first
         path = Path(game) / 'archives' / name
@@ -124,7 +151,7 @@ def newest(game, wanted):
             for i in range(len(archive.names)):
                 low = archive.logical(i).lower()
                 if low in wanted and low not in found:
-                    found[low] = (*archive.names[i], archive.read(i))
+                    found[low] = (*archive.names[i], mod_copy(mods, name, low, archive.read(i)))
         finally:
             archive.f.close()
     return found
@@ -533,6 +560,7 @@ def zone_info_path(m):
 # zone of the game uses (65..76 and 130..133: their boards are empty on the servers).
 STATISTICS = {
     't929_neo_bowser_city': (65, 66, 130),
+    't927_bakuxmas': (67, 68, 131),
 }
 STATISTIC_ID = 0xc
 
@@ -725,6 +753,7 @@ def prepare(game, out, config, env, base):
     Its copies of game-wide files (HIDDEN_FILES) are hidden in the same patch."""
     import archive_patch
     patches = {}
+    named = hidden_total = 0
     found = packages()
     own_archives = {Path(rel).name.lower() for _folder, m in found for rel in m['archives']}
     wide, avoid = game_wide_files(game, own_archives, Path(out) / 'tracks' / 'game-wide.json') if found else (set(), set())
@@ -766,9 +795,11 @@ def prepare(game, out, config, env, base):
                 os.replace(previous, target)
             patches[guest] = target
             if entries:
-                print(f'Tracks: {m["id"]}: its name in {Path(rel).name}')
+                named += 1
             if hidden:
-                print(f'Tracks: {m["id"]}: {len(hidden)} game-wide files of {Path(rel).name} hidden')
+                hidden_total += len(hidden)
+    if named or hidden_total:
+        print(f'Content: {len(found)} package(s) ready ({named} renamed, {hidden_total} game-wide files hidden)')
     return patches
 
 
@@ -815,8 +846,9 @@ def edition_files(game, m):
         finally:
             archive.f.close()
     missing = len(wanted) - len(found)
-    print(f'Tracks: {m["id"]}: {len(found)} file(s) this edition keeps only in level archives, from '
-          f'{", ".join(sorted(sources)) or "none"}' + (f'; {missing} not found in the game' if missing else ''))
+    # No names in the log (the launcher shows it): a new track's would give it away.
+    print(f'Content: {len(found)} file(s) this edition keeps only in level archives, from {len(sources)} archive(s)'
+          + (f'; {missing} not found in the game' if missing else ''))
     return found
 
 
@@ -876,6 +908,9 @@ def digest(root=None):
         for path in list(m['archives']) + [m['registration']] + [m[k] for k in ('icon', 'background', 'preview') if m.get(k)]:
             st = (folder / path).stat()
             h.update(f'{path}:{st.st_size}:{st.st_mtime_ns}'.encode())
+    for (archive, low), (_path, sha) in sorted(mod_assets().items()):   # the lists the mods of this launch change
+        if low in (GUI, SELECT, CHUNKS) or MENU_TEXTS.match(low) or GUI_TEXTS.match(low):
+            h.update(f'{archive}:{low}:{sha}'.encode())
     h.update(Path(__file__).read_bytes())
     h.update(Path(__file__).with_name('track_needs.py').read_bytes())
     return h.hexdigest()[:16]
@@ -1078,108 +1113,132 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
     """Bring the server's tracks into the content folder, then check every one of them is here, whole:
     [ids changed]. The tracks are part of the game (every player must have them): RequiredContent when
     one is missing or damaged after the downloads, or when the list was never had (the server's, or the
-    copy of the last one kept here when the server does not answer)."""
+    copy of the last one kept here when the server does not answer).
+
+    What downloads is one update to the player: one bar for all of it ("@progress update <percent>
+    <version>", scripts/components.py), and neither the bar nor the log name a track (a new track's name
+    would give it away before its release)."""
+    import components
     root = Path(root) if root else content_root()
     manifest, fetched, base = fetch_manifest(settings, root, log, timeout)
-    changed, problems = [], []
+    version = components.update_version(manifest)
+    changed, problems, work = [], [], []
     for track in manifest.get('tracks', []):
         tid = str(track.get('id', ''))
         files = track.get('files') or []
-        name = track.get('name') or tid
         if not track_entry_ok(tid, files):
-            log(f'Tracks: {tid!r} skipped (a bad entry in the list)')
+            log('Content: an entry of the server\'s list skipped (bad)')
             continue
         folder = root / 'tracks' / tid
-        state_path = folder / SYNC_STATE
         try:
-            state = json.loads(state_path.read_text(encoding='utf-8'))
+            state = json.loads((folder / SYNC_STATE).read_text(encoding='utf-8'))
         except (OSError, ValueError):
             state = {}
+        work.append([tid, files, folder, state])
 
-        def missing_files():
-            out = []
-            for f in files:
-                path = folder / f['path']
-                try:
-                    st = path.stat()
-                except OSError:
-                    out.append(f)
-                    continue
-                if st.st_size != f['size']:
-                    out.append(f)
-                elif state.get(f['path']) != [st.st_size, st.st_mtime_ns, f['sha256']]:
-                    if file_sha(path) != f['sha256']:
-                        out.append(f)
-                    else:
-                        state[f['path']] = [st.st_size, st.st_mtime_ns, f['sha256']]
-            return out
-
-        missing = missing_files()
-        # The server's own copy only when it answered; the mirrors also from the list kept here.
-        urls = sources(manifest, base if fetched else '')
-        for attempt in range(attempts if missing and urls else 0):
-            total = sum(f['size'] for f in missing)
-            log(f'Tracks: downloading {name} {track.get("version", "")} ({total / 1048576:.0f} MB)'
-                + (' again' if attempt else ''))
-            done, shown = 0, -1
+    def missing_files(files, folder, state):
+        out = []
+        for f in files:
+            path = folder / f['path']
             try:
-                for f in missing:
-                    path = folder / f['path']
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    part = path.with_name(path.name + '.part')
-                    for i, source in enumerate(urls):
-                        start, h = done, hashlib.sha256()
-                        try:
-                            with open_url(source + tid + '/' + f['path'], 30) as reply:
-                                with open(part, 'wb') as out:
-                                    for block in iter(lambda: reply.read(1 << 20), b''):
-                                        out.write(block)
-                                        h.update(block)
-                                        done += len(block)
-                                        percent = min(done * 100 // max(total, 1), 100)
-                                        if percent != shown:    # the launcher's bar (not in its log)
-                                            shown = percent
-                                            log(f'@progress tracks {percent} {name}')
-                            if h.hexdigest() != f['sha256']:
-                                raise ValueError(f'{f["path"]} arrived damaged')
-                        except (OSError, ValueError) as error:
-                            part.unlink(missing_ok=True)
-                            done = start
-                            if i + 1 == len(urls):
-                                raise
-                            log(f'Tracks: {name}: {source}: {getattr(error, "reason", error)}; trying the next source')
-                            continue
-                        os.replace(part, path)
-                        st = path.stat()
-                        state[f['path']] = [st.st_size, st.st_mtime_ns, f['sha256']]
-                        break
-            except (OSError, ValueError) as error:
-                log(f'Tracks: {name}: {getattr(error, "reason", error)}')
-            finally:
-                log('@progress tracks done')
-            missing = missing_files()
-            if not missing:
-                changed.append(tid)
-                log(f'Tracks: {name} ready')
-                break
-        try:
-            if state:
-                folder.mkdir(parents=True, exist_ok=True)
-                state_path.write_text(json.dumps(state), encoding='utf-8')
-        except OSError:
-            pass
-        if missing:
-            problems.append(f'{name} ({len(missing)} of its files missing or damaged)')
-    if problems:
-        raise RequiredContent(', '.join(problems))
-    return changed
+                st = path.stat()
+            except OSError:
+                out.append(f)
+                continue
+            if st.st_size != f['size']:
+                out.append(f)
+            elif state.get(f['path']) != [st.st_size, st.st_mtime_ns, f['sha256']]:
+                if file_sha(path) != f['sha256']:
+                    out.append(f)
+                else:
+                    state[f['path']] = [st.st_size, st.st_mtime_ns, f['sha256']]
+        return out
 
+    missing = {tid: missing_files(files, folder, state) for tid, files, folder, state in work}
+    # The server's own copy only when it answered; the mirrors also from the list kept here.
+    urls = sources(manifest, base if fetched else '')
+    total = sum(f['size'] for fs in missing.values() for f in fs)
+    done, shown = 0, -1
+
+    def advance(amount):
+        nonlocal done, shown
+        done += amount
+        percent = min(done * 100 // max(total, 1), 100)
+        if percent != shown:    # the launcher's bar (not in its log)
+            shown = percent
+            components.progress(log, percent, version)
+
+    if total and urls:
+        log(f'Content: downloading the update{" v" + version if version else ""} ({total / 1048576:.0f} MB)')
+    try:
+        for tid, files, folder, state in work:
+            for attempt in range(attempts if missing[tid] and urls else 0):
+                if attempt:
+                    log('Content: some files arrived damaged; downloading them again')
+                try:
+                    for f in missing[tid]:
+                        path = folder / f['path']
+                        path.parent.mkdir(parents=True, exist_ok=True)
+                        part = path.with_name(path.name + '.part')
+                        for i, source in enumerate(urls):
+                            got, h = 0, hashlib.sha256()
+                            try:
+                                with open_url(source + tid + '/' + f['path'], 30) as reply:
+                                    with open(part, 'wb') as out:
+                                        for block in iter(lambda: reply.read(1 << 20), b''):
+                                            out.write(block)
+                                            h.update(block)
+                                            got += len(block)
+                                            advance(len(block))
+                                if h.hexdigest() != f['sha256']:
+                                    raise ValueError('a file arrived damaged')
+                            except (OSError, ValueError) as error:
+                                part.unlink(missing_ok=True)
+                                advance(-got)
+                                if i + 1 == len(urls):
+                                    raise
+                                log(f'Content: {source}: {getattr(error, "reason", error)}; trying the next source')
+                                continue
+                            os.replace(part, path)
+                            st = path.stat()
+                            state[f['path']] = [st.st_size, st.st_mtime_ns, f['sha256']]
+                            break
+                except (OSError, ValueError) as error:
+                    log(f'Content: {getattr(error, "reason", error)}')
+                missing[tid] = missing_files(files, folder, state)
+                if not missing[tid]:
+                    changed.append(tid)
+                    break
+            try:
+                if state:
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / SYNC_STATE).write_text(json.dumps(state), encoding='utf-8')
+            except OSError:
+                pass
+            if missing[tid]:
+                problems.append(len(missing[tid]))
+    finally:
+        if total and urls:
+            components.progress(log, None)
+    if changed:
+        log('Content: update ready')
+    if problems:
+        raise RequiredContent(f'{sum(problems)} file(s) missing or damaged')
+    return changed
 
 REQUIRED_MESSAGE = (
     'The game needs its tracks from the server and could not get them all: {}.\n'
     'Check your internet connection (and that no antivirus or firewall blocks the launcher) and press Play again.\n'
     'El juego necesita sus pistas del servidor y no pudo tenerlas todas: {}.\n'
     'Revisa tu conexión a internet (y que ningún antivirus o firewall bloquee el launcher) y pulsa Jugar otra vez.')
+
+
+INCOMPLETE = re.compile(r'\((\S+\.pak) is incomplete \(')     # graphics_tab.Incomplete, in its output
+INCOMPLETE_MESSAGE = (
+    "The game's file {} is incomplete: the copy or the download of the game did not finish.\n"
+    'Copy or extract the game again (check the free disk space) and press Play.\n'
+    'El archivo {} del juego está incompleto: la copia o la descarga del juego no terminó.\n'
+    'Vuelve a copiar o extraer el juego (revisa el espacio libre en el disco) y pulsa Jugar.')
 
 
 NOT_ADDED_MESSAGE = (
@@ -1200,6 +1259,9 @@ def main():
     p.add_argument('--mirror', action='append', default=[],
                    help='with --manifest: another place with the same files (e.g. the R2 bucket\'s public '
                         'address), tried before the server; repeatable, in order')
+    p.add_argument('--update-version', default='',
+                   help='with --manifest: the version the launcher names while it downloads ("Downloading OCTR '
+                        'update v1.0.3"); without it, the player\'s own package version')
     a = p.parse_args()
     if a.sync:
         try:
@@ -1209,7 +1271,10 @@ def main():
             sys.exit(3)
         return
     if a.manifest:
-        a.manifest.write_text(json.dumps(manifest_of(a.content, a.mirror), indent=1), encoding='utf-8')
+        out = manifest_of(a.content, a.mirror)
+        if a.update_version:
+            out['version'] = a.update_version.lstrip('vV')
+        a.manifest.write_text(json.dumps(out, indent=1), encoding='utf-8')
         return
     if not a.game:
         p.error('GAME is needed')

@@ -40,19 +40,19 @@ FOLDER = Path(__file__).resolve().parent / 'tacho_pack'
 FORMAT = 3
 # The pack as shipped: the manifest (which holds every game file's SHA256) and its patches.
 EXPECTED = {
-    'manifest.json': '027b40d3a05dd3cc211714d945fb3c56cee465a971dcc58fb2b665eb92122895',
+    'manifest.json': '529a4af5805928040f139a5b4841ed48c713770cc428f99ec567962cb5275b20',
     'patches/BarraReservas.xml': '71e974a472ff60e6b51ae1a5302d789443566f1a091c9164f49fc6871be5dd65',
     'patches/HudOriginal.xml': '1b150e56c06b36619fcca5c49e16f07b5633ce45d96320ea891ecc966c0d621d',
     'patches/ItemsMejorados.xml': 'af2146c67bdde0ccbc27cdbbfc28fbab9d05d64e10d6c7348ef2048506329725',
     'patches/NtropyPosicion.xml': '2d698ba3dd71472f428e1e2df3a8fdc1f37b8049331331986d0828779c2e5115',
-    'patches/RaceLeaders_hud.xml': '7faa4a861790e7cca6382a7d6886f537ce15106caf5092538cf97b1cf95f97d2',
+    'patches/RaceLeaders_hud.xml': '3648dc705643370d37a8a4066cfa2e73c90427d67118aa4d9b704e00782953ae',
     'patches/SinItemsPortales.xml': '138ed816f5e64ac77b54835364c1eb1be4bee526e10d51dfb8516a2773336d69',
     # The European game's (CUSA14876 1.21) copies, made by tools/port_patch_eu.py from the ones above.
     'patches_eu/BarraReservas.xml': '2f32363652a9f79747a9c52b89da0fd6e1e5a59a86811ed46ae9ea92181590d3',
     'patches_eu/HudOriginal.xml': 'cc263509034bba16b049313b18f37eb99721bb510daabd13bfe9655058b78b13',
     'patches_eu/ItemsMejorados.xml': '85e5c69791ea9b4aecb89100559e55447b031a1ae61f0a2e6e2a1e7b7b536ca8',
     'patches_eu/NtropyPosicion.xml': '24d68d00ad821047cd0e9bddc2d6d90adac5570c9e16f53b846f34fb5ca20a6a',
-    'patches_eu/RaceLeaders_hud.xml': 'a37fa8dbb879fd0e00f76c76ea15b552244193ae7a7f08f62f54919b66e6b852',
+    'patches_eu/RaceLeaders_hud.xml': '252a035b2e4eac1e384c664b13f1abfce876259ee9543f253c310c6616e24c2e',
     'patches_eu/SinItemsPortales.xml': '10a6a07a0d04a5712801f8c9ab283227587de0cd342766575dc98e87ebc348e7',
 }
 # The European game's (CUSA14876 1.21) own copies of the files the pack changes where they are not the
@@ -124,6 +124,24 @@ OPTION_TEXTS = {
     'Sí': 'Yes',   # the options' own values (20/11: "Some of the Yes options come up in Spanish")
     'No': 'No',
 }
+# Tacho (03/12/2026): the options he added (tools/build_opcion14.py writes them in Spanish, plain UTF-8, so they read
+# as written, unlike the ones above): Far camera (Game), Menu music (Sound), the Crash Nitro Kart page.
+OPTION_TEXTS.update({spanish: english for spanish, english in {
+    'Sí': 'Yes',
+    'Sí: guarda y carga 50 combinaciones al personalizar tu kart (en línea, solo salas privadas). Se aplica al reiniciar el juego.':
+        'Yes: save and load 50 setups when you customize your kart (online: private rooms only). Applies when the game restarts.',
+    'Cámara lejana': 'Far camera',
+    'Sí: cada carrera empieza con la cámara lejana (el botón de cámara sigue cambiando). No: la normal.': 'Yes: every race starts with the far camera (the camera button still switches it). No: the normal one.',
+    'Música del menú': 'Menu music',
+    'CTR original': 'Original CTR',
+    'La canción de los menús: la del remake, la de CTR original o la de Crash Nitro Kart.': "The menus' song: the remake's, the original CTR one or Crash Nitro Kart's.",
+    'Orden de pistas': 'Track order',
+    'Sí: las pistas de Crash Nitro Kart por mundos y en la Radio CTR. Se aplica al reiniciar el juego.': "Yes: Crash Nitro Kart's tracks by world and in CTR Radio. Applies when the game restarts.",
+    'Música de carrera': 'Race music',
+    'Sí: la música y los sonidos de carrera de Crash Nitro Kart en sus pistas. Se aplica al reiniciar el juego.': "Yes: Crash Nitro Kart's race music and sounds on its tracks. Applies when the game restarts.",
+    'Risa de Velo': "Velo's laugh",
+    'Sí: la máscara de Velo se ríe como en Crash Nitro Kart. Se aplica al reiniciar el juego.': "Yes: Velo's mask laughs as in Crash Nitro Kart. Applies when the game restarts.",
+}.items()})
 
 
 def fits(op, own):
@@ -135,9 +153,9 @@ def fits(op, own):
 def localized(op, own=None):
     """The payload as the game gets it: the options page's texts in the game's language, and on the
     European game (own: its copy, one of EU_ORIGINALS) with that copy's dependencies."""
-    data = payload(op)
     column = octr_texts.current_column()
     rebase = own is not None and hashlib.sha256(own).hexdigest() == EU_ORIGINALS.get(op['asset'].lower())
+    data = payload(op)
     translate = op['asset'].lower() == OPTIONS_PAGE and column != 'mx'
     if not rebase and not translate:
         return data

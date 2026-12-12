@@ -79,11 +79,26 @@ def finish(code):
     save_json(session/'result.json',{'exit_code':code})
 
 def prepare(port,data,environment,game,config,prepare_only=False,log=print):
+    """The launch's mods. The port's own packages (scripts/tacho_cnk.py) are on by default: one that does not go with
+    the player's mods, patches or game files is left out, it never stops the launch."""
+    before=dict(environment)
+    try:return _prepare(port,data,environment,game,config,prepare_only,log)
+    except (OSError,ValueError,RuntimeError,LookupError) as error:
+        if not OWN_PACKAGES:raise
+        log("OCTR mods: the port's own packages are left out of this launch ("+str(error)+')')
+    for key in [k for k in environment if k not in before]:del environment[key]
+    environment.update(before)
+    return _prepare(port,data,environment,game,config,prepare_only,log,own=False)
+
+OWN_PACKAGES=[]
+
+def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
     global ACTIVE
+    OWN_PACKAGES.clear()
     from patches import external_patches,external_selection,read_settings
     import mods
     import mod_content as nx
-    for key in ('BB_MOD_FILE_MAP','BB_MOD_FILE_DIRS','BB_MOD_SOURCE_GAME','BB_MOD_ARCHIVE_PLAN','BB_MOD_PACKAGES_USED'):
+    for key in ('BB_MOD_FILE_MAP','BB_MOD_FILE_DIRS','BB_MOD_SOURCE_GAME','BB_MOD_ARCHIVE_PLAN','BB_MOD_PACKAGES_USED','BB_OWN_CONTENT'):
         environment.pop(key,None)
     import mod_file_paths
     mod_file_paths.configure({})
@@ -100,7 +115,20 @@ def prepare(port,data,environment,game,config,prepare_only=False,log=print):
         # BB_MOD_LIBRARY_DIR: where the library's patch file goes (run.sh: the data folder's
         # patches/, as the Linux package's own folder is read-only); the bundled patches/ otherwise.
         library=Path(environment.get('BB_MOD_LIBRARY_DIR') or Path(port)/'patches')
-        catalog=scan(root,library)
+        builtin,content={},{}
+        try:  # Tacho: the port's own packages the player turned on in the game's Options
+            import tacho_cnk
+            builtin=tacho_cnk.active(environment,data,title_id,root,game) if supported and own else {}
+        except (OSError,ValueError,KeyError,ImportError) as error:  # the game starts without them
+            log('Crash Nitro Kart / loadouts: '+str(error))
+        try:  # the port's own content (scripts/builtin_content.py)
+            import builtin_content
+            if supported and own:content=builtin_content.active(environment,data,title_id,log)
+            builtin.update(content)
+        except (OSError,ValueError,KeyError,ImportError) as error:
+            log('Built-in content: '+str(error))
+        OWN_PACKAGES.extend(builtin)
+        catalog=scan(root,library,list(builtin.values()))
         for message in catalog['messages']:log('OCTR mods: '+message)
         selection=Path(environment.get('BB_PATCHES_CONFIG',Path(data)/'patches.json'))
         if not supported:
@@ -118,11 +146,28 @@ def prepare(port,data,environment,game,config,prepare_only=False,log=print):
             found+=[p for p in external_patches(library,app_version,title_id) if p[0].startswith(PREFIX)]
         selected=external_selection(found,selection,read_settings(Path(config)))
         names=[key.removeprefix(PREFIX) for key,_,_ in selected if key.startswith(PREFIX)]
+        names+=[n for n in builtin if n in catalog['entries'] and n not in names]
+        # The port's own content (scripts/builtin_content.py) is everyone's: a player's mod that replaces the same
+        # files or archive entries is left out, not the content (it would conflict, and online the others would
+        # not see what this player sees).
+        own_keys={k for n in content if n in names for k,_ in nx.claims(nx.package_folder(root,n))}
+        if own_keys:environment['BB_OWN_CONTENT']=','.join(n for n in content if n in names)  # racer_registry's base
+        for n in [n for n in names if n not in builtin] if own_keys else []:
+            clash=sorted(k for k,_ in nx.claims(nx.package_folder(root,n))
+                         if any(k==o or k.startswith(o+'::') or o.startswith(k+'::') for o in own_keys))
+            if clash:
+                names.remove(n)
+                log('OCTR mods: '+n+" is left out of this launch: it replaces the port's own content ("+
+                    ', '.join(clash[:3])+(', ...' if len(clash)>3 else '')+')')
         # The performance report's mods (scripts/perf_report.py): BB_MODS_ENABLED=0 below only
         # keeps loose mods out, so the packages in use are named here.
         if names:environment['BB_MOD_PACKAGES_USED']=','.join(names)
         original=json.loads(selection.read_text()) if selection.exists() else {'enabled':[],'disabled':[]}
-        if catalog['messages'] and any(key.startswith(PREFIX) and key.removeprefix(PREFIX) not in catalog['entries'] for key in original.get('enabled',[])):
+        # A problem with one of the port's own packages leaves that one out, and says nothing about the player's mods
+        # (an enabled one that is not installed here is not a damaged one).
+        own_files=tuple(Path(p).name+':' for p in builtin.values())
+        problems=[m for m in catalog['messages'] if not m.startswith(own_files)]
+        if problems and any(key.startswith(PREFIX) and key.removeprefix(PREFIX) not in catalog['entries'] for key in original.get('enabled',[])):
             raise ValueError('An enabled mod could not be validated; check the OCTR mod messages')
         if catalog['entries'] or catalog['messages']:environment['BB_MODS_ENABLED']='0'  # own validated selection
         if not names:lock.__exit__(None,None,None);return Path(game),str(config)

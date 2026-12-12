@@ -42,6 +42,11 @@ int runtime_chat_send(const char *text);
 int runtime_chat_send_data(const char *text);
 /* runtime_online_mode.c: the host's team points heard ("<teams> <p0> <p1> <p2> <p3>"). */
 void runtime_online_team_points_heard(const char *nick, const char *data);
+/* The host's track draw (runtime_online_mode.c): "<serial> <count> <next> <track>...". */
+#define RC_TEAM_DRAW_TAG "~octr-team-draw~ "
+void runtime_online_team_draw_heard(const char *nick, const char *data);
+/* runtime_online_mode.c: the room's members by name, as the game lists them (the host's roster for the server). */
+int runtime_online_room_members(char names[][24], int max);
 /* Kept between games (chat_muted.txt, next to the saves). */
 void runtime_chat_mute(const char *nick, int muted);
 int runtime_chat_muted(const char *nick);

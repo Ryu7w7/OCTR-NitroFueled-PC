@@ -210,7 +210,8 @@ def prepare(root,state,game,mod_root,selection,base_config,environment,log=print
                     if racer_registry.update_number(target) is None:continue
                     staged=under(staging/'files',target)
                     sources.append((name,target,staged if staged.is_file() else whole_sources[target.casefold()],added[name]))
-            merged=racer_registry.prepare(game,staging/'files',sources,log)
+            merged=racer_registry.prepare(game,staging/'files',sources,log,
+                [n for n in environment.get('BB_OWN_CONTENT','').split(',') if n])
             if merged:save_json(staging/'registry.json',{'target':merged})
             records=[{'operation':op,'folder':str(folder)} for op,folder in operations if op['kind'] in ('archive_asset','localized_strings')]
             save_json(staging/'archive-plan.json',records)

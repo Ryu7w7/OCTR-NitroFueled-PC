@@ -1,4 +1,4 @@
-/* Ranked search in the background (27/11, the user: "busqueda en segundo plano" in Ranked; meanwhile the player
+/* Ranked search in the background (27/11: Ranked searches in the background; meanwhile the player
  * plays anything but public matchmaking: private rooms, time trial, races with bots). The Online menu's button
  * (OCTR_RANKED_QUEUE_BUTTON, scripts/online_mode.py) and the Ranked mode chosen after it put the player in the
  * server's queue (ryunet-server-eos ranked_queue.go, /ryunet/ranked-queue): a thread of its own asks every few
@@ -6,7 +6,7 @@
  * when the mode's players (in rooms, searching or waiting here) reach its minimum the server says "go" with the
  * fullest room (or a searching player). After a 5 s countdown on the banner the game starts the Ranked search for
  * that room by itself, from whatever the player is doing (runtime_public_itemless_ranked_direct: the match manager's
- * own matchmaking; 28/11, the user: "que cargue directamente a la sala", not a script through the menus; an
+ * own matchmaking; 28/11: the room loads directly, not a script through the menus; an
  * invitation to the room's host is refused for public rooms).
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
@@ -28,6 +28,8 @@ static int queue_state, queue_mode, queue_count, queue_needed, queue_thread_runn
 static uint64_t queue_room, queue_go_ms, queue_started_ms;
 static char queue_host[17];   /* the room's host (go), joined as an accepted invitation */
 #define QUEUE_COUNTDOWN_MS 5000u   /* 01/12, the user: 5 s instead of 10 */
+#define QUEUE_JOIN_COUNTDOWN_MS 3000u   /* Discord's Join: the player has just asked for that room */
+static unsigned queue_countdown_ms = QUEUE_COUNTDOWN_MS;
 static pthread_mutex_t queue_lock = PTHREAD_MUTEX_INITIALIZER;
 static int queue_generation;   /* a leave or a new join: an older thread's answers are dropped */
 
@@ -81,6 +83,7 @@ static void *queue_worker(void *arg) {
                     queue_host[n] = 0;
                 }
                 queue_state = QUEUE_GO;
+                queue_countdown_ms = QUEUE_COUNTDOWN_MS;
                 queue_go_ms = queue_clock_ms();
                 printf("Ranked queue: the server says go (%d/%d, room %llu)\n", queue_count, queue_needed,
                        (unsigned long long)queue_room);
@@ -176,6 +179,22 @@ void runtime_ranked_queue_join(int mode) {
     detached(queue_worker, (void *)(intptr_t)generation);
 }
 
+/* Discord's Join (runtime_public_itemless.c discord_join_tick): the match is ready at once, in the room asked for
+ * (0: any of that mode). The banner, its countdown, the entry and the menu's Cancel are the background search's; a
+ * background search under way gives way to it (its thread ends with the new generation). */
+void runtime_ranked_queue_discord(int mode, uint64_t room) {
+    pthread_mutex_lock(&queue_lock);
+    ++queue_generation;
+    queue_mode = mode & 1;
+    queue_count = queue_needed = 0;
+    queue_room = room;
+    queue_host[0] = 0;
+    queue_countdown_ms = QUEUE_JOIN_COUNTDOWN_MS;
+    queue_started_ms = queue_go_ms = queue_clock_ms();
+    queue_state = QUEUE_GO;
+    pthread_mutex_unlock(&queue_lock);
+}
+
 void runtime_ranked_queue_leave(const char *why) {
     pthread_mutex_lock(&queue_lock);
     const int was = queue_state, mode = queue_mode;
@@ -192,9 +211,10 @@ int runtime_ranked_queue_state(void) { return __atomic_load_n(&queue_state, __AT
 
 /* Every frame on the game's thread (runtime_public_itemless_poll_ranked_request). */
 void runtime_ranked_queue_tick(void) {
-    static int steered;
+    static int steered, steered_generation;
     pthread_mutex_lock(&queue_lock);
-    const int state = queue_state, mode = queue_mode;
+    const int state = queue_state, mode = queue_mode, generation = queue_generation;
+    const unsigned countdown = queue_countdown_ms;
     const uint64_t room = queue_room, go = queue_go_ms;
     pthread_mutex_unlock(&queue_lock);
     /* A Ranked search of the player's own started (Online > Ranked > Go to lobby, or the room it was sent to): out
@@ -205,7 +225,8 @@ void runtime_ranked_queue_tick(void) {
         return;
     }
     if (state != QUEUE_GO) { steered = 0; return; }
-    if (!steered && queue_clock_ms() - go >= QUEUE_COUNTDOWN_MS) {
+    if (generation != steered_generation) { steered = 0; steered_generation = generation; }   /* another go */
+    if (!steered && queue_clock_ms() - go >= countdown) {
         steered = 1;
         char host[sizeof queue_host];
         pthread_mutex_lock(&queue_lock);
@@ -227,7 +248,7 @@ int runtime_ranked_queue_banner_text(char *title, size_t title_size, char *detai
     const char *kind = runtime_text(mode ? "Itemless" : "Normal");
     if (state == QUEUE_GO) {
         snprintf(title, title_size, "%s", runtime_text("RANKED MATCH READY!"));
-        const int left = (int)((QUEUE_COUNTDOWN_MS / 1000) - (unsigned)seconds);
+        const int left = (int)(__atomic_load_n(&queue_countdown_ms, __ATOMIC_RELAXED) / 1000) - seconds;
         if (left > 0) snprintf(detail, detail_size, runtime_text("Entering the room in %d s"), left);
         else snprintf(detail, detail_size, "%s", runtime_text("Entering the Ranked room..."));
     } else {

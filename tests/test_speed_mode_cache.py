@@ -9,7 +9,7 @@ import speed_mode
 
 
 class SpeedModeCacheTests(unittest.TestCase):
-    def test_stamp_tracks_game_location_and_resolved_mod_archive(self):
+    def test_stamp_tracks_resolved_mod_archive_not_the_view_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             game = root / 'game'
@@ -21,10 +21,15 @@ class SpeedModeCacheTests(unittest.TestCase):
             normal = speed_mode.stamp_of(game, [])
             with mock.patch.object(speed_mode, 'resolve', return_value=replacement):
                 self.assertNotEqual(speed_mode.stamp_of(game, []), normal)
-            other = root / 'other-region'
+            # A mod launch's view is made anew in a new folder each time (scripts/mods.py, out/mod-game-*):
+            # the same files elsewhere (a hard link or copy keeps name, size and time) keep the key...
+            other = root / 'mod-game-another'
             (other / 'archives').mkdir(parents=True)
             import shutil
             shutil.copy2(original, other / 'archives/update2.pak')
+            self.assertEqual(speed_mode.stamp_of(other, []), normal)
+            # ...and a changed archive does not.
+            (other / 'archives/update2.pak').write_bytes(b'ORIGINAL, updated')
             self.assertNotEqual(speed_mode.stamp_of(other, []), normal)
 
     def test_kept_until_an_input_changes(self):

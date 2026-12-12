@@ -100,6 +100,8 @@ size_t runtime_replay_live_pack(uint32_t race_id, uint32_t from, uint32_t to, ui
 /* The live viewer (runtime_replay_play.c): plays a friend's race while it is sent (runtime_spectate.c). */
 int runtime_replay_play_live(const struct rr_header *header, const uint8_t *packed, size_t size, uint32_t frames);
 int runtime_replay_live_append(const struct rr_header *header, const uint8_t *packed, size_t size, uint32_t frames, int ended);
+/* 1 while the race given to runtime_replay_play_live has not started yet (no appending), -1 when it was refused */
+int runtime_replay_live_swap(void);
 uint32_t runtime_replay_live_count(void);   /* frames the viewer has, 0 when no live replay is on */
 /* 1 when a replay is over on screen: runtime_replay_play_live then plays the next race in its place */
 int runtime_replay_can_chain(void);

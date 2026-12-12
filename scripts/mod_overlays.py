@@ -7,7 +7,16 @@ import archive_patch
 import mod_strings
 from archive_reader import Archive
 from archive_patch import MAX_ARCHIVE_OVERLAYS
+from tacho_cnk import CNK_ID, LOADOUTS_ID
 from mod_components import payload_bytes, under, safe_path, sha_bytes, plain_path, long_path, replace_bytes
+
+
+def in_game(game, relative):
+    """The game folder's path of a relative file, its name validated. The game folder may be the launcher's
+    own view (out/mod-game-*), whose files are symbolic links to the real ones when Windows allows them:
+    under() would resolve such a link outside the view and refuse it ("Path escapes root", seen 07/12 with
+    a mod's memoryconfiguration.igz), so the link is not followed; the launcher made it."""
+    return Path(game).joinpath(*safe_path(relative).parts)
 
 
 def file_map(game, target, directories, replacements):
@@ -15,11 +24,11 @@ def file_map(game, target, directories, replacements):
     records=[];seen=[]
     directories=Path(directories);directories.mkdir(parents=True,exist_ok=True)
     for relative,source in replacements:
-        relative=relative.as_posix();under(game,relative)
-        if under(game,relative).is_dir():raise ValueError('File/directory conflict: '+relative)
+        relative=relative.as_posix()
+        if in_game(game,relative).is_dir():raise ValueError('File/directory conflict: '+relative)
         for parent in Path(relative).parents:
             if parent==Path('.'):continue
-            if under(game,parent.as_posix()).is_file():raise ValueError('File/directory conflict: '+relative)
+            if in_game(game,parent.as_posix()).is_file():raise ValueError('File/directory conflict: '+relative)
         key=relative.casefold()
         if any(key==p or key.startswith(p+'/') or p.startswith(key+'/') for p in seen):
             raise ValueError('Conflicting file redirections: '+relative)
@@ -49,6 +58,24 @@ def replaced_by_base(archive, base, indices):
     return {i for i in indices if 0x38 + 4 * count + 16 * i in taken}
 
 
+def merged(original, base, mod):
+    """mod's copy of an asset with what base (a 21:9 or 32:9 layout) changes in original; ValueError when the
+    changes have no place in it"""
+    from widescreen import runs_over
+    if len(original) != len(base):
+        raise ValueError('it is replaced whole')
+    runs, at = [], 0
+    differ = [i for i, (a, b) in enumerate(zip(original, base)) if a != b]
+    while at < len(differ):
+        end = at
+        while end + 1 < len(differ) and differ[end + 1] - differ[end] <= 8:
+            end += 1
+        lo, hi = differ[at], differ[end] + 1
+        runs.append((lo, original[lo:hi].hex(), base[lo:hi].hex()))
+        at = end + 1
+    return runs_over({'original_sha256': sha_bytes(original), 'runs': runs}, original, mod)
+
+
 def compose(game, out, records, base_patches):
     """Append validated mod entries to built-in patches, one patch per guest archive.
 
@@ -70,6 +97,7 @@ def compose(game, out, records, base_patches):
         path = Path(game).joinpath(*safe_path('archives/' + name).parts)
         archive = Archive(path)
         entries = {}
+        own = {op['index'] for op, folder in items if folder.name in (CNK_ID, LOADOUTS_ID)}
         texts = {}  # index -> {(object, field): text} of every package's localized_strings
         try:
             for op, folder in items:
@@ -94,7 +122,20 @@ def compose(game, out, records, base_patches):
                     raise ValueError('Duplicate mod archive entry: ' + archive.files[index]['path'])
                 entries[index] = mod_strings.apply(archive.extract(archive.files[index]), changes)
             guest = '/app0/archives/' + name
+            over = set()
             for index in sorted(replaced_by_base(archive, made.get(guest), entries)):
+                # The port's own packages (scripts/tacho_cnk.py): their menus with the layout's changes over them
+                # (the track list and the music player, 21:9 and 32:9); without a place for them, the built-in copy.
+                if index in own:
+                    entry = archive.files[index]
+                    base = archive_patch.replaced_entry(path, len(archive.files), index, made[guest])
+                    try:
+                        entries[index] = merged(archive.extract(entry), base, entries[index])
+                        over.add(index)
+                    except ValueError as error:
+                        print(f"OCTR mods: {entry['path']} stays as the port's own setting left it ({error})", flush=True)
+                        del entries[index]
+                    continue
                 raise ValueError('A mod replaces ' + archive.files[index]['path'] + ', which an OCTR '
                                  'setting also changes; turn that setting or the mod off')
         finally:
@@ -102,7 +143,7 @@ def compose(game, out, records, base_patches):
         if not entries:
             continue
         target = out / (sha_bytes(guest.encode()) + '.bbpatch')
-        archive_patch.write_entries_patch(target, path, guest, entries, made.get(guest))
+        archive_patch.write_entries_patch(target, path, guest, entries, made.get(guest), override=over)
         _, _, ranges = archive_patch.read(target)
         # src/runtime_file.c: MAX_PATCH_RANGES (2 per replaced entry); the size has no limit, as
         # the engine reads large entries from the file when the game needs them.

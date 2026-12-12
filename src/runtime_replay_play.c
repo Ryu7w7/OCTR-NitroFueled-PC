@@ -124,7 +124,7 @@ enum {
     D_STRING_POOL = 0x2af2600,
 };
 
-#define HELP_LINES 6
+#define HELP_LINES 7
 #define LINES 3
 
 /* ---- state ---- */
@@ -168,6 +168,7 @@ static struct {
     pthread_mutex_t lock;
     /* the HUD and the panel */
     char names[RR_RACERS][48];
+    int hud_off, hud_off_set;   /* Triangle: the whole HUD hidden; applied */
     void *hud_root, *total_lap, *place, *place_suffix, *wumpa;
     int shown_lap, setting_lap, lap_refresh;
     float speed_clock;
@@ -206,6 +207,8 @@ static struct {
     uint32_t frames;
 } NEXT;
 static int take_live(const struct rr_header *header, const uint8_t *packed, size_t size, uint32_t frames);
+/* 1: a live race waits for the game's thread to start it; until then the frames here are the last one's. -1: refused */
+static int live_swap;
 static void items_reset(void);
 /* live: the friend's GO time from the newest header the stream brought, once it is there */
 static void live_go(void);
@@ -283,6 +286,22 @@ static void clean_text(char *t, size_t size) {
         if ((unsigned char)t[i] < 0x20) t[i] = ' ';
 }
 
+/* Recordings made before the recorder stamped a frame with the time its karts are at (header reserved[0]): they have
+ * the time one frame later, and frames do not last the same. A frame right after another takes that one's time plus the
+ * mean frame. */
+static void retime(void) {
+    float before = P.count ? P.frames[0].time : 0.0f, mean = 1.0f / 60.0f;
+    for (uint32_t i = 1; i < P.count; i++) {
+        const float raw = P.frames[i].time, d = raw - before;
+        if (d > 0.004f && d < 0.0195f) {
+            mean += (d - mean) * 0.05f;
+            const float t = before + mean;
+            P.frames[i].time = t > P.frames[i - 1].time ? t : P.frames[i - 1].time + 0.0001f;
+        }
+        before = raw;
+    }
+}
+
 static int load(const char *path) {
     P.live = 0;
     FILE *f = fopen(path, "rb");
@@ -316,6 +335,7 @@ static int load(const char *path) {
     void *zones = rr_ptr(RR_D_ZONE_SYSTEM);
     ok = ok && zones && game.zone_by_name(zones, P.header.level);   /* a track this game has */
     for (int r = 0; ok && r < RR_RACERS; r++) clean(r);
+    if (ok && !P.header.reserved[0]) retime();
     return ok && P.count > 1 && P.header.go_time >= 0.0f;
 }
 
@@ -736,6 +756,14 @@ static const struct rr_frame *frame_at(float t) {
 
 static const struct rr_frame *frame_now(void) { return frame_at(P.time + P.header.go_time); }
 
+/* The racers' recorded speeds, between the frames around the time shown (a step each frame shook the camera) */
+static float speed_between(const struct rr_frame *a, int racer, int k) {
+    const struct rr_frame *b = a + 1 < P.frames + frames_now() ? a + 1 : a;
+    const float t = P.time + P.header.go_time, f = b->time > a->time ? (t - a->time) / (b->time - a->time) : 0.0f;
+    const float va = a->racer[racer].velocity[k], vb = b->racer[racer].velocity[k];
+    return (va + (vb - va) * (f < 0.0f ? 0.0f : f > 1.0f ? 1.0f : f)) / RR_VELOCITY;
+}
+
 static void drive(float time) {
     char *manager = rr_ptr(RR_D_GHOST_MANAGER), *frame = rr_ptr(RR_D_FRAME), *racers = rr_ptr(RR_D_RACER_MANAGER);
     accolades(1);
@@ -763,6 +791,14 @@ static void drive(float time) {
     }
     RR_AT(manager, 0x14, uint8_t) = 1;                  /* _isPlaying */
     RR_AT(manager, 0x0c, uint8_t) = 0;                  /* _isRecording */
+    /* The game moves each kart on by its speed for this frame's time after the ghost placed it: with frames that do not
+     * last the same, the kart went back and forth (three times the real race's shaking). This frame's part of that is
+     * taken out, its mean stays. */
+    static float mean_step = 1.0f / 60.0f;
+    const float step = frame ? RR_AT(frame, 0x18, float) : 0.0f;
+    if (step > 0.0f && step < 0.1f) mean_step += (step - mean_step) * 0.05f;
+    if (P.started && step > 0.0f && step < 0.1f && !P.paused && !P.scrubbing && !P.buffering && !ended())
+        time += (mean_step - step) * SPEEDS[P.speed];
     RR_AT(manager, 0x18, float) = time - (frame ? RR_AT(frame, 0x24, float) : 0.0f);
     game.ghost_update(manager);
     with_ghosts(0);
@@ -773,7 +809,7 @@ static void drive(float time) {
         void *move = kart ? rr_component(kart, RR_D_KART_CONTROLLER_META) : 0;
         if (!move) continue;
         for (int k = 0; k < 3; k++)
-            RR_AT(kart, 0x60 + 4 * k, float) = RR_AT(move, 0xcc + 4 * k, float) = now->racer[i].velocity[k] / RR_VELOCITY * scale;
+            RR_AT(kart, 0x60 + 4 * k, float) = RR_AT(move, 0xcc + 4 * k, float) = speed_between(now, i, k) * scale;
         void *boosts = rr_component(kart, RR_D_BOOST_META);
         void *boost = boosts ? rr_running_boost(boosts) : 0;
         const float elapsed = boost ? rr_boost_length(boost) - now->racer[i].reserves / 100.0f : 0.0f;
@@ -910,6 +946,13 @@ static void *kart_camera_now(void) {
     return camera && meta && (*(meta_of_fn ***)camera)[0](camera) == meta ? camera : 0;
 }
 
+/* The kart camera on screen, and the racer it watches: for the free camera (runtime_free_camera.c) */
+void *runtime_replay_kart_camera(void) { return kart_camera_now(); }
+void *runtime_replay_watched_kart(void) {
+    void *camera = kart_camera_now();
+    return camera ? rr_handle_object((void **)((char *)camera + 0x278)) : 0;
+}
+
 /* The kart camera the wide view is on, 0 none (runtime_elimination.c turns it around the racer). */
 void *runtime_replay_wide_camera(void) { return wide.on ? wide.camera : 0; }
 
@@ -986,7 +1029,7 @@ static void read_buttons(float dt) {
 #define HELD(s) (bit_of(ctrl, s) >= 0 && (now >> bit_of(ctrl, s) & 1))
     if (PRESSED(S_L1)) lap_skip(-1);
     if (PRESSED(S_R1)) lap_skip(1);
-    if (PRESSED(S_L2) || PRESSED(S_R2)) {
+    if ((PRESSED(S_L2) || PRESSED(S_R2)) && !runtime_free_camera_on()) {   /* (the free camera's down and up) */
         const int step = PRESSED(S_R2) ? 1 : -1;
         for (int n = 1; n <= RR_RACERS; n++) {
             const int slot = ((P.watch + step * n) % RR_RACERS + RR_RACERS) % RR_RACERS;
@@ -1002,7 +1045,14 @@ static void read_buttons(float dt) {
         local_controller(&id);
         void *meta = rr_ptr(D_HUD_META);
         void *hud_component = PRESSED(S_TRIANGLE) && P.kart && meta ? rr_find_component(P.kart, meta) : 0;
-        if (hud_component && RR_AT(hud_component, 0x80, uint8_t)) game.hud_style_next(hud_component, id);
+        if (hud_component && RR_AT(hud_component, 0x80, uint8_t)) {
+            if (P.hud_off) P.hud_off = 0;               /* the game's styles, then no HUD at all (hud()), then the first */
+            else {
+                game.hud_style_next(hud_component, id);
+                P.hud_off = !RR_AT(hud_component, 0x8c, int32_t);
+            }
+            P.hud_off_set = 0;
+        }
     }
     /* live: no faster than the race itself, and forward only back up to the live point (after a rewind) */
     const int open = live_open();
@@ -1150,13 +1200,17 @@ static void *find_asset(void *placeable, const char *name, int depth) {
     return find_asset(content(placeable), name, depth + 1);
 }
 
+/* 1 while the replay's HUD is hidden (the free camera's buttons stay off the picture too) */
+int runtime_replay_hud_off(void) { return P.pending == 2 && P.hud_off; }
+
 static void v3(float *v, float a, float b, float c) { v[0] = a, v[1] = b, v[2] = c; }
 
 /* The legend; the font has the button symbols but not the D-pad: arrows drawn over the spaces of lines 1, 2 */
-static const char HELP[HELP_LINES][48] = {"\xee\x80\x83 : PAUSE", "     /     : REWIND / FORWARD", "     /     : SPEED",
-    "\xee\x80\x84 / \xee\x80\x86 : PREVIOUS / NEXT LAP", "\xee\x80\x87 / \xee\x80\x88 : OTHER RACER", "\xee\x80\x82 : HUD STYLE"};
+static const char *const HELP[HELP_LINES][2] = {{"\xee\x80\x83 : ", "PAUSE"}, {"     /     : ", "REWIND / FORWARD"}, {"     /     : ", "SPEED"},
+    {"\xee\x80\x84 / \xee\x80\x86 : ", "PREVIOUS / NEXT LAP"}, {"\xee\x80\x87 / \xee\x80\x88 : ", "OTHER RACER"},
+    {"\xee\x80\x82 : ", "HUD STYLE / HIDE"}, {"R3 : ", "FREE CAMERA"}};
 static const float HELP_ARROW[4][4] = {{1, 17, -1, 90}, {1, 65, -1, 270}, {2, 16, -2, 180}, {2, 65, 0, 0}};
-static const float HELP_BOX_FIX[HELP_LINES] = {0, 0, -37, 0, 0, 0};
+static const float HELP_BOX_FIX[HELP_LINES] = {0, 0, -37, 0, 0, 0, 0};
 #define HELP_X 1555.0f
 #define HELP_Y 170.0f
 #define HELP_STEP 32.0f
@@ -1171,16 +1225,18 @@ static void make_legend(void *project, void *root, void *template) {
     for (int i = 0; template && i < HELP_LINES; i++) {
         void *piece = P.help[i] = game.spawn_placeable(project, source ? source : template, root);
         if (!piece) continue;
+        char help[120];
+        snprintf(help, sizeof help, "%s%s", HELP[i][0], runtime_text(HELP[i][1]));     /* in the game's language */
         RR_AT(piece, 0xa0, int32_t) = RR_AT(piece, 0xa4, int32_t) = 0;
         v3(pivot, 0.0f, 0.5f, 0.5f);
         v3(at, HELP_X, HELP_Y + HELP_STEP * i, 0.0f);
         game.set_pivot(piece, pivot);
         game.set_position(piece, at);
         game.set_scale(piece, scale);
-        RR_AT(piece, 0x90, float) = extent * HELP_BOX * (float)strlen(HELP[i]) + HELP_BOX_FIX[i];
+        RR_AT(piece, 0x90, float) = extent * HELP_BOX * (float)strlen(help) + HELP_BOX_FIX[i];
         game.set_opacity(piece, 1.0f);
         game.set_hidden(piece, 0);
-        game.set_text(piece, HELP[i]);
+        game.set_text(piece, help);
     }
     void *arrow = find_asset(root, "[octane_ui_hud_boost_nf_arrow.tga]", 0);
     void *from = arrow ? RR_AT(arrow, 0x18, void *) : 0;
@@ -1487,6 +1543,34 @@ void runtime_replay_timer_warning(int red) {
     RR_AT(piece, 0xd, uint8_t) |= 0x10;
 }
 
+/* Every screen of the race off or back: the HUD, the map and the racers' list are one each. The GUI manager has five layers
+ * (+0x30..), each with its screens (+0x58); a screen's placeables hang from its +0x10. Only the screens there when the HUD
+ * was turned off: what opens later (the pause menu, a loading screen) shows. */
+#define D_GUI_MANAGER 0x2ac0dc0
+#define HIDDEN_SCREENS 32
+static void *hidden_screens[HIDDEN_SCREENS];
+static int hidden_count;
+
+static void hide_screens(int hide, int first) {
+    char *manager = rr_ptr(D_GUI_MANAGER);
+    if (first && hide) hidden_count = 0;
+    for (int layer = 0; manager && layer < 5; layer++) {
+        char *l = RR_AT(manager, 0x30 + 8 * layer, char *);
+        void *screens = l ? RR_AT(l, 0x58, void *) : 0;
+        for (int i = 0; i < rr_count(screens) && i < 64; i++) {
+            char *screen = rr_item(screens, i);
+            void *root = screen ? RR_AT(screen, 0x10, void *) : 0;
+            int ours = 0;
+            for (int k = 0; root && k < hidden_count && !ours; k++) ours = hidden_screens[k] == root;
+            if (root && !ours && first && hide && hidden_count < HIDDEN_SCREENS && !(RR_AT(root, 0xc, uint32_t) & 0x400))
+                ours = 1, hidden_screens[hidden_count++] = root;
+            if (ours) game.set_hidden(root, hide);
+        }
+    }
+    if (first) printf("Replay: HUD %s (%d screens)\n", hide ? "hidden" : "back", hidden_count), fflush(stdout);
+    if (!hide) hidden_count = 0;
+}
+
 static void hud(void) {
     void *meta = rr_ptr(D_HUD_META);
     void *component = P.kart && meta ? rr_find_component(P.kart, meta) : 0;
@@ -1494,6 +1578,8 @@ static void hud(void) {
     void *project = rr_handle_object(&RR_AT(component, 0x38, void *));
     void *root = project && RR_AT(project, 0x10, void *) ? content(RR_AT(project, 0x10, void *)) : 0;
     if (!root) return;
+    if (P.hud_off || (!P.hud_off_set && hidden_count)) hide_screens(P.hud_off, !P.hud_off_set);
+    P.hud_off_set = 1;
     char *racers = rr_ptr(RR_D_RACER_MANAGER);
     void *watched = kart_of_racer(P.watch);
     void *own = watched && racers ? game.racer_of(racers, watched) : 0;
@@ -1795,6 +1881,7 @@ void ABI runtime_replay_level_start(void *manager) {
     P.watch = P.player_slot >= 0 ? P.player_slot : 0;
     P.speed = NORMAL_SPEED;
     P.hud_root = 0;
+    P.hud_off = P.hud_off_set = 0;
     P.pad_root = P.pad_seen = 0;
     P.shown_speed = 0;
     racer_names();
@@ -1826,6 +1913,8 @@ static void left_level(void) {
 void runtime_replay_play_level_end(void) {
     char *frame = rr_ptr(RR_D_FRAME);
     if (P.pending && frame) RR_AT(frame, 0x2c, float) = 1.0f;
+    if (hidden_count) hide_screens(0, 1);               /* some are the game's, not the race's */
+    P.hud_off = P.hud_off_set = 0;
     accolades(0);
     if (drop_ghosts_at_end) {
         drop_ghosts_at_end = 0;
@@ -2804,7 +2893,38 @@ int runtime_replay_chat_allowed(void) {
 }
 
 /* Every frame (the pad read, runtime_replay.c): the menu's request, the start sequence, the character given back */
+/* Benchmark (BB_BENCH_REPLAY=<file in RaceReplay>): once the menus take a replay, play that one,
+ * the same race frame for frame on every engine; "Bench: start" and "Bench: done" mark it in the
+ * log for tools/bench_replay.py, which reads the frame times between them and closes the game. */
+static void bench_tick(void) {
+    static int state;                       /* 0 unread, -1 off, 1 asking, 2 asked, 3 playing, 4 done */
+    static char file[64];
+    static int frames;
+    if (state == 0) {
+        const char *f = getenv("BB_BENCH_REPLAY");
+        state = f && *f ? 1 : -1;
+        if (state == 1) snprintf(file, sizeof file, "%s", f);
+        return;
+    }
+    if (state < 0 || state == 4) return;
+    ++frames;
+    if (state == 1 && frames % 60 == 0 && runtime_replay_play_file(file)) {
+        state = 2, frames = 0;
+        printf("Bench: replay %s asked\n", file);
+    } else if (state == 2 && P.pending) {
+        state = 3;
+        printf("Bench: start %s\n", file);
+    } else if (state == 2 && frames > 600) {
+        state = 1;                          /* not taken (the menus were not ready): again */
+    } else if (state == 3 && (!P.pending || P.pending == 3 || (P.pending == 2 && ended()))) {
+        state = 4;
+        printf("Bench: done %s\n", file);
+    }
+    fflush(stdout);
+}
+
 void ABI runtime_replay_tick(void) {
+    bench_tick();
     left_level();
     skip_intro();
     __atomic_store_n(&racing, rr_kart_of(0, 0) && race_timer(), __ATOMIC_RELAXED);
@@ -2856,6 +2976,7 @@ void ABI runtime_replay_tick(void) {
         }
     }
     free(next);
+    int started = 0;
     if (chain || ((path[0] || live == 1) && !P.pending && P.step == STEP_NONE)) {
         char full[800];
         rr_race_dir(full, sizeof full - 80);
@@ -2873,6 +2994,7 @@ void ABI runtime_replay_tick(void) {
         P.camera = P.target = P.kart = 0;
         P.time = 0.0f;
         memset(P.fed, 0, sizeof P.fed);
+        P.buffering = 0;                    /* the last race's: "LIVE (WAITING)" stayed until GO */
         if (live) {
             P.live_ended = 0;
             P.laps_scanned = 0;
@@ -2891,7 +3013,7 @@ void ABI runtime_replay_tick(void) {
             int next = 1;
             for (int i = 0; i < RR_RACERS; i++)
                 P.kart_slot[i] = i == P.player_slot ? 0 : P.header.racer[i].kind && P.header.racer[i].driver[0] && next < RR_RACERS ? next++ : -1;
-            P.pending = 1;
+            P.pending = started = 1;
             printf("Replay: starting %s (%s, %u frames)\n", path, P.header.track, P.count);
             direct_start();
             P.step = STEP_KART;
@@ -2899,6 +3021,10 @@ void ABI runtime_replay_tick(void) {
             P.frames_waited = 0;
         }
         fflush(stdout);
+    }
+    if (live) {
+        if (!started && live == 1) P.live = 0;
+        __atomic_store_n(&live_swap, started ? 0 : -1, __ATOMIC_RELEASE);
     }
     int ai = 0;
     for (int i = 1; i < RR_RACERS; i++) ai |= rr_kart_of(i, 0) != 0;
@@ -3071,8 +3197,12 @@ static uint32_t unpack_more(const uint8_t *packed, size_t size, uint32_t frames)
     return n;
 }
 
-/* 1 when a replay is over on screen: a friend's next live race can take its place */
-int runtime_replay_can_chain(void) { return P.pending == 2 && P.step == STEP_NONE && ended(); }
+/* 1 when a replay is over on screen: a friend's next live race can take its place (or when the friend left before GO) */
+int runtime_replay_can_chain(void) {
+    return P.pending == 2 && P.step == STEP_NONE && (ended() || (P.ghosts_later && P.live && !live_open()));
+}
+
+int runtime_replay_live_swap(void) { return __atomic_load_n(&live_swap, __ATOMIC_ACQUIRE); }
 
 static int take_live(const struct rr_header *header, const uint8_t *packed, size_t size, uint32_t frames) {
     if (!P.frames && !(P.frames = malloc(sizeof(struct rr_frame) * RR_MAX_FRAMES))) return 0;
@@ -3104,12 +3234,14 @@ int runtime_replay_play_live(const struct rr_header *header, const uint8_t *pack
         free(NEXT.packed);
         NEXT.header = *header, NEXT.packed = copy, NEXT.size = size, NEXT.frames = frames;
         P.live_request = 2;
+        __atomic_store_n(&live_swap, 1, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&P.lock);
         return 1;
     }
     if (P.pending || P.step != STEP_NONE || !take_live(header, packed, size, frames)) return 0;
     pthread_mutex_lock(&P.lock);
     P.live_request = 1;
+    __atomic_store_n(&live_swap, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&P.lock);
     return 1;
 }
