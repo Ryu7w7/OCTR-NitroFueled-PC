@@ -94,4 +94,46 @@ class ComposeTests(unittest.TestCase):
         self.package('edit',m,{'payload.bin':b'edit'});self.enable(*self.scan()['entries'])
         with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
 
+def lng_pak(blob,path='looseData/systemData_en.lng'):
+    """An IGA v13 archive with one uncompressed entry."""
+    names=struct.pack('<I',4)+b'kind\0'+path.encode()+b'\0'
+    head=bytearray(2048);struct.pack_into('<5I',head,0,0x1a414749,13,0,1,2048)
+    struct.pack_into('<QI',head,40,76,len(names));struct.pack_into('<4I',head,60,2048,0,len(blob),0xffffffff)
+    head[76:76+len(names)]=names
+    return bytes(head)+blob
+
+class LaterCopyTests(unittest.TestCase):
+    """A racer registration (another update archive) carries the whole .lng, and the game reads the last copy:
+    a package's texts go into it too, over its own texts."""
+    def test_texts_reach_a_registrations_copy(self):
+        import tempfile,mod_file_paths
+        from pathlib import Path
+        from unittest.mock import patch
+        from mod_overlays import file_map,later_texts
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp=Path(tmp);game=tmp/'game';(game/'archives').mkdir(parents=True)
+            (game/'archives/update2.pak').write_bytes(lng_pak(ORIGINAL))
+            # the registration: the game's texts and a new racer's, without Driver_B
+            registration=lng({('Driver_A',FIELD):'Crash',('Driver_M',FIELD):'Miku',
+                ('Skin_A','CMarketplaceItem::_storeDisplayName'):'Crash'})
+            mod=tmp/'content/update4.pak';mod.parent.mkdir();mod.write_bytes(lng_pak(registration))
+            file_map(game,tmp/'map',tmp/'dirs',[(Path('archives/update4.pak'),mod)])
+            env={'BB_MOD_FILE_MAP':str(tmp/'map'),'BB_MOD_SOURCE_GAME':str(game.resolve())}
+            op={'kind':'localized_strings','archive':'update2.pak','asset':'looseData/systemData_en.lng','index':0,
+                'original_sha256':sha_bytes(ORIGINAL),'strings':{'Driver_A':{FIELD:'Mario'},'Driver_B':{FIELD:'Sonic'}}}
+            said=[]
+            with patch.object(mod_file_paths,'_settings',env):
+                made=later_texts(game,tmp/'out',[(op,tmp)],{},said.append)
+            self.assertEqual(list(made),['/app0/archives/update4.pak'])  # update2.pak's own entry: compose()
+            record=archive_patch.view(mod,made['/app0/archives/update4.pak'],60,16)
+            offset,extra,length,_=struct.unpack('<4I',record)
+            seen=archive_patch.view(mod,made['/app0/archives/update4.pak'],offset|((extra&255)<<32),length)
+            self.assertEqual(names(seen),{('Driver_A',FIELD):'Mario',('Driver_M',FIELD):'Miku',
+                ('Skin_A','CMarketplaceItem::_storeDisplayName'):'Crash'})
+            self.assertTrue(any('Driver_B' in s for s in said))
+            # other texts and other files: nothing to do
+            other=op|{'asset':'ui/example.igz'}
+            with patch.object(mod_file_paths,'_settings',env):
+                self.assertEqual(later_texts(game,tmp/'out',[(other,tmp)],{}),{})
+
 if __name__=='__main__':unittest.main()

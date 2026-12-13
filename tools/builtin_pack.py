@@ -15,10 +15,12 @@ The game folder decides the edition (USA CUSA13795 / EU CUSA14876, both 1.21):
     the new texts added (Spanish from the Latin American texts when there are any, the others from English);
   - the base package's edits of the game's own archive entries (archive_asset) are made again for that
     edition's entries (their place and original content differ), with the merged registration where the edit
-    was the registration;
+    was the registration; its edits of the game's .lng texts are not: the texts are in the registration, and the
+    game's own .lng entries are never replaced whole (game_texts_kept), so player mods can rename racers;
   - a racer's voices are in that edition's languages (tools/racer_voices.py).
 With a Grand Prix season its menus are the Grand Prix's again (tools/gp_menu.py). With a song, Miku's mask is Aku Aku
-with her own music (tools/miku_mask.py).
+with her own music, and every other mask is the game's (tools/miku_mask.py).
+More country flags go after the game's kart stickers (tools/extra_flags.py).
 """
 import argparse
 import bisect
@@ -39,6 +41,7 @@ from graphics_tab import Archive  # noqa: E402
 from racer_registry import Copier, File  # noqa: E402
 import gp_menu  # noqa: E402
 import gp_season  # noqa: E402
+import extra_flags  # noqa: E402
 import miku_mask  # noqa: E402
 import pit_stop  # noqa: E402
 import skin_portraits  # noqa: E402
@@ -87,6 +90,17 @@ REQUIRED = b'OCTR Mod Package 2\n'
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def game_texts_kept(operations):
+    """ValueError when an operation replaces one of the game's own looseData/systemData_<language>.lng whole. The
+    content's texts go in its registration; a whole game .lng would leave out every player mod that renames a racer
+    (scripts/mod_packages.py: a mod that touches the port's own content's entries is not launched)."""
+    whole = [op['archive'] + ':' + op['asset'] for op in operations
+             if op['kind'] == 'archive_asset' and rr.LANGUAGE.match(op['asset'])]
+    if whole:
+        raise ValueError('the content would replace the game\'s texts whole: ' + ', '.join(whole) +
+                         '; its texts belong in its registration (racer_registry)')
 
 
 def text_key(f, o):
@@ -257,8 +271,6 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
     racers = [Package(p) for p in racer_zips]
     base_op, reg, template = base.registration()
     own = game_entries(game)
-    # the base's registration texts as the base made them, before racers are added (for its archive_asset edits)
-    base_texts = {p: d for p, d in reg.items() if rr.LANGUAGE.match(p)}
     base_system = reg[rr.SYSTEM]
     for racer in racers:
         op, entries, path = racer.registration()
@@ -302,6 +314,7 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
         }
         log(f'server slots: {json.dumps(gp_season.server_slots(season, ids))}')
         log(f'server champion: {ids[season["champion"]]}')
+        log(f'server nitro bonus: {json.dumps(gp_season.server_nitro_bonus(reg[rr.SYSTEM], season, ids))}')
         log(f'server skus: {json.dumps({k: {"items": [i], "full_price": p, "name": pit_stop.picture(n) + "_sku"} for k, (n, p, i) in skus.items()})}')
         for p, d in pit_stop.files(own, reg, season, log).items():
             if p in reg:
@@ -313,9 +326,13 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
             reg[p] = d
     mask_assets = {}
     if miku_song:
-        # Miku's own mask (tools/miku_mask.py): the ApoApo faction made Aku Aku with her music
+        # Miku's own mask (tools/miku_mask.py): a faction of her own, Aku Aku with her music
         reg[rr.SYSTEM] = miku_mask.faction(reg[rr.SYSTEM], log)
-        mask_assets = miku_mask.entries(own, game, miku_song, log)
+        own.update(miku_mask.hub_entry(game))
+        mask_assets, samples = miku_mask.entries(own, miku_mask.song_samples(own, miku_song, log), game, add_materials, log)
+        reg.update(samples)
+    # more country flags, after the game's stickers (tools/extra_flags.py)
+    flag_assets = {extra_flags.PACKAGE: extra_flags.apply({p: e[2] for p, e in own.items()}, reg, add_materials, log=log)}
     if skin_art:
         skin_portraits.apply(reg, skin_art, log)     # the new skins' portraits (tools/skin_portraits.py)
     made = [p for p, d in reg.items() if d[:4] == b'ZGI' and own.get(p, (0, 0, b''))[2] != d]
@@ -359,8 +376,8 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
                 operations.append({**op, 'payload': p, 'patched_sha256': h})
             elif op['kind'] == 'archive_asset' and pkg is base:
                 asset = op['asset']
-                if asset == rr.SYSTEM:
-                    data = reg[rr.SYSTEM]          # the registration's, now with the racers
+                if asset in (rr.SYSTEM, extra_flags.ICONS):
+                    data = reg[asset]              # the registration's, now with the racers and the flags
                 elif rr.LANGUAGE.match(asset):
                     continue                        # texts: every language of the edition below
                 else:
@@ -373,13 +390,9 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
                                    'original_sha256': sha(original), 'payload': p, 'patched_sha256': h})
             else:
                 raise ValueError(f'{pkg.manifest["id"]}: operation {op["kind"]} not supported here')
-    if any(op['kind'] == 'archive_asset' and rr.LANGUAGE.match(op['asset']) for op in base.manifest['operations']):
-        for lang in languages:
-            path = LNG.format(lang)
-            archive, index, original = own[path]
-            p, h = payload(reg[path])
-            operations.append({'kind': 'archive_asset', 'archive': archive, 'asset': path, 'index': index,
-                               'original_sha256': sha(original), 'payload': p, 'patched_sha256': h})
+    # The texts are only in the registration (its update archive, loaded last, holds every language's whole file):
+    # the game's own .lng entries stay the game's, so players' localized_strings over them still apply
+    # (scripts/mod_overlays.py: later_texts puts them in the registration's copy too).
     if gp_video:
         # the Grand Prix's video, a new file (Bink; the game plays a Bink 1 file under a .bk2 name)
         target = f'archives/{gp_menu.VIDEO}.bk2'
@@ -388,7 +401,7 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
         operations.append({'kind': 'game_file', 'target': target, 'original_sha256': None, 'payload': p,
                            'patched_sha256': h})
         log(f'{target}: {Path(gp_video).name}, {len(data)} bytes')
-    for asset, data in [*season_assets.items(), *mask_assets.items()]:
+    for asset, data in [*season_assets.items(), *mask_assets.items(), *flag_assets.items()]:
         archive, index, original = own[asset]
         p, h = payload(data)
         operations.append({'kind': 'archive_asset', 'archive': archive, 'asset': asset, 'index': index,
@@ -396,6 +409,7 @@ def build(base_zip, racer_zips, game, ident, version, out, log=print, season=Non
     p, h = payload(update_data)
     operations.append({'kind': 'game_file', 'target': base_op['target'], 'original_sha256': None, 'payload': p,
                        'patched_sha256': h})
+    game_texts_kept(operations)
     authors = ', '.join(dict.fromkeys(pkg.manifest['author'] for pkg in [base, *racers]))
     manifest = {
         'schemaVersion': 2, 'id': ident, 'name': 'OCTR content', 'version': version, 'author': authors,

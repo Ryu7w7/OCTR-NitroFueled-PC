@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 import mods
 import mod_format as fmt
 from mod_library import folder as package_folder,entries as zip_entries
-from mod_components import sha,sha_bytes,under,regular_tree,snapshot,read_ini,save_json
+from mod_components import kept_sha as sha,sha_bytes,under,regular_tree,snapshot,read_ini,save_json,long_path,plain_path
 
 def engine(root):
     """The game executable: bin/sacredfire.exe on Windows; on Linux bin/sacredfire in a packaged
@@ -178,11 +178,14 @@ def prepare(root,state,game,mod_root,selection,base_config,environment,log=print
         'base_patches':{p.name:sha(p) for p in (root/'patches').glob('*.xml')}}
     key=sha_bytes(json.dumps(identity,sort_keys=True).encode())[:24]
     # New namespace: old full-game profiles must never be reused by this loader.
-    cache=state/'extensions/overlays'/key;ready=cache/'ready.json'
+    # The extended form (mod_components.long_path): a folder deep in the player's disk and a mod's long
+    # file names pass Windows' 259 characters, and the launch then left the packages out. The engine
+    # is told the usual form (plain_path) of the files it opens.
+    cache=long_path(state)/'extensions/overlays'/key;ready=cache/'ready.json'
     if ready.exists():
         r=json.loads(ready.read_text())
         if r['identity']!=identity or r['files']!=overlay_files(cache):
-            raise ValueError('Prepared files changed; preserved for inspection: '+str(cache))
+            raise ValueError('Prepared files changed; preserved for inspection: '+str(plain_path(cache)))
     else:
         cache.parent.mkdir(parents=True,exist_ok=True)
         staging=Path(tempfile.mkdtemp(prefix='building-',dir=cache.parent))
@@ -230,7 +233,7 @@ def prepare(root,state,game,mod_root,selection,base_config,environment,log=print
                 'files':overlay_files(staging)})
             publish_profile(staging,cache,log)
         except BaseException:
-            log('Incomplete preparation preserved at '+str(staging));raise
+            log('Incomplete preparation preserved at '+str(plain_path(staging)));raise
     from cache_cleanup import prune
     prune(cache, 'ready.json', r'[0-9a-f]{24}', log)
     # Full PAKs/loose files are read directly from mod storage by the engine.
@@ -239,7 +242,8 @@ def prepare(root,state,game,mod_root,selection,base_config,environment,log=print
     replacements.extend((p.relative_to(cache/'files'),p) for p in regular_tree(cache/'files'))
     from mod_overlays import file_map
     file_map(game,cache/'file-map.bin',cache/'directories',replacements)
-    return {'profile':cache,'game':game,'archive_plan':cache/'archive-plan.json','file_map':cache/'file-map.bin','file_dirs':cache/'directories','settings':effective,'environment':overrides,'operations':operations,
+    return {'profile':plain_path(cache),'game':game,'archive_plan':plain_path(cache/'archive-plan.json'),'file_map':plain_path(cache/'file-map.bin'),
+            'file_dirs':plain_path(cache/'directories'),'settings':effective,'environment':overrides,'operations':operations,
             'engine':runtime,'packages':names,'variants':chosen_variants,
             'selection_settings':base,'automatic_settings':automatic_settings,
             'has_shaders':any(op['kind'].startswith('shader_') for op,_ in operations)}

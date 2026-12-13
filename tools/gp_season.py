@@ -21,6 +21,8 @@ The season is tools/gp_season.json:
                    quick   one list of names per day, in turn; quick_coins: what each gives
     challenge_points  Nitro points for each coin of a challenge's reward (the server's data/ctr-gp-season.json has the
                same): every challenge's reward, the game's too, is shown as these Nitro points
+    nitro_bonus {percent: [names]}: the "+X%" Nitro points bonus of the season's items, shown on them in the
+               customization screens and the Pit Stop (the server's data/ctr-gp-season.json gives it in races)
 
 How the game reads it (USA/EU 1.21):
   - the gauge's slot i is the achievement progression_<i+1> (kind 7) of looseData/AchievementEngineData.igz;
@@ -33,8 +35,11 @@ How the game reads it (USA/EU 1.21):
   - an item is a marketplace item by being in CMarketplaceData's item list (+0x58): its id is 100 + its place
     there, the id the server's inventory uses; it is locked until owned when its _unlockableData (+0x30) is a
     COctanePitStopUnlockable (_isGrandPrixReward +0x1a: the Grand Prix lock text).
-  - "Unlock Everything" (patches/CrashTeamRacingUnlockAll*.xml) leaves an item locked when its unlockable has SEASON_ITEM
-    (+0x1b) set. That byte is the game's _isLeaderboardReward ("reach the top 5% of a Grand Prix leaderboard" as the
+  - an item's "+X%" is the percent (+0xc) of the CGrandPrixCustomizationsNPMultiplier whose item list (+0x10) has it,
+    in CSystemData's _npRewardMultipliers (+0x228): the game's own has one, 10% for no item.
+  - "Unlock Everything" (patches/CrashTeamRacingUnlockAll*.xml) leaves an item locked when its unlockable has both GP_REWARD
+    (+0x1a) and SEASON_ITEM (+0x1b) set: no item of the game has both (its Champion Kart decals, GP1..8_Decal_CPN, have
+    +0x1b only, and open). SEASON_ITEM is the game's _isLeaderboardReward ("reach the top 5% of a Grand Prix leaderboard" as the
     lock's text, unless _isGrandPrixReward is set too): so only the Grand Prix's items have it, not the Pit Stop's
     (12/10: they showed the 5% text). The Pit Stop's items open with Unlock Everything, as the game's own do.
 New items, products and names are added at the end of their lists: no id of the game's own items changes.
@@ -54,6 +59,8 @@ ACHIEVEMENTS = 'looseData/AchievementEngineData.igz'
 GP_CONFIG = 'loosedata/AchievementGrandPrixConfig.igz'
 FIRST_ITEM_ID = 100
 UNLOCKABLE, GP_REWARD, SEASON_ITEM = 0x30, 0x1a, 0x1b
+MULTIPLIERS, PERCENT, MULTIPLIER_ITEMS = 0x228, 0xc, 0x10
+LIST_MEMORY = 0x0110000000000000  # a list's memory flags when it has data (0x0010... when empty)
 ITEMS, PRODUCTS = 0x58, 0x68
 PRODUCT_NAME = 'MarketplaceProducts_{}'
 NITRO_POINTS = 0x30
@@ -80,6 +87,11 @@ def load(path=SEASON):
     names = items(season)
     if len(names) != len(set(names)):
         raise ValueError('an item is in two places')
+    bonus = [n for group in season.get('nitro_bonus', {}).values() for n in group]
+    if len(bonus) != len(set(bonus)) or not set(bonus) <= set(names):
+        raise ValueError('a Nitro bonus item is twice or not of the season')
+    if not all(0 < int(p) <= 100 for p in season.get('nitro_bonus', {})):
+        raise ValueError('a Nitro bonus is 1..100%')
     return season
 
 
@@ -129,8 +141,41 @@ def lock(system, season, log=print):
                 raise ValueError(f'{name}: has no unlock rule')
             f.sites['ROFS'].remove(obj + UNLOCKABLE)
             f.set_u64(obj + UNLOCKABLE, 0)
-    log(f'{SYSTEM}: {len(items(season))} items locked until owned, {len(season["open"])} open to all')
+    nitro_bonus(f, season)
+    log(f'{SYSTEM}: {len(items(season))} items locked until owned, {len(season["open"])} open to all, '
+        f'{sum(map(len, season.get("nitro_bonus", {}).values()))} with a Nitro bonus')
     return f.build()
+
+
+def nitro_bonus(f, season):
+    """one multiplier per percent of the season's nitro_bonus, added to CSystemData's list (the game's stays)"""
+    lst = f.ref(f.find('CSystemData') + MULTIPLIERS)
+    template = f.ref(f.ref(lst + 0x20))
+    added = []
+    for percent, names in season.get('nitro_bonus', {}).items():
+        multiplier = copier(f).object(template)
+        f.set_u32(multiplier + PERCENT, int(percent))
+        set_handles(f, f.ref(multiplier + MULTIPLIER_ITEMS),
+                    [f.handle_of(n, 'SystemData', True) for n in names])
+        added.append(multiplier)
+    if added:
+        f.grow(lst, added)
+
+
+def set_handles(f, lst, handles):
+    """an empty handle list given its handles (u32, 8 bytes each), in a new block at the end"""
+    if f.u32(lst + 0xC):
+        raise ValueError('the list is not empty')
+    if lst + 0x18 in f.sites['RPID']:
+        f.sites['RPID'].remove(lst + 0x18)  # an empty list's memory reference: only its size and flags
+    at = f.append(b''.join(struct.pack('<II', h, 0) for h in handles))
+    for i in range(len(handles)):
+        f.add_site('RHND', at + 8 * i)
+    f.set_u32(lst + 0xC, len(handles))
+    f.set_u32(lst + 0x10, len(handles))
+    f.set_u64(lst + 0x18, LIST_MEMORY | 8 * len(handles))
+    f.set_u64(lst + 0x20, at)
+    f.add_site('ROFS', lst + 0x20)
 
 
 def grow_handles(f, lst, handles):
@@ -218,6 +263,28 @@ def server_slots(season, ids):
     """the item ids of each slot, for the server's data/ctr-gp-season.json"""
     return [[ids[n] for n in (*slot, *extra, *season['late'].get(str(i), []))]
             for i, (slot, extra) in enumerate(zip(season['slots'], season['extras']), 1)]
+
+
+# the race event's value (an FNV-1a hash of the object's +0x10 name) that each kind of item is in
+BONUS_FIELDS = {'CDriverSkinData': 'Skin', 'CRacerKartData': 'Kart', 'CKartCustomizationColorScheme': 'Color',
+                'CKartCustomizationItem': 'Wheels', 'CKartCustomizationDecal': 'Decal',
+                'CKartCustomizationSticker': 'Sticker'}
+
+
+def server_nitro_bonus(system, season, ids):
+    """[{field, name, item, percent}] of the season's nitro_bonus, for the server's data/ctr-gp-season.json"""
+    f = File(system)
+    found = []
+    for percent, names in season.get('nitro_bonus', {}).items():
+        for n in names:
+            obj = named(f, n)[0]
+            kind = f.typed[obj]
+            field = BONUS_FIELDS.get(kind)
+            if not field:
+                raise ValueError(f'{n}: a {kind} has no Nitro bonus')
+            name = next(f.strings[f.u64(s)] for tag, s in f.sites_in(obj + 0x10, 8) if tag == 'RSTT')
+            found.append({'field': field, 'name': name, 'item': ids[n], 'percent': int(percent)})
+    return found
 
 
 def challenges(season):

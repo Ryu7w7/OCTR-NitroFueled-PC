@@ -6,8 +6,9 @@
      unlock conditions) with "test rsp, rsp" and a NOP of the same length, so every check sees the
      flag set; all 24 checked against the 1.21 eboot.
      Change from the published file: isEnabled="false", so the patch stays off until chosen.
-     The last 12 (COctanePitStopUnlockable: items bought or won) are "cmp byte [r14+0x1b], 1" instead, r14 the
-     item's unlockable: everything is unlocked but the Grand Prix season's items (tools/gp_season.py marks them). -->
+     The last 12 (COctanePitStopUnlockable: items bought or won) are "cmp word [r14+0x1a], 0x0101" instead, r14
+     the item's unlockable: everything is unlocked but the Grand Prix season's items, the only ones with both
+     +0x1a and +0x1b set (tools/gp_season.py marks them; the game's own Champion Kart decals have +0x1b only). -->
 <Patch>
     <TitleID>
         <ID>CUSA13795</ID>
@@ -26,18 +27,18 @@
             <Line Type="bytes" Address="0x013A3042" Value="4885E40F1F4000"/>
             <Line Type="bytes" Address="0x013A3118" Value="4885E40F1F4000"/>
             <Line Type="bytes" Address="0x013A3309" Value="4885E40F1F4000"/>
-            <Line Type="bytes" Address="0x013A39DE" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A3A40" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A3C5A" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A3CBD" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A3EDA" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A3F34" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A414A" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A41A4" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A43CA" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A4424" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A465D" Value="41807E1B016690"/>
-            <Line Type="bytes" Address="0x013A46FD" Value="41807E1B016690"/>
+            <Line Type="bytes" Address="0x013A39DE" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A3A40" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A3C5A" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A3CBD" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A3EDA" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A3F34" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A414A" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A41A4" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A43CA" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A4424" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A465D" Value="6641817E1A0101"/>
+            <Line Type="bytes" Address="0x013A46FD" Value="6641817E1A0101"/>
         </PatchList>
     </Metadata>
 </Patch>

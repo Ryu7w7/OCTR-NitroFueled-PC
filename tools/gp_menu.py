@@ -20,6 +20,9 @@ the tab's own name, in each language.
     pictures (NITRO_ICONS) show a Wumpa coin there. gp_season.py makes the rewards Nitro points;
   - the reward's text, "%d Nitro Points" (1.21: "%d Wumpa Coins"), in each language (SYSTEM_TEXTS, NITROS_TEXT).
 
+1.21 also cut what the results screen of a solo race did when the popup of the rewards reached was closed (RESULTS,
+in update2.pak): "continue" turned the controls off, showed the popup, and nothing turned them on again.
+
 The Championship Leaderboard's page shows its reward (GrandPrixSystemData): the season's champion item, its name and
 picture (CHAMPION_PICTURE, 668x428) instead of the Champion Kart's. The event challenges' group shows EVENT_PICTURE.
 
@@ -61,7 +64,8 @@ NITRO_ICONS = ('ui/materialInstances/juice_Octane_GrandPrix_ChallengeList_materi
                'ui/materialInstances/juice_Octane_GrandPrix_Vignette_materials.igz')
 NITRO_CAN = 'textures/GuiStandard_diffuse,textures@!ui!Octane!GPrix!octane_grandprix_boostcan_full_small`tga,101.igz'
 COIN = b'octane_ui_ico_wumpa_coin`tga'
-FROM_FIRST_SEASON = (SCRIPT, GAUGE, PAGE, MAIN_MENU) + NITRO_ICONS + (NITRO_CAN,)   # also read from update.pak
+RESULTS = 'vsc/UI/Octane_AAR_GrandPrixReport/Octane_AAR_GrandPrixReport_Root.igz'
+FROM_FIRST_SEASON = (SCRIPT, GAUGE, PAGE, MAIN_MENU, RESULTS) + NITRO_ICONS + (NITRO_CAN,)   # also read from update.pak
 SCRIPT_FIELDS = 'Scripts_Graph_Octane_GrandPrix_Root'
 GAUGE_BEHAVIOR = 'GPNitroBar_asset_root_GuiBehaviorGrandPrixNitroBar'
 OLD_VIDEO, VIDEO = 'V230_Chick_Stew_JulyGP', 'CTRTV_OCTR_GP'   # archives/<VIDEO>.bk2
@@ -417,6 +421,39 @@ def main_menu(data, first):
     return f.build()
 
 
+def results(data, first):
+    """1.21's results screen script with the first season's handler of the popup of rewards closed: the rewards are
+    seen, and the controls on again, so "continue" goes on this time. Not in an online race: its own clock ends the
+    screen there."""
+    f, old = File(data), File(first)
+    before = len(f.data), Counter(f.ref(at) for at in f.sites['ROFS'])
+    closed = 'MessageListener_On_Gui_Event_Progression_Reward_Closed_id_8m43g9bx'
+    seen, controls = 'Set_Nitro_Points_Rewards_Viewed_id_eyfcgisg', 'GUI_Controls_id_zg6rd31o'
+    if 'igGuiVscEventDelegator__id_6ne4goky' in {n for n, _o in f.roots()[2]} or \
+            f.handle(f.u32(one(f, 'Network_id_lp2y7cg4') + 0x38))[0] != 'CNetworkNodes::isInNetworkGame2_VSC':
+        raise ValueError('the results screen is not as in 1.21')
+    copier = ScriptCopier(old, f)
+    # a copy of 1.21's "in an online race?" node, which goes on only when it is not
+    ways = Copier(f, f)
+    ask = one(f, 'Network_id_lp2y7cg4')
+    ways.existing = {n: o for n, o in ways.existing.items() if o not in (ask, f.ref(ask + 0x30))}
+    _yes, no = f.items(f.ref(ask + 0x30))
+    ways.copies[no] = copier.object(one(old, controls))
+    # the first season's tests of its own fields are left out
+    copier.copies[one(old, 'Test_Bool_id_va5zj8d1')] = ways.object(ask)
+    copier.copies[one(old, 'Test_Bool_id_25coivmm')] = copier.object(one(old, seen))
+    delegator = copier.object(one(old, 'igGuiVscEventDelegator__id_6ne4goky'))
+    if one(old, closed) not in copier.copies:
+        raise ValueError('the results screen is not the first season\'s')
+    lst = one(f, 'Octane_AAR_GrandPrixReport_Root__delegators')
+    was, length = f.ref(lst + 0x20), f.u32(lst + 0xC) * 8
+    f.grow(lst, [delegator])
+    for tag, site in list(f.sites_in(was, length)):
+        f.sites[tag].remove(site)
+    references(f, *before)
+    return f.build()
+
+
 def legend_button(f, legend, text):
     """after the node legend, the CTR TV button in the legend too (text: a node that gets a global text)"""
     def clone(source, size=None):
@@ -621,6 +658,7 @@ def entries(own, first, languages, season, log=print):
                          (SCRIPT, lambda d: script(first[SCRIPT.lower()], season['video_id'])),
                          (MAIN_MENU, lambda d: graphics_tab.OPTIONAL[MAIN_MENU.lower()](
                              main_menu(d, first[MAIN_MENU.lower()]))),
+                         (RESULTS, lambda d: results(d, first[RESULTS.lower()])),
                          (SYSTEM_DATA, lambda d: system_data(d, season['champion'])),
                          (REWARD_PICTURE, lambda d: with_picture(d, CHAMPION_PICTURE)),
                          (EVENT_PICTURE_FILE, lambda d: with_picture(d, EVENT_PICTURE))):

@@ -181,14 +181,26 @@ def render_patches(settings):
 # EOctaneHiddenObjectGameplayModes: eOOGM_None 0, eOOGM_SpookyGhost 1, eOOGM_GoldenWumpa 2 (the
 # game itself swaps golden Wumpa for ghosts on Twilight Tour). BB_THEME (run.py: the season the
 # online server announces) or bbport.ini theme= picks it.
-THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':0}  # christmas: the title screen's (season_art.py)
+# christmas: golden Wumpa (v0.9.9) besides the title screen's (season_art.py)
+THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':2}
 THEME_SIGNATURE='49 8b 87 30 01 00 00 4c 89 ef 8b 70 18 e8'
+
+
+def season_event(settings, env=None):
+    """(theme, hidden-object mode: 0 none, 1 Spooky ghosts, 2 golden Wumpa) for this launch."""
+    env=os.environ if env is None else env
+    theme=(env.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
+    value=THEME_VALUES.get(theme,0)
+    # The server may name the event apart from the theme (run.py, /ryunet/theme hidden_objects: 0, 1 or 2).
+    chosen=env.get('BB_HIDDEN_OBJECTS','').strip()
+    if chosen in ('0','1','2'):
+        value=int(chosen)
+    return theme,value
 
 
 def theme_patches(settings):
     """The built-in patch element for the season event (none for the normal season)."""
-    theme=(os.environ.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
-    value=THEME_VALUES.get(theme,0)
+    theme,value=season_event(settings)
     if not value:
         return []
     meta=ET.Element('Metadata',Name=f'Season event {theme}',AppVer=APP_VERSION,AppElf='eboot.bin')
@@ -219,27 +231,6 @@ def end_race_patches():
     ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x01d6b610',
                   Value='4b8bbcfe60020000c745cc'+value,Signature=END_RACE_SIGNATURE,SignatureOffset='0x0')
     return [(f'end_race/{seconds:g}',None,meta)]
-
-
-# The invincibility mask of a FullyMixed racer (King Chicken, Iron Checkpoint Crate...): the racer's
-# faction (eboot.elf 0xfe5790, EU 0x10 lower) draws one of five from a table in the read-only data:
-# Aku Aku, Uka Uka, Velo, Sparx, Apo Apo. The port's content gives Apo Apo to Miku (tools/miku_mask.py:
-# Aku Aku's look with her song), so a fifth of those racers' masks played her music (12/12); Aku Aku
-# takes Apo Apo's place in the draw.
-MASK_TABLE={'CUSA13795':'0x0219da20','CUSA14876':'0x0219d9e0'}
-MASK_DRAW='01000000020000000300000005000000'
-MASK_ORIGINAL_SHA='8f0a4d3e6c46d5c9c13221c8d48e97537bf2daf5f55e742c3ab4ba276e52c18e'   # 1, 2, 3, 5, 6
-
-
-def mask_patches(title_id=TITLE_ID):
-    """The built-in patch element that keeps Apo Apo (Miku's mask) out of the FullyMixed draw."""
-    address=MASK_TABLE.get(title_id)
-    if address is None:
-        return []
-    meta=ET.Element('Metadata',Name='FullyMixed mask draw',AppVer=APP_VERSION,AppElf='eboot.bin')
-    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address=address,
-                  Value=MASK_DRAW+'01000000',ExpectedSHA256=MASK_ORIGINAL_SHA)
-    return [('mask/fully_mixed',None,meta)]
 
 
 def read_settings(path):
@@ -707,7 +698,7 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches()+mask_patches(a.title_id),
+                            +theme_patches(settings)+end_race_patches(),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

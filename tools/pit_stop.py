@@ -59,9 +59,10 @@ def icon_name(index):
 
 def decode(blob):
     """(width, height, RGBA top row first) of a BC3 or BC1 texture"""
-    w, h, at, size, _levels = season_art.image(blob)
+    w, h, at, size, levels = season_art.image(blob)
     across, down = season_art.block_grid(w, h)
-    bc1 = size * 2 == across * down * 16
+    grids = [season_art.block_grid(max(1, w >> i), max(1, h >> i)) for i in range(levels)]
+    bc1 = size == sum(a * b for a, b in grids) * 8
     data = blob[at:at + size]
     bs = 8 if bc1 else 16
     out = bytearray(w * h * 4)

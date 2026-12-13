@@ -374,5 +374,67 @@
    "price": 2500,
    "icon": "christmas_black_nebula_wheel"
   }
- ]
+ ],
+ "nitro_bonus": {
+  "25": [
+   "GX8_Skin_LZ_P1",
+   "GY5_Skin_IBA_P1",
+   "GX5_Skin_AM_P1",
+   "Skin_Megumi_S97Christmas_02",
+   "Skin_Coco_Titan",
+   "Skin_Cortex_Angel",
+   "Skin_Megumi_S97Christmas_03",
+   "Skin_Megumi_S97Christmas_04",
+   "Skin_Megumi_S97Christmas_01",
+   "Skin_PapuPapu_Sumo",
+   "Skin_Miku_Diva",
+   "Skin_HereIAm_HereIAmChristmasPresent",
+   "Skin_Miku_Christmas"
+  ],
+  "20": [
+   "SystemData_availableKarts_Revenant"
+  ],
+  "5": [
+   "SilverRimeWhite",
+   "BlueNebulaPaint",
+   "OrangeNebulaPaint",
+   "RedNebulaPaint",
+   "ShavedIceWhite",
+   "BlueNebulaWheels",
+   "OrangeNebulaWheels",
+   "RedNebulaWheels",
+   "SilverRimeBlue",
+   "ShavedIceBlue",
+   "SilverRimeAqua",
+   "ShavedIceAqua",
+   "SilverRimeGreen",
+   "ShavedIceGreen",
+   "SilverRimeYellow",
+   "ShavedIceYellow",
+   "SilverRimeOrange",
+   "ShavedIceOrange",
+   "SilverRimeRed",
+   "ShavedIceRed",
+   "SilverRimePink",
+   "ShavedIcePink",
+   "SilverRimePurple",
+   "ShavedIcePurple",
+   "SilverRimeBlack",
+   "ShavedIceBlack",
+   "AquaNebulaPaint",
+   "AquaNebulaWheels",
+   "GreenNebulaPaint",
+   "GreenNebulaWheels",
+   "YellowNebulaPaint",
+   "YellowNebulaWheels",
+   "PinkNebulaPaint",
+   "PinkNebulaWheels",
+   "PurpleNebulaPaint",
+   "PurpleNebulaWheels",
+   "WhiteNebulaPaint",
+   "WhiteNebulaWheels",
+   "BlackNebulaPaint",
+   "BlackNebulaWheels"
+  ]
+ }
 }

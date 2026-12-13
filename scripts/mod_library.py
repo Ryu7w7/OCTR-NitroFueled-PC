@@ -6,11 +6,11 @@ import time
 import hashlib,json,os,re,shutil,stat,struct,tempfile,uuid,zipfile
 import xml.etree.ElementTree as ET
 import mod_format as fmt
-from mod_components import save_json,sha,under,regular_tree,copy_tree,long_path,plain_path
+from mod_components import save_json,kept_sha as sha,under,regular_tree,copy_tree,long_path,plain_path,kept_digests,save_digests
 
 FILENAME='OCTR-Mod-Library.xml'
 PREFIX=FILENAME+'/Mod: '
-MAX_EXPANDED=12*1024**3
+MAX_FILE=16*1024**3
 
 def storage(root):return long_path(Path(root).parent/'mod-state')  # extended form: deep package paths
 def read(root):
@@ -78,7 +78,7 @@ def unpack_legacy(package,dest):
             if stat.S_ISLNK(mode) or (stat.S_IFMT(mode) and not (stat.S_ISREG(mode) or stat.S_ISDIR(mode))):raise ValueError('ZIP links/special files unsupported')
             if info.flag_bits&1:raise ValueError('Encrypted ZIP unsupported')
             total+=info.file_size
-            if total>MAX_EXPANDED:raise ValueError('ZIP exceeds expanded size limit')
+            if total>fmt.MAX_EXPANDED:raise ValueError('ZIP exceeds expanded size limit')
             if info.is_dir():continue
             if Path(name).suffix.lower() not in ('.pak','.txt','.md','.png','.jpg','.jpeg'):
                 raise ValueError('Non-asset ZIP needs mod.json: '+name)
@@ -149,12 +149,13 @@ def scan(root,patchdir,builtin=()):
     saved_options=load_options(storage(Path(root))/'options.json')
     root=Path(root);root.mkdir(parents=True,exist_ok=True);patchdir=Path(patchdir)
     cache=storage(root)/'packages';cache.mkdir(parents=True,exist_ok=True)
+    kept_digests(storage(root)/'digests.json')
     found={};messages=sync_xml(root,patchdir);candidates={}
     for source in [*builtin,*sorted(root.iterdir(),key=lambda p:p.name.casefold())]:
         if not source.is_dir() and source.suffix.lower() not in ('.zip','.pak'):continue
         try:
             if source.is_symlink() or (hasattr(source,'is_junction') and source.is_junction()):raise ValueError('Linked mod inputs unsupported')
-            if source.is_file() and source.stat().st_size>4*1024**3:raise ValueError('Mod exceeds4GB')
+            if source.is_file() and source.stat().st_size>MAX_FILE:raise ValueError('Mod exceeds 16 GB')
             if source.is_dir():
                 raw=list(regular_tree(source));digest=hashlib.sha256(json.dumps([[p.relative_to(source).as_posix(),sha(p)] for p in sorted(raw)]).encode()).hexdigest()
                 manifest=fmt.validate_folder(source) if (source/'mod.json').exists() else None
@@ -211,6 +212,7 @@ def scan(root,patchdir,builtin=()):
         if len(items)>1:
             item['version_notice']='Using '+item['version']+'. Other copies retained: '+', '.join(i['source']+' ('+i['version']+')' for i in items if i is not item)
         found[ident]=item
+    save_digests()
     result={'entries':found,'messages':messages};save_json(storage(root)/'library.json',result)
     # Display-only catalog: native UI records only the first TitleID and would
     # hide a multi-ID catalog on the other edition. Executable XML is checked separately.

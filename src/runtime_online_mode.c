@@ -6114,9 +6114,9 @@ static void ABI receive_map_choices(void *self, void *event) {
  * for the draw, then image+0xebee30 picks one by weight; the list's count +0xc, its items +0x20, each a
  * COnlinePlaylistMapData: its name, an igString, at +0x10, its _weight, an int, at +0x18). The port's new tracks
  * are in the playlist at three times a track's weight (scripts/online_playlist.py; BB_RANKED_ONLY_TRACKS from
- * run.py names them), but only a Ranked room draws them: Ranked needs the latest version, a public room may have
- * an older client without them. This replaces the game's pick, which also could return an entry of weight 0 (its
- * draw went to sum + 1, and the first entry the remainder reached was taken, whatever its weight). */
+ * run.py names them when BB_TRACKS_ONLINE=0; empty since v0.9.9), and then only a Ranked room draws them.
+ * This replaces the game's pick, which also could return an entry of weight 0 (its draw went to sum + 1, and
+ * the first entry the remainder reached was taken, whatever its weight). */
 static char ranked_only_tracks[512];
 static int ranked_only_loaded;
 static int ranked_only_track(const char *name) {

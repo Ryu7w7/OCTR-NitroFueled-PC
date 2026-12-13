@@ -593,10 +593,11 @@ def with_statistics(zoneinfo, ids):
     return bytes(out)
 
 
-def own_files(game, m, reg, folder=None):
+def own_files(game, m, reg, folder=None, pictures=True):
     """own_texts_and_files(), and the zone info pointed at the track's own preview movie when track.json
-    has one ("preview") and at its own leaderboards (STATISTICS)."""
-    files, texts = own_texts_and_files(game, m, reg, folder)
+    has one ("preview") and at its own leaderboards (STATISTICS). pictures=False: without its icon and
+    background, which take seconds to compress, for who only wants the rest."""
+    files, texts = own_texts_and_files(game, m, reg, folder, pictures)
     zinfo = zone_info_path(m)
     if movie_name(m) and zinfo in files:
         full, logical, data = files[zinfo]
@@ -607,7 +608,7 @@ def own_files(game, m, reg, folder=None):
     return files, texts
 
 
-def own_texts_and_files(game, m, reg, folder=None):
+def own_texts_and_files(game, m, reg, folder=None, pictures=True):
     """({logical (lower case): (full, logical, bytes)}, [('lang_file', path)]): the files track.json
     lists, from its registration, and its name: the source track's texts (every language of the
     player's edition: USA en fr mx pt, EU en fr de it es ar...) renamed, its zone info pointed at them."""
@@ -627,11 +628,11 @@ def own_texts_and_files(game, m, reg, folder=None):
                 files[dep] = reg[dep]
                 todo.append(dep)
     texts = []
-    if m.get('icon'):
+    if pictures and m.get('icon'):
         if folder is None:
             raise ValueError(f'{m["id"]}: its icon needs its folder')
         files, texts = with_icon(files, m, folder)
-    if m.get('background'):
+    if pictures and m.get('background'):
         if folder is None:
             raise ValueError(f'{m["id"]}: its background needs its folder')
         files = with_background(files, m, folder, game)
@@ -775,7 +776,7 @@ def prepare(game, out, config, env, base):
     wide, avoid = game_wide_files(game, own_archives, Path(out) / 'tracks' / 'game-wide.json') if found else (set(), set())
     for folder, m in found:
         reg = archive_entries(folder / m['registration'])
-        files, _texts = own_files(game, m, reg, folder)
+        files, _texts = own_files(game, m, reg, folder, pictures=False)   # only its zone info is used here
         zinfo = files.get(zone_info_path(m))
         # track.json "level_files": the registration's copies of files of the level archive, which replace
         # them there (12/12: Baku's race intro showed Gingerbread Joyride's icon, named by a material only

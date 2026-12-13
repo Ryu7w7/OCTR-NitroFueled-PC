@@ -50,6 +50,7 @@ import archive_patch  # noqa: E402  (scripts/)
 import button_prompts  # noqa: E402
 import season_art  # noqa: E402
 import signed_in_name  # noqa: E402
+import golden_odds  # noqa: E402
 import ctr_tv_logo  # noqa: E402
 import tacho_pack  # noqa: E402
 import track_names  # noqa: E402
@@ -857,6 +858,14 @@ def setup_online(env, config, data):
         env['BB_THEME'] = theme
         if theme != 'default':
             say(f'Season theme from the server: {theme}')
+    # The season event apart from the theme (scripts/patches.py: 0 none, 1 Spooky ghosts, 2 golden Wumpa).
+    hidden = announced.get('hidden_objects')
+    if not env.get('BB_HIDDEN_OBJECTS') and isinstance(hidden, int) and not isinstance(hidden, bool) and 0 <= hidden <= 2:
+        env['BB_HIDDEN_OBJECTS'] = str(hidden)
+    odds = announced.get('golden_odds')
+    if not env.get('BB_GOLDEN_ODDS') and isinstance(odds, list) and len(odds) == 3 and \
+            all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in odds):
+        env['BB_GOLDEN_ODDS'] = ','.join(str(float(v)) for v in odds)
     end_race = announced.get('end_race_timeout')
     if not env.get('BB_END_RACE_TIMEOUT') and isinstance(end_race, (int, float)) and 10 <= end_race <= 120:
         env['BB_END_RACE_TIMEOUT'] = str(end_race)
@@ -1294,10 +1303,10 @@ def launch(args, restarted=False):
         # always: public rooms draw from the same pool for everyone. The game reads it through an
         # archive patch; the archives stay as they are. When it cannot be built, the game's own.
         env.pop('BB_ARCHIVE_PATCHES', None)
-        # The port's new tracks are in it for Ranked rooms only (the game's map draw skips them elsewhere,
-        # src/runtime_online_mode.c vote_pick_map): Ranked needs the latest version, a public room may not.
+        # The port's new tracks are drawn in every room since v0.9.9 (v0.9.8, the server's minimum, has them).
+        # BB_TRACKS_ONLINE=0 brings back Ranked only (src/runtime_online_mode.c vote_pick_map skips them elsewhere).
         try:
-            ranked_only = [] if os.environ.get('BB_TRACKS_ONLINE') == '1' else \
+            ranked_only = [] if os.environ.get('BB_TRACKS_ONLINE', '1') != '0' else \
                 sorted({track_content.zone(m) for _folder, m in track_content.packages()})
         except (OSError, ValueError, KeyError):
             ranked_only = []
@@ -1325,6 +1334,11 @@ def launch(args, restarted=False):
             base_patches.update(startup_call('signed_in_name.prepare', signed_in_name.prepare, game, out, config, env, base_patches))
         except (OSError, ValueError) as error:
             say(f'Nickname in the menus: {error}; not shown')
+        # The golden Wumpa season event: how often it comes out in a race (scripts/golden_odds.py), by archive patch.
+        try:
+            base_patches.update(startup_call('golden_odds.prepare', golden_odds.prepare, game, out, config, env, base_patches))
+        except (OSError, ValueError, KeyError) as error:
+            say(f"Golden Wumpa: {error}; the game's own odds")
         # The port's own CTR TV logo (bbport.ini ctr_tv_logo, scripts/ctr_tv_logo.py), by archive patch.
         try:
             base_patches.update(startup_call('ctr_tv_logo.prepare', ctr_tv_logo.prepare, game, out, config, env, base_patches))

@@ -3,7 +3,7 @@ from pathlib import Path
 import atexit,json,os,shutil,sys,uuid,subprocess
 from functools import lru_cache
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from mod_components import copy_tree,save_json,apply_shader,under
+from mod_components import copy_tree,save_json,save_digests,apply_shader,under
 from mod_library import scan,PREFIX
 from mod_session import launch_lock,adopt_mod_profile
 ACTIVE=None
@@ -174,6 +174,7 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
         shutil.copy2(config,state/'bbport.ini')
         prefs=state/'selection.json';save_json(prefs,{'disabled':[n for n in catalog['entries'] if n not in names]})
         plan=nx.prepare(port,state,game,root,prefs,state/'bbport.ini',environment,log=log)
+        save_digests()
         import struct
         file_count,=struct.unpack_from('<I',plan['file_map'].read_bytes(),8)
         if file_count and engine_features(nx.engine(port),plan['engine']).get('file_overlays')!=1:

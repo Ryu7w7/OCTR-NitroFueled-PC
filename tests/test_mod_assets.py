@@ -38,6 +38,11 @@ class AssetTests(unittest.TestCase):
         with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:z.writestr('update3.pak',pak())
         ident=next(iter(self.scan()['entries']));self.enable(ident)
         view,_=self.prepare();self.assertEqual(self.read_game('archives/update3.pak'),pak())
+    def test_size_limit_names_the_mod(self):
+        self.assertGreaterEqual(library.MAX_FILE,10*1024**3)
+        self.raw()
+        with patch.object(library,'MAX_FILE',100):catalog=self.scan()
+        self.assertFalse(catalog['entries']);self.assertIn('update3.pak: Mod exceeds',catalog['messages'][0])
     def test_wrapped_native_zip(self):
         with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:
             z.writestr('Driver/archives/update3.pak',pak());z.writestr('Driver/README.txt','readme')

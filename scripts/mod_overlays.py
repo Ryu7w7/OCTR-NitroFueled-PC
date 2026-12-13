@@ -2,10 +2,11 @@
 SPDX-License-Identifier: GPL-2.0-or-later
 """
 from pathlib import Path
-import json, struct
+import json, re, struct
 import archive_patch
 import mod_strings
 from archive_reader import Archive
+from igz_file import Igz
 from archive_patch import MAX_ARCHIVE_OVERLAYS
 from tacho_cnk import CNK_ID, LOADOUTS_ID
 from mod_components import payload_bytes, under, safe_path, sha_bytes, plain_path, long_path, replace_bytes
@@ -33,11 +34,13 @@ def file_map(game, target, directories, replacements):
         if any(key==p or key.startswith(p+'/') or p.startswith(key+'/') for p in seen):
             raise ValueError('Conflicting file redirections: '+relative)
         seen.append(key)
-        # The engine opens these with the usual Windows paths, not the library's long_path form.
+        # The engine opens these with the usual Windows paths, not the library's long_path form; a path
+        # past 259 characters stays in the extended form, which Windows opens whatever its long-path setting.
         source=plain_path(long_path(source).resolve(strict=True))
         if source.is_relative_to(plain_path(Path(game).resolve())):raise ValueError('Replacement must come from mod storage')
         if not long_path(source).is_file():raise ValueError('Mod replacement is not a file: '+relative)
-        a=relative.encode('utf-8');b=str(source).encode('utf-8')
+        host=str(long_path(source)) if len(str(source))>259 else str(source)
+        a=relative.encode('utf-8');b=host.encode('utf-8')
         if not 0<len(a)<1024 or not 0<len(b)<4096 or b'\0' in a+b:
             raise ValueError('Mod file path exceeds engine limits')
         under(directories,relative).parent.mkdir(parents=True,exist_ok=True)
@@ -156,6 +159,72 @@ def compose(game, out, records, base_patches):
     return made
 
 
+LANGUAGE = re.compile(r'loosedata/systemdata_[a-z]+\.lng\Z')
+UPDATE = re.compile(r'update(\d*)\.pak\Z', re.I)
+
+
+def update_number(name):
+    """1 for update.pak, 2 for update2.pak...; None for any other archive"""
+    m = UPDATE.match(name)
+    return int(m.group(1) or 1) if m else None
+
+
+def later_texts(game, out, records, made, log=print):
+    """The packages' texts (localized_strings) of the game's looseData/systemData_<language>.lng, also in every
+    copy of that file in a later update archive the game loads (scripts/item_rules.py: loaded_copies). A racer
+    registration (scripts/racer_registry.py; the port's own content has one) carries the whole file, and the game
+    reads the copy of the last archive it loads: without this, a racer's new name would only be in a copy the
+    game never reads. The texts go over what each copy holds now, so the registration's own texts stay; a text a
+    copy does not have is left out of it, with a message. Returns made with those patches."""
+    wanted = {}  # asset (lower case) -> [lowest update archive of its texts, {(object, field): text}]
+    for op, _ in records:
+        number = update_number(op['archive'])
+        if op['kind'] != 'localized_strings' or number is None or not LANGUAGE.match(op['asset'].lower()):
+            continue
+        first, changes = wanted.setdefault(op['asset'].lower(), [number, {}])
+        wanted[op['asset'].lower()][0] = min(first, number)
+        for obj, fields in op['strings'].items():
+            for field, text in fields.items():
+                changes[(obj, field)] = text
+    if not wanted:
+        return made
+    from item_rules import loaded_copies, current
+    made = dict(made)
+    for name, path in sorted(loaded_copies(game).items(), key=lambda c: update_number(c[0])):
+        number = update_number(name)
+        if not path.is_file() or not any(number > first for first, _ in wanted.values()):
+            continue
+        guest = '/app0/archives/' + name
+        archive = Archive(path)
+        entries = {}
+        try:
+            for entry in archive.files:
+                first, changes = wanted.get(entry['path'].lower(), (None, None))
+                if first is None or number <= first:
+                    continue
+                blob = current(archive, path, entry, made.get(guest))
+                have = mod_strings.texts(Igz(blob))
+                missing = sorted(k for k in changes if k not in have)
+                if missing:
+                    log(f"OCTR mods: {name} {entry['path']} has no " + ', '.join(f'{o} {f}' for o, f in missing) +
+                        '; those texts stay as it has them')
+                entries[entry['index']] = mod_strings.apply(blob, {k: v for k, v in changes.items() if k in have})
+        finally:
+            archive.data.close(); archive._file.close()
+        if not entries:
+            continue
+        target = Path(out) / (sha_bytes((guest + ' texts').encode()) + '.bbpatch')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # override: base may already replace the entry (another feature's copy): the texts go over it
+        archive_patch.write_entries_patch(target, path, guest, entries, made.get(guest), override=set(entries))
+        made[guest] = target
+        log(f'OCTR mods: the texts also in {name} (its copy of ' +
+            ', '.join(sorted(archive.files[i]['path'] for i in entries)) + ')')
+    if len(made) > MAX_ARCHIVE_OVERLAYS:
+        raise ValueError('Too many archive overlays for the engine: %d of %d' % (len(made), MAX_ARCHIVE_OVERLAYS))
+    return made
+
+
 def for_launch(game, out, plan_path, base_patches):
-    records = json.loads(Path(plan_path).read_text(encoding='utf-8'))
-    return compose(game, out, [(r['operation'], r['folder']) for r in records], base_patches)
+    records = [(r['operation'], r['folder']) for r in json.loads(Path(plan_path).read_text(encoding='utf-8'))]
+    return later_texts(game, out, records, compose(game, out, records, base_patches))

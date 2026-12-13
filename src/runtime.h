@@ -260,6 +260,8 @@ int runtime_elimination_holds_race(void *rules); /* 0xf34430 (runtime_online_mod
 void runtime_elimination_hud_lap(unsigned char *hud); /* 0xe63f20 (runtime_replay_play.c) */
 int runtime_elimination_blocks_item(void *controller); /* 0xf0b070 (runtime_replay.c): 1 = refuse */
 int runtime_profile_item_guard_start(unsigned char *image, size_t size); /* runtime_profile_guard.c */
+int runtime_save_inventory_start(unsigned char *image, size_t size); /* runtime_save_inventory.c */
+int runtime_save_inventory_merge(void); /* the save's items take the server's in, not replaced by them */
 int runtime_hidden_object_trace_start(unsigned char *image, size_t size); /* runtime_hidden_object.c: season event log */
 void runtime_race_options_stop_boost(void *boost, void (ABI *stop)(void *));
 int runtime_itemless_start(unsigned char *image, size_t size);

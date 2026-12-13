@@ -4,6 +4,7 @@
 with the same modules, so the Linux launch has what the Windows one has:
   season_art      the seasonal title screen (bbport.ini title_theme)
   signed_in_name  online, the nickname bottom left of the menus (as the Xbox game shows it)
+  golden_odds     the golden Wumpa season event's odds
   ctr_tv_logo     the port's CTR TV logo
   track_content   the port's new tracks: their names in their own level archives
   tacho_pack      Pack Tacho: its HUD, reserves bar, leaders list and main menu files. Its executable
@@ -23,6 +24,7 @@ from pathlib import Path
 
 import archive_patch
 import ctr_tv_logo
+import golden_odds
 import season_art
 import signed_in_name
 import tacho_pack
@@ -42,6 +44,7 @@ def main():
     base = {archive_patch.read(path)[1]: Path(path) for path in a.base}
     for name, module, otherwise in (('Title theme', season_art, "the game's own"),
                                     ('Nickname in the menus', signed_in_name, 'not shown'),
+                                    ('Golden Wumpa', golden_odds, "the game's own odds"),
                                     ('CTR TV logo', ctr_tv_logo, "the game's own"),
                                     ('Tracks', track_content, 'their names as their authors left them')):
         try:

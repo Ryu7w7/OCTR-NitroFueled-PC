@@ -975,13 +975,14 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
     return 0;
 }
 /* The unlock rules of items bought or won (COctanePitStopUnlockable, 1.21; EU 0x10 lower): a player's patch may open
- * them all but the Grand Prix season's (marked at +0x1b, tools/gp_season.py). Checked here and not only in
+ * them all but the Grand Prix season's (both +0x1a and +0x1b set, tools/gp_season.py; the game's own Champion Kart
+ * decals have +0x1b only and open too). Checked here and not only in
  * patches/CrashTeamRacingUnlockAll.xml, which is edited to open those too. Image offsets. */
 enum { SEASON_FIRST=0xfa39a0, SEASON_END=0xfa4800, SEASON_CHECK=7 };
 static const uint32_t season_checks[]={0xfa39de,0xfa3a40,0xfa3c5a,0xfa3cbd,0xfa3eda,0xfa3f34,
                                        0xfa414a,0xfa41a4,0xfa43ca,0xfa4424,0xfa465d,0xfa46fd};
 static const unsigned char season_original[SEASON_CHECK]={0x80,0xbb,0x81,0,0,0,0};          /* cmp byte [rbx+0x81], 0 */
-static const unsigned char season_kept[SEASON_CHECK]={0x41,0x80,0x7e,0x1b,1,0x66,0x90};     /* cmp byte [r14+0x1b], 1 */
+static const unsigned char season_kept[SEASON_CHECK]={0x66,0x41,0x81,0x7e,0x1a,1,1};       /* cmp word [r14+0x1a], 0x0101 */
 /* How much lower this edition's checks are (0 USA, 0x10 EU); -1: another game version, nothing to keep. */
 static int season_shift(Segment *segments, uint64_t ns) {
     for (int shift=0;shift<=0x10;shift+=0x10) {
@@ -1452,6 +1453,7 @@ int main(int argc, char **argv) {
     if (!runtime_race_options_start(image, size)) fail("native race option callback could not be installed");
     runtime_elimination_start(image, size); /* elimination mode (test): never fatal */
     runtime_profile_item_guard_start(image, size); /* a save's equipped item missing here: no stop in a room */
+    runtime_save_inventory_start(image, size); /* BB_ONLINE_INVENTORY=save: the Grand Prix items too */
     runtime_hidden_object_trace_start(image, size); /* golden Wumpa / ghosts: the event manager's state in the log */
     runtime_meta_dump_start(image, size); /* BB_META_DUMP=1 (lab) */
     if (!runtime_public_itemless_start(image, size)) fail("native public Itemless callbacks could not be installed");

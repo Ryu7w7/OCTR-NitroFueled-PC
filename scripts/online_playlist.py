@@ -16,10 +16,9 @@ when the archives change.
 
     online_playlist.py <game> --out <dir> [--weight 100]
 
-The port's new tracks (scripts/track_content.py) are in it too, at RANKED_FACTOR times the weight, but only
-Ranked rooms draw them (src/runtime_online_mode.c vote_pick_map, BB_RANKED_ONLY_TRACKS from run.py): Ranked
-needs the latest version, so every player there has them; a public room may have an older client (27/11, the
-user: Neo Bowser City in Ranked, "que salga seguido").
+The port's new tracks (scripts/track_content.py) are in it too, at RANKED_FACTOR times the weight (27/11, the
+user: Neo Bowser City in Ranked, "que salga seguido"). Every room draws them since v0.9.9; with BB_TRACKS_ONLINE=0
+only Ranked rooms do (src/runtime_online_mode.c vote_pick_map, BB_RANKED_ONLY_TRACKS from run.py).
 """
 import argparse
 import json
@@ -53,8 +52,8 @@ def track_key(name):
 
 
 def content_tracks():
-    """The port's new tracks (scripts/track_content.py): in the playlist for Ranked only (vote_pick_map), unless
-    BB_TRACKS_ONLINE=1 (every public room has them: then they are ordinary tracks)."""
+    """The port's new tracks (scripts/track_content.py), at RANKED_FACTOR times the weight; drawn in every room
+    unless BB_TRACKS_ONLINE=0 (run.py), BB_TRACKS_ONLINE=1 makes them ordinary tracks (the same weight)."""
     if os.environ.get('BB_TRACKS_ONLINE') == '1':
         return set()
     try:

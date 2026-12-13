@@ -76,8 +76,8 @@ TRUSTED_PATCHES = {
     'CrashTeamRacingEU.xml/Resolution Patch (1080p for PS4 Pro)': {'6cfa8a868b22', '70b234720583'},
     'CrashTeamRacingOnline.xml/Online: custom Demonware key': {'82b3ba109feb'},
     'CrashTeamRacingOnlineEU.xml/Online: custom Demonware key': {'e94f7ec0be7a'},
-    'CrashTeamRacingUnlockAll.xml/Unlock Everything': {'54909fd9bc04'},
-    'CrashTeamRacingUnlockAllEU.xml/Unlock Everything': {'ccb9c056b6f4'},
+    'CrashTeamRacingUnlockAll.xml/Unlock Everything': {'279c0871903f'},
+    'CrashTeamRacingUnlockAllEU.xml/Unlock Everything': {'8fdf660bca15'},
 }
 
 
@@ -96,8 +96,8 @@ APPROVED_MOD_PATCHES = {
 # Those packages' mod.json by SHA-256, which names the SHA-256 of each of their files: sounds, the Nitro Kart tracks'
 # zones in the track menu (the online vote goes by track name) and the customization screen's layout.
 OWN_MANIFESTS = {
-    '0780f53791bd1edbb191ddb7ce3e8e279e5979ffd181925c24a81cd4b8e60b95',     # cnk-restored-tacho.zip
-    'd5244d4cb82af43b62facd22e3bb175d5858bea27a415bf390ffa769f023bb03',     # cnk-restored-tacho-eu.zip
+    '11ede93b261617263ee70a486e4546ffaa5f5c803a0a0c4fc4ecc7140aea68fe',     # cnk-restored-tacho.zip
+    'f53bb553d19f7c47c852503cf43222e1b82c375e04386c8ad495f3bd131e9b0e',     # cnk-restored-tacho-eu.zip
     '70091b32546fbacd56f3eb59812a96a672108f1b8dd62a145973b1b2871d9d5a',     # loadouts-tacho.zip
     '127d566500b55d5ee5717da85e95f27e6b6644d5bb3a7f40eddc57ee5c3273ac',     # loadouts-tacho-eu.zip
 }
@@ -580,19 +580,45 @@ def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
     return reasons, looked
 
 
-def stamp(paths):
-    """What the result depends on: these files' sizes and times (folders: their files')"""
+def stamp(view, lists, sources=()):
+    """What the result depends on: the launch's game view and the mods' files used in place (sources) by size and time;
+    its lists and patches (lists: files and folders) by content, as each launch writes them again"""
     h = hashlib.sha256(Path(__file__).read_bytes())
-    for p in paths:
+
+    def stat(name, path):
+        try:
+            st = os.stat(path)
+            h.update(f'{name}|{st.st_size}|{st.st_mtime_ns}\n'.encode())
+        except OSError:
+            h.update(f'{name}|-\n'.encode())
+
+    view = Path(view) if view else None
+    for f in sorted(x for x in view.rglob('*') if x.is_file()) if view and view.is_dir() else []:
+        stat(f.relative_to(view).as_posix(), f)
+    for p in lists:
         p = Path(p) if p else None
         if not p or not p.exists():
-            h.update(b'-')
+            h.update(b'-\n')
             continue
-        files = [p] if p.is_file() else sorted(x for x in p.rglob('*') if x.is_file())
-        for f in files:
-            st = f.stat()
-            h.update(f'{f}|{st.st_size}|{st.st_mtime_ns}'.encode())
+        for f in [p] if p.is_file() else sorted(x for x in p.rglob('*') if x.is_file()):
+            h.update(f'{f.name if f == p else f.relative_to(p).as_posix()}|{sha(f.read_bytes())}\n'.encode())
+    for f in sources:
+        stat(f, f)
     return h.hexdigest()
+
+
+def mod_sources(file_map, archive_plan, own_dir):
+    """The files of mods a launch uses where they are (mod_reasons): the file map's and the archive plan's, but not
+    those the port makes in its out folder"""
+    own, found = Path(own_dir).resolve(), set()
+    for _relative, source in (read_file_map(file_map) if file_map and Path(file_map).is_file() else []):
+        if not Path(source).resolve().is_relative_to(own):
+            found.add(source)
+    if archive_plan and Path(archive_plan).is_file():
+        for record in json.loads(Path(archive_plan).read_text(encoding='utf-8')):
+            if record['operation'].get('payload'):
+                found.add(str(Path(record['folder']) / record['operation']['payload']))
+    return sorted(found)
 
 
 def classify(game_dir, view_dir, out, file_map=None, archive_plan=None, layout_dir=None, patch_dirs=(),
@@ -601,7 +627,8 @@ def classify(game_dir, view_dir, out, file_map=None, archive_plan=None, layout_d
     out = Path(out)
     applied_path = out / 'patches-applied.json'
     applied = json.loads(applied_path.read_text(encoding='utf-8')) if applied_path.is_file() else []
-    key = stamp([view_dir, file_map, archive_plan, applied_path, layout_dir, *patch_dirs]) + app_version + title_id
+    key = stamp(view_dir, [file_map, archive_plan, applied_path, layout_dir, *patch_dirs],
+                mod_sources(file_map, archive_plan, out)) + app_version + title_id
     cache = out / 'online-content.json'
     try:
         kept = json.loads(cache.read_text(encoding='utf-8'))

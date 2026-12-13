@@ -37,14 +37,45 @@ static float seconds(const void *object, size_t offset) {
     return value;
 }
 
-static void ABI finish_challenges(unsigned char *manager, unsigned char *save,
-                                  const char *track, float time) {
+/* The ghost time of tier 0..count-1 (N. Tropy, Oxide, Velo, Developer), or NAN. */
+static float ghost_time(unsigned char *manager, unsigned char **items, int tier) {
+    if (!items[tier]) return NAN;
+    const char *source = ptr(items[tier], 0x28);
+    if (!source) return NAN;
+    char path[1024];
+    size_t i;
+    for (i = 0; i < sizeof path - 1 && source[i]; ++i)
+        path[i] = source[i] >= 'A' && source[i] <= 'Z' ? source[i] + 32 : source[i];
+    if (source[i]) return NAN;
+    path[i] = 0;
+    /* The native loader owns this data in manager->_ghosts; no racing ghost is spawned. */
+    unsigned char *ghost = load_ghost(manager, path);
+    return ghost ? seconds(ghost, 0x28) : NAN;
+}
+
+static void beat_event(int tier) {
     static const char *names[] = {
         "beat_ntropy_ghost", "beat_oxide_ghost", "beat_velo_ghost", "beat_dev_ghost"
     };
+    void *player = NULL;
+    unsigned char *roster = *players ? ptr(*players, 0x10) : NULL;
+    if (roster) {
+        unsigned char **entries = ptr(roster, 0x20);
+        for (int i = 0; entries && i < integer(roster, 0x0c); ++i) {
+            if (entries[i] && (unsigned)integer(entries[i], 0x20) <= 7) {
+                player = entries[i];
+                break;
+            }
+        }
+    }
+    challenge_event(*events, names[tier], player, 0, 0, 1);
+}
+
+static void ABI finish_challenges(unsigned char *manager, unsigned char *save,
+                                  const char *track, float time) {
     if (!manager || !save || !track || !isfinite(time) || time <= 0) return;
     int tier = integer(save, 0x0c);
-    if (tier < -1 || tier >= 4) return;
+    if (tier < -1 || tier > 4) return;
     unsigned char *header = find_challenges(track);
     if (!header) return;
     unsigned char *list = ptr(header, 0x20);
@@ -53,43 +84,22 @@ static void ABI finish_challenges(unsigned char *manager, unsigned char *save,
     if (count < 1 || count > 4) return;
     unsigned char **items = ptr(list, 0x20);
     if (!items) return;
+    const int first = tier;
     while (tier < count) {
-        float target;
-        if (tier == -1) {
-            target = seconds(header, 0x18); /* Initial N. Tropy availability time. */
-        } else {
-            if (!items[tier]) break;
-            const char *source = ptr(items[tier], 0x28);
-            if (!source) break;
-            char path[1024];
-            size_t i;
-            for (i = 0; i < sizeof path - 1 && source[i]; ++i)
-                path[i] = source[i] >= 'A' && source[i] <= 'Z' ? source[i] + 32 : source[i];
-            if (source[i]) break;
-            path[i] = 0;
-            /* The native loader owns this data in manager->_ghosts; no racing ghost is spawned. */
-            unsigned char *ghost = load_ghost(manager, path);
-            if (!ghost) break;
-            target = seconds(ghost, 0x28);
-        }
+        /* tier -1: the initial N. Tropy availability time. */
+        float target = tier == -1 ? seconds(header, 0x18) : ghost_time(manager, items, tier);
         if (!isfinite(target) || !(time < target)) break;
-        if (tier >= 0) {
-            void *player = NULL;
-            unsigned char *roster = *players ? ptr(*players, 0x10) : NULL;
-            if (roster) {
-                unsigned char **entries = ptr(roster, 0x20);
-                for (int i = 0; entries && i < integer(roster, 0x0c); ++i) {
-                    if (entries[i] && (unsigned)integer(entries[i], 0x20) <= 7) {
-                        player = entries[i];
-                        break;
-                    }
-                }
-            }
-            challenge_event(*events, names[tier], player, 0, 0, 1);
-        }
+        if (tier >= 0) beat_event(tier);
         ++tier;
         memcpy(save + 0x0c, &tier, sizeof tier);
         manager[0x30] = 1;
+    }
+    /* Like the game itself, beating the ghost that was raced (manager+0x34) always counts, even on a
+     * track whose tiers were all credited before: the Grand Prix challenges listen for these events. */
+    const int raced = integer(manager, 0x34);
+    if (raced >= 0 && raced < count && (raced < first || raced >= tier)) {
+        float target = ghost_time(manager, items, raced);
+        if (isfinite(target) && time < target) beat_event(raced);
     }
 }
 

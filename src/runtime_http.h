@@ -45,6 +45,8 @@ int32_t runtime_http_wait_request(void *handle, void *events, int32_t max_events
 
 /* The port's own signed requests to the RyuNET server (runtime_friends.c). */
 int runtime_ryunet_proof(const char *method, const char *target, char *out, size_t out_size);
+/* runtime_save_inventory.c: the game adds the server's items to its save's (login header "save-gp"). */
+int runtime_save_inventory_merge(void);
 int runtime_ryunet_request(const char *method, const char *target, char *body, size_t body_size);
 /* This thread's last runtime_ryunet_request: when its request went out, once connected (CLOCK_MONOTONIC ms;
  * 0 none). A round trip timed from here leaves out a slow connect, for placing the server's clock. */
