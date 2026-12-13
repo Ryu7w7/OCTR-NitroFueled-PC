@@ -408,6 +408,10 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.9](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.9): Grand Prix rewards
+  window, Nitro Fill Up, "+X%" bonus items and a daily Nitro boost; Hatsune Miku's own invincibility
+  mask with her song; Peru flag sticker; Baku Christmas and Neo Bowser City in every online room; faster
+  second start; mods up to 16 GB.
 - [v0.9.8](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.8): a new Grand Prix
   season (nitro gauge, challenges and rewards); new track Baku Christmas; Hatsune Miku (GreenBlueBoost)
   and Tacho's karts and outfits as the port's own content, downloaded on the first start; CNK Restored
