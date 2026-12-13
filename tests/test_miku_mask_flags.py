@@ -137,13 +137,24 @@ class GameFileTests(unittest.TestCase):
         archive = Archive(Path(os.environ['BB_TEST_GAME']) / 'archives' / 'permanent.pak')
         entries = {e['path'].replace('\\', '/').lower(): e for e in archive.files}
         old = bytes(archive.extract(entries[miku_look.TRAILS[0].lower()]))
+        star = bytes(archive.extract(entries[f'textures/{miku_look.STAR}.igz'.lower()]))
+        new = miku_look.with_stars(old, star)
+        self.assertEqual(len(new), len(old))
         _w, _h, before = pit_stop.decode(old)
-        _w, _h, after = pit_stop.decode(miku_look.tinted(old))
-        self.assertEqual(before[3::4], after[3::4])                       # its shape: the same alpha
+        w, _h, after = pit_stop.decode(new)
         seen = [after[i:i + 3] for i in range(0, len(after), 4) if after[i + 3] > 100]
-        self.assertTrue(seen and all(b >= g >= r for r, g, b in seen))   # blues only, no rainbow
+        self.assertTrue(seen and all(b + 8 >= g >= r - 8 for r, g, b in seen))   # blues and white, no rainbow
+        x, y, _side = miku_look.TRAIL_STARS[2]
+        at = 4 * (y * w + x)
+        self.assertGreater(after[at + 3], before[at + 3])                  # a star where it was put
+        self.assertGreater(min(after[at:at + 3]), 200)
         sub_a = File(miku_look.effect(bytes(archive.extract(entries[miku_look.EFFECT.format('_sub_a').lower()])), False))
         trails = [d for d in sub_a.depends if 'bolted_trail' in d]
+        glints = File(miku_look.starry(miku_look.effect(bytes(archive.extract(
+            entries[miku_look.EFFECT.format('_sub_c').lower()])), False)))
+        self.assertIn(f'textures:/{miku_look.STAR}.igz', glints.depends)
+        self.assertNotIn(f'textures:/{miku_look.GLINT}.igz', glints.depends)
+        self.assertIn(f'textures/{miku_look.STAR}.igz'.lower(), {e.lower() for e in entries})   # the game has it
         self.assertTrue(trails and all('fxt_miku_bolted_trail' in d for d in trails))
 
     def test_the_games_list_of_files_only_grows(self):

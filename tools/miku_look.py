@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 
 import miku_emblem  # noqa: E402
 import season_art  # noqa: E402
+import pit_stop  # noqa: E402
 import skin_portraits  # noqa: E402
+from extra_flags import halved  # noqa: E402
 from graphics_tab import Archive  # noqa: E402
 from lobby_card import fnv, renamed  # noqa: E402
 from racer_registry import File  # noqa: E402
@@ -41,6 +43,14 @@ GLOW = 'textures/ColorMapHalfRes,textures@!actors!Crash1!NPC!AkuAku!AkuAku_E`png
 # the trail's pictures (a rainbow, which other effects use too): hers are copies in light blue
 TRAILS = tuple(f'textures/ColorMap,textures@!VFX!CTR!fxt_rand_bolted_trail{n}`tga,111.igz' for n in ('', '_02'))
 LIGHT_BLUE, DEEP_BLUE = (170, 235, 255), (40, 165, 255)
+# the glints that the mask scatters (its _sub_c, a sprite per particle) are stars on hers, twice as big: one of the
+# pictures the game loads at start, with see-through edges as the glint's (the white stars have a black square)
+GLINT = 'ColorMap,textures@!VFX!Flares!FXT_LensFlare_V2`tga,111'
+STAR = 'ColorMap,textures@!VFX!Flares!fxt_star_blur_sharp_01`png,111'
+STAR_SIZE = 2.0
+# ... and the same star painted on her trail's picture, which the trail draws along its length: (x, y, size) in it
+TRAIL_STARS = ((96, 30, 70), (150, 95, 56), (110, 150, 80), (156, 205, 50), (100, 230, 40))
+STAR_COLOUR = (235, 250, 255)
 # the emblem is smooth: no wood grain
 WOOD = 'NormalMap,textures@!actors!Crash1!NPC!AkuAku!AkuAku_N`png,111'
 SMOOTH = 'NormalMap,textures@!default_n`png,111'
@@ -189,6 +199,19 @@ def textured(blob, picture):
     return renamed_file(blob[:at] + data + blob[at + size:])
 
 
+def starry(blob):
+    """the glints' effect with stars for its pictures, twice as big"""
+    exact = {GLINT: STAR, f'textures:/{GLINT}.igz': f'textures:/{STAR}.igz'}
+    f = File(blob)
+    if not set(exact) <= set(f.strings) | set(f.depends):
+        raise ValueError('the glints are not as in 1.21')
+    f = File(renamed(blob, exact)[1])
+    size, = [o for o, t in f.typed.items() if t == 'igVfxSizeOperator']
+    for at in range(size + 0x14, size + 0x20, 4):
+        struct.pack_into('<f', f.data, at, STAR_SIZE * struct.unpack_from('<f', f.data, at)[0])
+    return f.build()
+
+
 def light_blue(rgb):
     """a colour of the rainbow as one of hers: its hue from light to deep blue, as bright as the rainbow at its
     brightest (its cyan is darker: a dark line across the trail otherwise); its white parts stay white"""
@@ -216,9 +239,35 @@ def tinted(blob):
     return bytes(out)
 
 
+def with_stars(blob, star):
+    """her trail's picture: the rainbow in light blue with stars on it (star: the game's star texture), every level"""
+    from PIL import Image
+    w, h, at, size, levels = season_art.image(blob)
+    _w, _h, rgba = pit_stop.decode(blob)
+    pixels = bytearray(rgba)
+    for i in range(0, len(pixels), 4):
+        pixels[i:i + 3] = bytes(round(c) for c in light_blue(tuple(rgba[i:i + 3])))
+    picture = Image.frombytes('RGBA', (w, h), bytes(pixels))
+    sw, sh, star_rgba = pit_stop.decode(star)
+    shape = Image.frombytes('RGBA', (sw, sh), star_rgba).convert('L')
+    for x, y, side in TRAIL_STARS:
+        glint = Image.new('RGBA', (side, side), (*STAR_COLOUR, 0))
+        glint.putalpha(shape.resize((side, side)))
+        picture.alpha_composite(glint, (x - side // 2, y - side // 2))
+    level, data = picture.tobytes(), b''
+    for i in range(levels):
+        if i:
+            level, w, h = halved(w, h, level), w // 2, h // 2
+        data += skin_portraits.bc3(w, h, level)
+    if len(data) != size:
+        raise ValueError(f'{len(data)} bytes of picture for {size}')
+    return blob[:at] + data + blob[at + size:]
+
+
 def mask_files(game, icon_template, log=print):
     """{logical path: bytes} of her mask's new files. icon_template: the game's HUD icon of Aku Aku"""
-    wanted = {p.lower(): p for p in (*(EFFECT.format(e) for e in EFFECTS), MODEL, MATERIAL, COLOUR, GLOW, *TRAILS)}
+    star = f'textures/{STAR}.igz'
+    wanted = {p.lower(): p for p in (*(EFFECT.format(e) for e in EFFECTS), MODEL, MATERIAL, COLOUR, GLOW, *TRAILS, star)}
     archive, own = Archive(Path(game) / 'archives' / 'permanent.pak'), {}
     try:
         for i in range(len(archive.names)):
@@ -231,11 +280,13 @@ def mask_files(game, icon_template, log=print):
         raise ValueError(f'{sorted(set(wanted.values()) - set(own))}: not in permanent.pak')
     colour, glow = miku_emblem.atlas()
     out = {COLOUR: textured(own[COLOUR], colour), GLOW: textured(own[GLOW], glow), MODEL: model(own[MODEL])}
-    out |= {path: renamed_file(tinted(own[path])) for path in TRAILS}
+    out[TRAILS[0]] = renamed_file(with_stars(own[TRAILS[0]], own.pop(star)))
+    out |= {path: renamed_file(tinted(own[path])) for path in TRAILS[1:]}     # its glow, white: as it is
     material = renamed_file(own[MATERIAL])
     out[MATERIAL] = renamed(material, {WOOD: SMOOTH, f'textures:/{WOOD}.igz': f'textures:/{SMOOTH}.igz'})[1]
     for e in EFFECTS:
         out[EFFECT.format(e)] = effect(own[EFFECT.format(e)], 'underwater' in e)
+    out[EFFECT.format('_sub_c')] = starry(out[EFFECT.format('_sub_c')])
     w, h, at, size, levels = season_art.image(icon_template)
     pixels = skin_portraits.bc3(w, h, miku_emblem.icon(w).tobytes())
     if levels != 1 or len(pixels) != size:
