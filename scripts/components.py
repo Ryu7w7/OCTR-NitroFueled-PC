@@ -29,6 +29,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MIRROR = 'https://dlctr.ryu7w7.xyz/components/'
+# ... and the server's own copy, when the first cannot be reached (a Cloudflare outage, a network that blocks it):
+# the same files, <sha256>/<name>, checked by their SHA-256 whichever one sends them
+FALLBACK = 'https://octr.ryu7w7.xyz/components/'
 USER_AGENT = 'SacredFire-content/1'   # Cloudflare refuses Python's own (scripts/track_content.py)
 
 # name: [(path in the package, size, sha256)]
@@ -58,6 +61,11 @@ TITLES = {'dlss': 'NVIDIA DLSS', 'dxc': 'the shader compiler (DXC)', 'content-us
 def mirror():
     url = os.environ.get('BB_COMPONENTS_URL') or MIRROR
     return url if url.endswith('/') else url + '/'
+
+
+def mirrors():
+    """where a part is taken from, in order: BB_COMPONENTS_URL (only that one) or the mirror, then the server"""
+    return [mirror()] if os.environ.get('BB_COMPONENTS_URL') else [MIRROR, FALLBACK]
 
 
 def update_version(manifest=None):
@@ -150,13 +158,18 @@ def ensure(name, root=ROOT, log=print, tries=2):
         if target.is_file() and target.stat().st_size == size and file_sha(target) == sha:
             continue
         error = None
-        for _ in range(tries):
-            try:
-                download(f'{mirror()}{sha}/{Path(path).name}', target, size, sha, log, title, pack_version(path))
-                error = None
+        for place, base in enumerate(mirrors()):
+            if place:
+                log(f'Components: {title} from the second mirror ({error})')
+            for _ in range(tries):
+                try:
+                    download(f'{base}{sha}/{Path(path).name}', target, size, sha, log, title, pack_version(path))
+                    error = None
+                    break
+                except (OSError, ValueError) as e:
+                    error = e
+            if not error:
                 break
-            except (OSError, ValueError) as e:
-                error = e
         if error:
             log(f'Components: {title} could not be downloaded ({error})')
             return False
