@@ -38,6 +38,11 @@ can find the cause. **No game files** in issues or pull requests.
   implementation or an honest, logged stub that fails visibly; no blanket "return 0".
 - Keep a note in `docs/sacredfire/` for anything that took investigation (what was observed,
   what was tried, what fixed it). `STATUS.md` there is the summary of where things stand.
+- The port's own content (`tools/builtin_pack.py`, `scripts/builtin_content.py`) never replaces the game's own
+  `looseData/systemData_<language>.lng` entries whole. New texts (a racer's name, an outfit's) go in the content's
+  racer registration (`scripts/racer_registry.py`); a change to an existing text is a `localized_strings`
+  operation. A whole `.lng` would keep every player mod that renames a racer out of the launch, skins and all.
+  `builtin_pack.py` refuses to build such a package (`game_texts_kept`).
 - Commit messages say what changed and why. No generated trailers.
 
 ## Releases
