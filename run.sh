@@ -202,7 +202,8 @@ if files:
     print("BB_CONTENT_FILES=" + "|".join(files))
     print("BB_CONTENT_REQUIRED=1")
 try:
-    ranked = [] if os.environ.get("BB_TRACKS_ONLINE") == "1" else \
+    # every room since v0.9.9, as run.py; BB_TRACKS_ONLINE=0 brings back Ranked only
+    ranked = [] if os.environ.get("BB_TRACKS_ONLINE", "1") != "0" else \
         sorted({track_content.zone(m) for _folder, m in track_content.packages()})
 except (OSError, ValueError, KeyError):
     ranked = []
