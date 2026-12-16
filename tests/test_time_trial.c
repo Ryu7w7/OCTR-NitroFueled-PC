@@ -33,10 +33,14 @@ static void ABI event_stub(void *self, const char *event, void *player, int a, i
     (void)self;
     assert(!player && !a && !b && c == 1);
     const char *names[] = {"beat_ntropy_ghost", "beat_oxide_ghost", "beat_velo_ghost", "beat_dev_ghost"};
-    int tier = integer(save, 0x0c);
-    assert(tier >= 0 && tier < 4 && !strcmp(event, names[tier]));
+    int tier = 0;
+    while (tier < 4 && strcmp(event, names[tier])) ++tier;
+    /* The tier being credited, or the ghost that was raced (a tier credited before). */
+    assert(tier < 4 && (tier == integer(save, 0x0c) || tier == integer(manager, 0x34)));
+    assert(!(emitted & 1 << tier));
     emitted |= 1 << tier;
 }
+static void race(int ghost) { memcpy(manager + 0x34, &ghost, sizeof ghost); }
 static void reset(int tier) {
     memset(manager, 0, sizeof manager);
     memset(save, 0, sizeof save);
@@ -137,6 +141,15 @@ int main(int argc, char **argv) {
     reset(3); finish(119); assert(integer(save, 0x0c) == 4 && emitted == 8);
     reset(0); int selected = 3; memcpy(manager + 0x34, &selected, sizeof selected); finish(139);
     assert(integer(save, 0x0c) == 3 && emitted == 7 && integer(manager, 0x34) == 3);
+    /* Every tier credited before: beating the raced ghost still fires its event (Grand Prix challenges). */
+    reset(4); race(3); finish(119); assert(integer(save, 0x0c) == 4 && emitted == 8 && loaded == 1);
+    reset(4); race(3); finish(125); assert(integer(save, 0x0c) == 4 && !emitted);
+    reset(4); finish(100); assert(integer(save, 0x0c) == 4 && !emitted && !loaded);
+    reset(4); race(0); finish(150); assert(emitted == 1);
+    reset(2); race(0); finish(150); assert(integer(save, 0x0c) == 2 && emitted == 1);
+    reset(1); race(0); finish(139); assert(integer(save, 0x0c) == 3 && emitted == 7);
+    reset(1); race(1); finish(139); assert(integer(save, 0x0c) == 3 && emitted == 6);
+    reset(5); race(3); finish(100); assert(integer(save, 0x0c) == 5 && !emitted);
     reset(-1); missing = 2; finish(100); assert(integer(save, 0x0c) == 2 && emitted == 3);
     reset(-1); missing = 5; finish(100); assert(integer(save, 0x0c) == -1);
     reset(0); put_time(ghosts[0], 0x28, NAN); finish(100); assert(integer(save, 0x0c) == 0);

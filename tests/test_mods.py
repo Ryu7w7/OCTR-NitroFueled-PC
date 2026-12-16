@@ -82,6 +82,51 @@ class ModTests(unittest.TestCase):
                 mods.make_link(self.root / 'game-link', self.game / 'eboot.bin')
         self.assertFalse((self.root / 'game-link').exists())
 
+    def test_links_available_here(self):
+        self.assertTrue(mods.links_available(self.root / 'out', self.game))
+
+    def test_links_unavailable_when_nothing_links(self):
+        from unittest import mock
+        with mock.patch.object(mods, 'symlinks_work', return_value=False), \
+                mock.patch.object(os, 'link', side_effect=OSError('no hard links on this drive')):
+            self.assertFalse(mods.links_available(self.root / 'out', self.game))
+
+    def test_file_map_view_keeps_the_game_and_maps_the_tracks(self):
+        import struct
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import mod_file_paths
+        track = self.root / 'tracks' / 't1.pak'
+        track.parent.mkdir()
+        track.write_bytes(b'track')
+        env = {}
+        mod_file_paths.configure(env)
+        try:
+            game = mods.file_map_view(self.game, self.root / 'out', [(Path('archives/t1.pak'), track)], env)
+            self.assertEqual(game, self.game.resolve())
+            data = Path(env['BB_MOD_FILE_MAP']).read_bytes()
+            self.assertEqual(data[:8], b'BBFILE01')
+            self.assertEqual(struct.unpack_from('<I', data, 8)[0], 1)
+            self.assertIn(b'archives/t1.pak', data)
+            self.assertTrue((Path(env['BB_MOD_FILE_DIRS']) / 'archives').is_dir())
+            self.assertEqual(mod_file_paths.resolve(self.game / 'archives' / 't1.pak'), track.resolve())
+        finally:
+            mod_file_paths.configure(None)
+
+    def test_stale_views_removed_without_touching_the_game(self):
+        a = self.mod('A', b'new', 'new.dcx')
+        out = self.root / 'out'
+        view = mods.build_overlay(self.game, out, [('A', a)])
+        self.assertTrue(mods.VIEW_NAME.fullmatch(view.name))
+        (out / 'mod-overlays').mkdir()               # not a view: stays
+        removed = mods.remove_stale_views(out, self.game, log=lambda *_: None)
+        self.assertEqual(removed, 1)
+        self.assertFalse(view.exists())
+        self.assertTrue((out / 'mod-overlays').is_dir())
+        self.assertEqual((self.assets / 'a.dcx').read_bytes(), b'original')
+        self.assertEqual((self.assets / 'b.dcx').read_bytes(), b'untouched')
+        self.assertEqual((self.game / 'eboot.bin').read_bytes(), b'original executable')
+        self.assertEqual((a / 'dvdroot_ps4' / 'chr' / 'new.dcx').read_bytes(), b'new')
+
     def test_no_mod_returns_original_game(self):
         self.assertEqual(mods.build_overlay(self.game, self.root / 'out', []), self.game)
         self.assertFalse((self.root / 'out').exists())

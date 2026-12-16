@@ -30,6 +30,7 @@
 #include <miniz.h>
 #include "bbport_perf.h"
 #include "bbport_settings.h"
+#include "bbport_rtl.h"
 #include "bbport_voice.h"
 #include "../../src/runtime_friends.h"
 #include "../../src/runtime_http.h"
@@ -89,7 +90,25 @@ extern "C" int runtime_ranked_rules(char* title, size_t title_size, char* subtit
 extern "C" int runtime_elimination_banner(char* title, size_t title_size, char* detail, size_t detail_size,
                                           float* age, int* won);
 // Elimination mode's spectator (src/runtime_elimination.c): 1 while the player out watches; the racer watched.
+extern "C" int runtime_free_camera_on(void);
+extern "C" int runtime_free_camera_legend(int* follow);  // Tacho: src/runtime_free_camera.c
+extern "C" int runtime_free_camera_recording(float* seconds_so_far);  // flyby takes: src/runtime_free_camera.c
 extern "C" int runtime_elimination_spectator(char* name, size_t size, int* place, int* lap, int* wide_on);
+struct FriendPictureRow {  // Tacho: src/runtime.h (the invite list's rows, runtime_online_mode.c)
+    char name[40];
+    float x0, y0, x1, y1;
+    int shown;
+};
+extern "C" int runtime_friend_rows(FriendPictureRow* out, int max);
+struct OnlinePlayerCard {  // Tacho: src/runtime.h (runtime_online_mode.c)
+    char name[32];
+    char tier[64];
+    char rank_word[32];
+    int tier_index, mmr, position, placements, ready;
+};
+extern "C" int runtime_online_player_card(OnlinePlayerCard* out);
+extern "C" int runtime_online_mode_choice(char* icon, size_t icon_size, char* title, size_t title_size, char* text,
+                                          size_t text_size);
 extern "C" int runtime_online_team_color(int team, unsigned char rgb[3], char* name, size_t size);
 extern "C" int runtime_online_team_points(int team);   // the room's points so far, -1 none
 extern "C" void runtime_online_team_text(int which, int team, char* out, size_t size);   // 0 title, 1 hint
@@ -102,6 +121,7 @@ extern "C" int runtime_net_is_online(void);
 extern "C" int runtime_public_match_active(void);
 extern "C" int runtime_replay_race_active(void);   // a race running (time trial, bots, online), not a replay
 
+extern "C" int runtime_online_team_draw(char names[][48], int max, int* next);   // the track draw: its tracks, 0 none
 extern "C" const unsigned char bb_font_ttf_end[];
 
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
@@ -954,7 +974,21 @@ void ChatLine(const RcLine& line) {
     else
         ImGui::TextColored(color, "%s:", line.nick);
     ImGui::SameLine();
-    ImGui::TextWrapped("%s", line.text);
+    if (!BbRtl::HasRtl(line.text)) {
+        ImGui::TextWrapped("%s", line.text);
+        return;
+    }
+    // Arabic, Persian, Hebrew: joined letters in display order (bbport_rtl.h), wrapped by words as TextWrapped
+    // would, each line under the first.
+    const float wrap = ImGui::GetCurrentWindow()->DC.TextWrapPos;
+    const float x = ImGui::GetCursorPosX();
+    const float right = wrap > 0.0f ? wrap : x + ImGui::GetContentRegionAvail().x;
+    const float width = std::max(right - x, ImGui::GetFontSize() * 4.0f);
+    const auto lines = BbRtl::WrapVisual(line.text, width, width,
+                                         [](const std::string& s) { return ImGui::CalcTextSize(s.c_str()).x; });
+    ImGui::BeginGroup();
+    for (const std::string& text : lines) ImGui::TextUnformatted(text.c_str());
+    ImGui::EndGroup();
 }
 
 /// The lines over the lobby, the races and the results, with no menu open. T writes (HandleEvent). During a race the
@@ -3239,6 +3273,7 @@ void EliminationBanner() {
 void SpectatorLegend() {
     char name[48];
     int place = 0, lap = 0, wide_on = 0;
+    if (runtime_free_camera_on()) return;   // L3 is the free camera's then, and the picture stays clean
     if (!runtime_elimination_spectator(name, sizeof name, &place, &lap, &wide_on)) return;
     const char* lang = std::getenv("BB_LANGUAGE");
     const int id = lang ? std::atoi(lang) : 1;
@@ -3253,6 +3288,8 @@ void SpectatorLegend() {
                                         "Vista panoramica", "Vista panor\xc3\xa2mica"};
     static const char* const normals[] = {"Normal view", "Vista normal", "Vue normale", "Normale Ansicht", "Vista normale",
                                           "Vista normal"};
+    static const char* const frees[] = {"Free camera", "C\xc3\xa1mara libre", "Cam\xc3\xa9ra libre", "Freie Kamera", "Telecamera libera",
+                                        "C\xc3\xa2mera livre"};
     char top[160], change[48], view[64];
     std::snprintf(top, sizeof top, tops[ln], name, place, lap);
     std::snprintf(change, sizeof change, "%s", changes[ln]);
@@ -3273,7 +3310,9 @@ void SpectatorLegend() {
     }
     const ImVec2 c1 = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, change);
     const ImVec2 c2 = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, view);
-    const float keys_w = key * 2 + 6.0f * s + 10.0f * s + c1.x + gap + key * 1.3f + 10.0f * s + c2.x;
+    const ImVec2 c3 = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, frees[ln]);
+    const float keys_w = key * 2 + 6.0f * s + 10.0f * s + c1.x + gap + key * 1.3f + 10.0f * s + c2.x +
+                         gap + key * 1.3f + 10.0f * s + c3.x;
     const float width = std::max(t.x, keys_w) + pad * 3.0f, height = t.y + key + pad * 2.4f;
     const float cx = viewport->WorkPos.x + viewport->WorkSize.x * 0.5f;
     const float bottom = viewport->WorkPos.y + viewport->WorkSize.y * 0.965f;
@@ -3303,12 +3342,75 @@ void SpectatorLegend() {
     dl->AddText(text_font, text_size, ImVec2(x, mid - c1.y * 0.5f), col(255, 255, 255, 1.0f), change);
     x += c1.x + gap;
     const float r = key * 0.62f;
-    dl->AddCircleFilled(ImVec2(x + r, mid), r, col(10, 60, 130, 0.95f));
-    dl->AddCircle(ImVec2(x + r, mid), r, col(255, 255, 255, 0.9f), 0, 2.0f * s);
-    const ImVec2 l3 = text_font->CalcTextSizeA(text_size * 0.9f, FLT_MAX, 0.0f, "L3");
-    dl->AddText(text_font, text_size * 0.9f, ImVec2(x + r - l3.x * 0.5f, mid - l3.y * 0.5f), col(255, 255, 255, 1.0f), "L3");
-    x += r * 2 + 10.0f * s;
-    dl->AddText(text_font, text_size, ImVec2(x, mid - c2.y * 0.5f), col(255, 255, 255, 1.0f), view);
+    const auto stick = [&](const char* name, const char* text, float width) {
+        dl->AddCircleFilled(ImVec2(x + r, mid), r, col(10, 60, 130, 0.95f));
+        dl->AddCircle(ImVec2(x + r, mid), r, col(255, 255, 255, 0.9f), 0, 2.0f * s);
+        const ImVec2 n = text_font->CalcTextSizeA(text_size * 0.9f, FLT_MAX, 0.0f, name);
+        dl->AddText(text_font, text_size * 0.9f, ImVec2(x + r - n.x * 0.5f, mid - n.y * 0.5f), col(255, 255, 255, 1.0f), name);
+        x += r * 2 + 10.0f * s;
+        dl->AddText(text_font, text_size, ImVec2(x, mid - c2.y * 0.5f), col(255, 255, 255, 1.0f), text);
+        x += width + gap;
+    };
+    stick("L3", view, c2.x);
+    stick("R3", frees[ln], c3.x);
+}
+
+/// Tacho: the free camera (src/runtime_free_camera.c): how to turn it on, then its buttons, for a few seconds at the top.
+void FreeCameraLegend() {
+    float take_seconds = 0.0f;
+    if (runtime_free_camera_recording(&take_seconds)) {   // a flyby take: a red REC with its seconds, top left
+        char rec[48];
+        std::snprintf(rec, sizeof rec, "\xe2\x97\x8f REC %.1f s", take_seconds);
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float sz = 30.0f * base_scale;
+        ImFont* f = ImGui::GetFont();
+        const ImVec2 at(vp->WorkPos.x + vp->WorkSize.x * 0.02f, vp->WorkPos.y + vp->WorkSize.y * 0.03f);
+        const ImVec2 r = f->CalcTextSizeA(sz, FLT_MAX, 0.0f, rec);
+        ImDrawList* d = ImGui::GetForegroundDrawList();
+        d->AddRectFilled(ImVec2(at.x - 8.0f * base_scale, at.y - 4.0f * base_scale),
+                         ImVec2(at.x + r.x + 8.0f * base_scale, at.y + r.y + 4.0f * base_scale), IM_COL32(0, 0, 0, 160), 6.0f * base_scale);
+        d->AddText(f, sz, at, IM_COL32(255, 60, 50, 255), rec);
+    }
+    int follow = 0;
+    if (!runtime_free_camera_legend(&follow) || runtime_elimination_banner(nullptr, 0, nullptr, 0, nullptr, nullptr)) return;   // its notice is there
+    const char* lang = std::getenv("BB_LANGUAGE");
+    const int id = lang ? std::atoi(lang) : 1;
+    const int ln = id == 3 || id == 20 ? 1 : id == 2 || id == 22 ? 2 : id == 4 ? 3 : id == 5 ? 4 : id == 7 || id == 17 ? 5 : 0;
+    static const char* const titles[] = {"FREE CAMERA", "C\xc3\x81MARA LIBRE", "CAM\xc3\x89RA LIBRE", "FREIE KAMERA", "TELECAMERA LIBERA",
+                                         "C\xc3\x82MERA LIVRE"};
+    static const char* const keys[] = {
+        "Left stick: move    Right stick: look    R2 / L2: up / down\nX: fast    Circle: slow    L3: %s    R3: exit\nTouchpad / Back / Tab: record a flyby take",
+        "Stick izquierdo: mover    Stick derecho: mirar    R2 / L2: subir / bajar\nX: r\xc3\xa1pido    C\xc3\xadrculo: lento    L3: %s    R3: salir\nTouchpad / Back / Tab: grabar toma de flyby",
+        "Stick gauche : bouger    Stick droit : regarder    R2 / L2 : monter / descendre\nX : vite    Rond : lent    L3 : %s    R3 : quitter\nPav\xc3\xa9 tactile / Back / Tab : enregistrer une prise de flyby",
+        "Linker Stick: bewegen    Rechter Stick: umsehen    R2 / L2: hoch / runter\nX: schnell    Kreis: langsam    L3: %s    R3: beenden\nTouchpad / Back / Tab: Flyby-Aufnahme",
+        "Levetta sinistra: muovi    Levetta destra: guarda    R2 / L2: su / gi\xc3\xb9\nX: veloce    Cerchio: lento    L3: %s    R3: esci\nTouchpad / Back / Tab: registra una ripresa flyby",
+        "Anal\xc3\xb3gico esquerdo: mover    Direito: olhar    R2 / L2: subir / descer\nX: r\xc3\xa1pido    C\xc3\xadrculo: lento    L3: %s    R3: sair\nTouchpad / Back / Tab: gravar tomada de flyby"};
+    static const char* const go[] = {"go along with the racer", "seguir al corredor", "suivre le pilote", "Fahrer folgen", "segui il pilota", "seguir o piloto"};
+    static const char* const stay[] = {"stay in place", "quedarse fija", "rester sur place", "stehen bleiben", "resta ferma", "ficar parada"};
+    char text[320];
+    std::snprintf(text, sizeof text, keys[ln], follow ? stay[ln] : go[ln]);
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title_font = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* font = ImGui::GetFont();
+    const float s = base_scale, pad = 12.0f * s, title_size = 26.0f * s;
+    float size = 19.0f * s;
+    ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const float room = viewport->WorkSize.x * 0.94f;
+    if (t.x > room) size *= room / t.x, t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const ImVec2 h = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, titles[ln]);
+    const float cx = viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, y = viewport->WorkPos.y + viewport->WorkSize.y * 0.03f;
+    const float w = std::max(t.x, h.x) * 0.5f + pad;
+    dl->AddRectFilled(ImVec2(cx - w, y), ImVec2(cx + w, y + t.y + h.y + pad * 1.4f), IM_COL32(10, 30, 66, 205), 8.0f * s);
+    dl->AddText(title_font, title_size, ImVec2(cx - h.x * 0.5f, y + pad * 0.5f), IM_COL32(255, 150, 28, 255), titles[ln]);
+    float line_y = y + h.y + pad * 0.7f;
+    for (const char* line = text; line;) {   // each line centred
+        const char* end = std::strchr(line, '\n');
+        const ImVec2 l = font->CalcTextSizeA(size, FLT_MAX, 0.0f, line, end);
+        dl->AddText(font, size, ImVec2(cx - l.x * 0.5f, line_y), IM_COL32_WHITE, line, end);
+        line_y += l.y;
+        line = end ? end + 1 : nullptr;
+    }
 }
 
 /// The Ranked screen's rules notice (contributor's design, 26/11): a purple panel as the Competitive Hub's, next to
@@ -3468,6 +3570,177 @@ void RankedRulesNotice() {
     }
 }
 
+/// Tacho: where the game's 1920x1080 UI canvas is on the screen. The picture is fitted in the window with black bars
+/// (BB_PICTURE=WxH, scripts/aspect_ratio.py and widescreen.py; without it 16:9): 21:9 and 32:9 keep the UI at 16:9 in
+/// its middle, 16:10 stretches it over the whole picture. s: the size of texts.
+struct UiCanvas { ImVec2 origin; float sx, sy, s; };
+float PictureAspect() {
+    static const float aspect = [] {
+        int w = 0, h = 0;
+        const char* picture = std::getenv("BB_PICTURE");
+        return picture && std::sscanf(picture, "%dx%d", &w, &h) == 2 && w > 0 && h > 0 ? (float)w / (float)h : 16.0f / 9.0f;
+    }();
+    return aspect;
+}
+UiCanvas GameCanvas() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 size = viewport->WorkSize;
+    const float aspect = PictureAspect();
+    float w = std::min(size.x, size.y * aspect);
+    const float h = w / aspect;
+    w = std::min(w, h * 16.0f / 9.0f);
+    UiCanvas ui;
+    ui.origin = ImVec2(viewport->WorkPos.x + (size.x - w) * 0.5f, viewport->WorkPos.y + (size.y - h) * 0.5f);
+    ui.sx = w / 1920.0f;
+    ui.sy = h / 1080.0f;
+    ui.s = std::min(ui.sx, ui.sy);
+    return ui;
+}
+
+/// Tacho: the invite list (ui/Octane_Online_FriendList) with each friend's Discord picture in a circle at the left
+/// of the row. The rows' rectangles come from the game (runtime_friend_rows: the game's 1920x1080 UI canvas, y down;
+/// with a negative corner they are taken as from the screen's centre).
+void FriendPictures() {
+    FriendPictureRow rows[16];
+    const int count = runtime_friend_rows(rows, 16);
+    if (count <= 0) return;
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    // only inside the list's area: a row going under the button legend (from y 905) or above the list is cut there
+    dl->PushClipRect(ImVec2(origin.x, origin.y + 150.0f * ui.sy), ImVec2(origin.x + 1920.0f * ui.sx, origin.y + 905.0f * ui.sy), true);
+    for (int i = 0; i < count; ++i) {
+        const FriendPictureRow& r = rows[i];
+        float x0 = std::min(r.x0, r.x1), x1 = std::max(r.x0, r.x1), y0 = std::min(r.y0, r.y1), y1 = std::max(r.y0, r.y1);
+        if (x0 < 0.0f || y0 < 0.0f) { x0 += 960.0f; x1 += 960.0f; y0 += 540.0f; y1 += 540.0f; }
+        const float h = (y1 - y0) * s;
+        const float size = std::min(h * 0.62f, 60.0f * s);
+        if (size < 8.0f) continue;
+        // left of the name: the row is 616 wide in its own units (the name starts at -24, the box at -108);
+        // the picture's centre at -40 of them (lobby_card.py moves the name 50 to the right)
+        const float unit = (x1 - x0) / 616.0f;
+        const ImVec2 mid(origin.x + (x0 - 40.0f * unit) * ui.sx, origin.y + (y0 + y1) * 0.5f * ui.sy);
+        std::string key(r.name);
+        for (char& c : key) c = (char)std::tolower((unsigned char)c);
+        auto it = avatar_pictures.find(key);
+        if (it == avatar_pictures.end()) runtime_avatar_want(r.name);
+        const ImVec2 p(mid.x - size * 0.5f, mid.y - size * 0.5f), q(mid.x + size * 0.5f, mid.y + size * 0.5f);
+        dl->AddCircleFilled(mid, size * 0.5f + 2.5f * s, IM_COL32(90, 205, 255, 255));   // cyan ring, as the rows' border
+        if (it != avatar_pictures.end() && it->second.texture) {
+            dl->AddImageRounded(ImTextureRef(it->second.texture->GetTexRef()), p, q, ImVec2(0, 0), ImVec2(1, 1),
+                                IM_COL32_WHITE, size * 0.5f);
+        } else {
+            unsigned hash = 2166136261u;
+            for (char c : key) hash = (hash ^ (unsigned char)c) * 16777619u;
+            static const ImU32 colors[] = {IM_COL32(88, 101, 242, 255), IM_COL32(117, 126, 138, 255), IM_COL32(59, 165, 93, 255),
+                                           IM_COL32(250, 166, 26, 255), IM_COL32(237, 66, 69, 255), IM_COL32(235, 69, 158, 255)};
+            dl->AddCircleFilled(mid, size * 0.5f, colors[hash % 6]);
+            char initial[2] = {(char)std::toupper((unsigned char)r.name[0]), 0};
+            const ImVec2 t = ImGui::CalcTextSize(initial);
+            dl->AddText(ImVec2(mid.x - t.x * 0.5f, mid.y - t.y * 0.5f), IM_COL32_WHITE, initial);
+        }
+    }
+    dl->PopClipRect();
+}
+
+/// Tacho: pictures for the online menus' panels (scripts/<path>.png, under the launcher's scripts folder), drawn by the
+/// overlay: the Mode Select panel's mode icons (tacho_card/modos) and the player card's rank badge (assets/normal_N).
+std::map<std::string, std::unique_ptr<ImTextureData>> panel_pictures;  // by path; null: could not be read
+
+ImTextureData* PanelPicture(const std::string& name) {
+    auto it = panel_pictures.find(name);
+    if (it != panel_pictures.end()) return it->second.get();
+    std::unique_ptr<ImTextureData> texture;
+    const char* base = SDL_GetBasePath();   // bin/
+    const std::string path = std::string(base ? base : "") + "../scripts/" + name + ".png";
+    std::ifstream file(path, std::ios::binary);
+    std::vector<unsigned char> png((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<unsigned char> rgba;
+    constexpr int kSide = 192;
+    if (!png.empty() && DecodePngTo(png.data(), png.size(), rgba, kSide, kSide)) {
+        texture = std::make_unique<ImTextureData>();
+        texture->Create(ImTextureFormat_RGBA32, kSide, kSide);
+        std::memcpy(texture->GetPixels(), rgba.data(), rgba.size());
+        texture->UsedRect = {0, 0, (unsigned short)kSide, (unsigned short)kSide};
+        ImGui::RegisterUserTexture(texture.get());
+    }
+    ImTextureData* out = texture.get();
+    panel_pictures[name] = std::move(texture);
+    return out;
+}
+
+/// Tacho: the main online menu's player card (bottom left): the tier's badge, the nickname, the tier (Normal ranked)
+/// and MMR / leaderboard place, in the game's 1920x1080 UI canvas.
+void PlayerCard() {
+    OnlinePlayerCard c{};
+    if (!runtime_online_player_card(&c)) return;
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * ui.sx, origin.y + y * ui.sy); };
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* body = ImGui::GetFont();
+    const float x = 1190.0f, y = 800.0f, w = 440.0f, h = 140.0f;   // v3: right, under Private Match
+    // v2: no box; the texts outlined in black with a hard shadow (as the Mode Select panel)
+    const auto inked = [&](ImFont* font, float size, ImVec2 p, ImU32 color, const char* str) {
+        const float o = 2.0f * s;
+        dl->AddText(font, size, ImVec2(p.x + 4.0f * s, p.y + 6.0f * s), IM_COL32(0, 0, 0, 230), str);
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (dx || dy) dl->AddText(font, size, ImVec2(p.x + dx * o, p.y + dy * o), IM_COL32(0, 0, 0, 255), str);
+        dl->AddText(font, size, p, color, str);
+    };
+    (void)w;
+    static const ImU32 tiers[] = {IM_COL32(110, 120, 140, 255), IM_COL32(205, 127, 50, 255), IM_COL32(190, 195, 205, 255),
+                                  IM_COL32(255, 200, 60, 255), IM_COL32(150, 70, 200, 255), IM_COL32(40, 200, 180, 255),
+                                  IM_COL32(210, 50, 50, 255), IM_COL32(255, 235, 170, 255)};
+    const int t = c.tier_index >= 0 && c.tier_index <= 7 ? c.tier_index : 0;
+    const std::string badge_name = t ? "assets/normal_" + std::to_string(t) : std::string("assets/unranked");
+    if (ImTextureData* badge = PanelPicture(badge_name)) {
+        dl->AddImage(ImTextureRef(badge->GetTexRef()), at(x + 10.0f, y + 10.0f), at(x + 130.0f, y + 130.0f));
+    } else {
+        const ImVec2 mid = at(x + 70.0f, y + h * 0.5f);
+        dl->AddCircleFilled(mid, 48.0f * s, tiers[t]);
+        dl->AddCircle(mid, 48.0f * s, IM_COL32(255, 200, 60, 255), 0, 4.0f * s);
+    }
+    const float tx = x + 135.0f;
+    inked(title, 36.0f * s, at(tx, y + 12.0f), IM_COL32_WHITE, c.name);
+    inked(title, 28.0f * s, at(tx, y + 56.0f), IM_COL32(255, 140, 30, 255), c.ready ? c.tier : "...");
+    char line[96];
+    if (c.ready && c.position > 0) snprintf(line, sizeof line, "MMR %d   \xC2\xB7   %s %d", c.mmr, c.rank_word, c.position);
+    else snprintf(line, sizeof line, "MMR %d", c.ready ? c.mmr : 0);
+    inked(body, 25.0f * s, at(tx, y + 96.0f), IM_COL32(255, 255, 255, 255), line);
+}
+
+void ModeChoicePanel() {
+    char icon[32], title_text[96], text[256];
+    if (!runtime_online_mode_choice(icon, sizeof icon, title_text, sizeof title_text, text, sizeof text)) return;
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * ui.sx, origin.y + y * ui.sy); };
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* body = ImGui::GetFont();
+    // v2: no box; the texts outlined in black with a hard shadow, as the game's track / mode names
+    const float x = 1150.0f, y = 150.0f, w = 600.0f;
+    const auto inked = [&](ImFont* font, float size, ImVec2 p, ImU32 color, const char* str, float wrap) {
+        const float o = 2.0f * s;
+        dl->AddText(font, size, ImVec2(p.x + 4.0f * s, p.y + 6.0f * s), IM_COL32(0, 0, 0, 230), str, nullptr, wrap);
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (dx || dy) dl->AddText(font, size, ImVec2(p.x + dx * o, p.y + dy * o), IM_COL32(0, 0, 0, 255), str, nullptr, wrap);
+        dl->AddText(font, size, p, color, str, nullptr, wrap);
+    };
+    if (ImTextureData* picture = PanelPicture(std::string("tacho_card/modos/") + icon))
+        dl->AddImage(ImTextureRef(picture->GetTexRef()), at(x, y + 10.0f), at(x + 180.0f, y + 190.0f));
+    const float tx = x + 195.0f, tw = (w - 195.0f) * s;
+    inked(title, 38.0f * s, at(tx, y + 22.0f), IM_COL32(255, 150, 30, 255), title_text, tw);
+    inked(body, 27.0f * s, at(tx, y + 80.0f), IM_COL32(255, 255, 255, 255), text, tw);
+}
+
 /// A private room with teams: the game's "Lobby members" list grouped by team, where the game's flat list was
 /// (ui/Octane_LobbyMembers, 1920x1080 canvas: header at y 112, rows from x 80 / y 160). Each team a slanted bar in
 /// its color with its name, its members under it with the ready tick; the local player in orange, as the game does.
@@ -3476,11 +3749,10 @@ void TeamLobbyList() {
     int teams = 0;
     const int count = runtime_online_team_lobby(rows, 8, &teams);
     if (count < 0 || teams < 2 || teams > 4) return;
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float s = std::min(viewport->WorkSize.x / 1920.0f, viewport->WorkSize.y / 1080.0f);
-    const ImVec2 origin(viewport->WorkPos.x + (viewport->WorkSize.x - 1920.0f * s) * 0.5f,
-                        viewport->WorkPos.y + (viewport->WorkSize.y - 1080.0f * s) * 0.5f);
-    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * s, origin.y + y * s); };
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * ui.sx, origin.y + y * ui.sy); };
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font = banner_title_font ? banner_title_font : ImGui::GetFont();
     // the teams' colors and names, in the game's language (picked on the team screen; blue, red, green, yellow by default)
@@ -3523,7 +3795,7 @@ void TeamLobbyList() {
             std::snprintf(points, sizeof points, "%d", std::max(runtime_online_team_points(team), 0));
             const float points_size = 28.0f * s;
             const ImVec2 size = font->CalcTextSizeA(points_size, FLT_MAX, 0.0f, points);
-            const ImVec2 pp(origin.x + (x + column_w - 30.0f - slant - 10.0f) * s - size.x, origin.y + (y + 2.0f) * s);
+            const ImVec2 pp(origin.x + (x + column_w - 30.0f - slant - 10.0f) * ui.sx - size.x, origin.y + (y + 2.0f) * ui.sy);
             for (int ox = -1; ox <= 1; ++ox)
                 for (int oy = -1; oy <= 2; ++oy)
                     dl->AddText(font, points_size, ImVec2(pp.x + ox * 1.5f * s, pp.y + oy * 1.5f * s), IM_COL32(40, 14, 0, 230),
@@ -3564,6 +3836,44 @@ void TeamLobbyList() {
         for (int oy = -1; oy <= 2; ++oy)
             dl->AddText(font, hint_size, ImVec2(hp.x + ox * 1.5f * s, hp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), hint);
     dl->AddText(font, hint_size, hp, IM_COL32(255, 220, 120, 255), hint);
+    // Tacho: the track draw. The host's hint (R2: 3 / 6 / 8 tracks, off), then the drawn tracks: the one up next
+    // marked, the ones raced dimmed.
+    float y = hint_y + 30.0f;
+    const auto outlined = [&](const ImVec2& p, float size, ImU32 color, const char* text) {
+        for (int ox = -1; ox <= 1; ++ox)
+            for (int oy = -1; oy <= 2; ++oy)
+                dl->AddText(font, size, ImVec2(p.x + ox * 1.5f * s, p.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), text);
+        dl->AddText(font, size, p, color, text);
+    };
+    char draw_hint[64];
+    runtime_online_team_text(3, 0, draw_hint, sizeof draw_hint);
+    if (draw_hint[0]) {
+        outlined(at(84.0f, y), hint_size, IM_COL32(255, 220, 120, 255), draw_hint);
+        y += 30.0f;
+    }
+    char tracks[8][48];
+    int next = 0;
+    const int drawn = runtime_online_team_draw(tracks, 8, &next);
+    if (drawn <= 0) return;
+    y += 8.0f;
+    char title[64];
+    runtime_online_team_text(2, 0, title, sizeof title);
+    const float slant = 12.0f, bar_w = 520.0f, bar_h = 34.0f;
+    const ImVec2 bar[4] = {at(80.0f + slant, y), at(80.0f + bar_w, y), at(80.0f + bar_w - slant, y + bar_h), at(80.0f, y + bar_h)};
+    const ImVec2 shadow[4] = {at(84.0f + slant, y + 5), at(84.0f + bar_w, y + 5), at(84.0f + bar_w - slant, y + bar_h + 5),
+                              at(84.0f, y + bar_h + 5)};
+    dl->AddConvexPolyFilled(shadow, 4, IM_COL32(0, 0, 0, 90));
+    dl->AddConvexPolyFilled(bar, 4, IM_COL32(255, 140, 20, 255));
+    outlined(at(80.0f + slant + 10.0f, y + 4.0f), 26.0f * s, IM_COL32(255, 255, 255, 255), title);
+    y += bar_h + 6.0f;
+    for (int i = 0; i < drawn; ++i) {
+        char line[64];
+        std::snprintf(line, sizeof line, "%s %d. %s", i == next ? ">" : " ", i + 1, tracks[i]);
+        const ImU32 color = i == next ? IM_COL32(255, 150, 28, 255) : i < next ? IM_COL32(150, 160, 175, 255)
+                                                                              : IM_COL32(255, 255, 255, 255);
+        outlined(at(96.0f, y), 26.0f * s, color, line);
+        y += 30.0f;
+    }
 }
 
 // Tacho: the CTR title font (<BB_ART_DIR>/ctr-title.ttf) for the members list by team, DejaVu merged under it for
@@ -3843,6 +4153,43 @@ void SetTextPrompt(bool active, const std::string& prompt, const std::string& te
     prompt_active = active;
 }
 
+/// The system's Chinese, Japanese and Korean fonts, which the CTR font and DejaVu lack (12/12: chat lines in
+/// Japanese or Chinese were boxes), merged after them as the launcher does (launcher.cpp SetupFonts): ImGui 1.92
+/// loads a glyph from them only when a text uses it. Missing files are skipped.
+static std::vector<std::filesystem::path> CjkFonts() {
+    std::vector<std::filesystem::path> files;
+#ifdef _WIN32
+    const char* windir = std::getenv("WINDIR");
+    const std::filesystem::path dir = std::filesystem::path(windir && *windir ? windir : "C:\\Windows") / "Fonts";
+    for (const char* name : {"msyh.ttc", "YuGothM.ttc", "malgun.ttf"}) files.push_back(dir / name);
+#else
+    for (const char* lang : {"zh", "ja", "ko"}) {
+        const std::string command = std::string("fc-match --format=%{file} 'sans:lang=") + lang + "' 2>/dev/null";
+        if (FILE* pipe = popen(command.c_str(), "r")) {
+            char path[1024] = "";
+            const size_t got = std::fread(path, 1, sizeof path - 1, pipe);
+            pclose(pipe);
+            path[got] = 0;
+            const std::filesystem::path file(path);
+            if (got && std::find(files.begin(), files.end(), file) == files.end()) files.push_back(file);
+        }
+    }
+#endif
+    return files;
+}
+
+static void AddCjkFallbacks(float size) {
+    ImGuiIO& io = ImGui::GetIO();
+    std::error_code ec;
+    for (const auto& file : CjkFonts()) {
+        if (!std::filesystem::is_regular_file(file, ec)) continue;
+        ImFontConfig merge;
+        merge.MergeMode = true;
+        const std::u8string utf8 = file.u8string();
+        io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(utf8.c_str()), size, &merge);
+    }
+}
+
 /// The ImGui context, whichever backend draws it (holds imgui_mutex).
 static void MakeContext() {
     IMGUI_CHECKVERSION();
@@ -3873,6 +4220,7 @@ static void MakeContext() {
     font_config.MergeMode = ctr_text;
     io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_ttf),
                                    int(bb_font_ttf_end - bb_font_ttf), 18.0f, &font_config);
+    AddCjkFallbacks(18.0f);
 }
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -4090,7 +4438,9 @@ bool Visible() {
                            runtime_online_team_lobby(nullptr, 0, nullptr) >= 0 || runtime_online_mode_select_screen() ||
                            runtime_elimination_banner(nullptr, 0, nullptr, 0, nullptr, nullptr) ||
                            runtime_ranked_queue_banner(nullptr, nullptr, nullptr, nullptr, nullptr) ||
-                           runtime_elimination_spectator(nullptr, 0, nullptr, nullptr, nullptr));
+                           runtime_elimination_spectator(nullptr, 0, nullptr, nullptr, nullptr) ||
+                           runtime_free_camera_legend(nullptr) || runtime_friend_rows(nullptr, 0) > 0 || runtime_online_player_card(nullptr) ||
+                           runtime_online_mode_choice(nullptr, 0, nullptr, 0, nullptr, 0));
 }
 
 void Notify(const std::string& title, const std::string& name, const std::string& detail, int kind,
@@ -4235,6 +4585,10 @@ static void BuildFrame(u32 width, u32 height, float ms, void (*backend_new_frame
     if (!menu_open) EliminationBanner();
     RankedQueueBanner();   // always while searching, the port's menu open too (the user, 27/11)
     if (!menu_open) SpectatorLegend();
+    if (!menu_open) FreeCameraLegend();
+    if (!menu_open) FriendPictures();   // Tacho: the invite list's Discord pictures
+    if (!menu_open) PlayerCard();       // Tacho: the main online menu's player card
+    if (!menu_open) ModeChoicePanel();  // Tacho: the Mode Select screen's mode picture and description
     if (ultrawide_prompt && !menu_open) {
         UltrawidePrompt();
     }

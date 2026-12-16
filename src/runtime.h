@@ -118,6 +118,13 @@ int runtime_replay_race_active(void);
 /* A private room's member, for the overlay's members list by team (bbport_overlay.cpp mirrors it). */
 typedef struct { char name[40]; int team, ready, local; } TeamLobbyMember;
 int runtime_online_team_lobby(TeamLobbyMember *out, int max, int *teams);   /* any thread; -1 none */
+/* Tacho: the invite list's rows on screen (nickname, rectangle in the game's UI space) for the friends' pictures */
+typedef struct { char name[40]; float x0, y0, x1, y1; int shown; } FriendPictureRow;
+int runtime_friend_rows(FriendPictureRow *out, int max);   /* any thread; 0 none */
+/* Tacho: the main online menu's player card and the Mode Select screen's panel (runtime_online_mode.c), any thread; 0 off */
+typedef struct { char name[32]; char tier[64]; char rank_word[32]; int tier_index, mmr, position, placements, ready; } OnlinePlayerCard;
+int runtime_online_player_card(OnlinePlayerCard *out);
+int runtime_online_mode_choice(char *icon, size_t icon_size, char *title, size_t title_size, char *text, size_t text_size);
 void runtime_online_team_request(int team);      /* the local player's team, picked in the room (any thread) */
 int runtime_online_team_requested(void);         /* that pick, -1 none */
 int runtime_online_team_color(int team, unsigned char rgb[3], char *name, size_t size);  /* palette index */
@@ -172,6 +179,7 @@ void runtime_public_itemless_abort_queue(void);
 void runtime_public_itemless_poll_ranked_request(void); /* the game's thread: ryunet_ranked.txt (Discord Join) */
 int runtime_public_itemless_ranked_request_take(void);   /* Mode Select: the requested Ranked mode once, -1 none */
 void runtime_public_itemless_select(int enabled);
+void runtime_public_itemless_shown(int itemless);
 int runtime_ranked_active(void);
 int runtime_ranked_selected(void);
 /* -1 checking, 0 closed/unavailable, 1 open; fresh rechecks before entry. */
@@ -252,12 +260,21 @@ int runtime_elimination_holds_race(void *rules); /* 0xf34430 (runtime_online_mod
 void runtime_elimination_hud_lap(unsigned char *hud); /* 0xe63f20 (runtime_replay_play.c) */
 int runtime_elimination_blocks_item(void *controller); /* 0xf0b070 (runtime_replay.c): 1 = refuse */
 int runtime_profile_item_guard_start(unsigned char *image, size_t size); /* runtime_profile_guard.c */
+int runtime_save_inventory_start(unsigned char *image, size_t size); /* runtime_save_inventory.c */
+int runtime_save_inventory_merge(void); /* the save's items take the server's in, not replaced by them */
+int runtime_hidden_object_trace_start(unsigned char *image, size_t size); /* runtime_hidden_object.c: season event log */
 void runtime_race_options_stop_boost(void *boost, void (ABI *stop)(void *));
 int runtime_itemless_start(unsigned char *image, size_t size);
 int runtime_itemless_collisions_disabled(void);
 /* N.Sane Mode (runtime_nsane.c, runtime_file.c): a second stored item in private N.Sane races. */
 int runtime_nsane_start(unsigned char *image, size_t size);
 int runtime_hero_guard_start(unsigned char *image, size_t size);
+void runtime_time_digits_start(unsigned char *image, size_t size);   /* race times M:SS:mmm */
+/* Larger memory pools than the console's (runtime_memory.c, runtime_memory_pools.c). */
+#define RUNTIME_MEMORY_LEVEL_EXTRA (UINT64_C(512) << 20)
+#define RUNTIME_MEMORY_ALL_EXTRA (UINT64_C(2048) << 20)
+uint64_t runtime_memory_extra(void);
+void runtime_memory_pools_start(unsigned char *image, size_t size, int pro);
 int runtime_nsane_available(void);
 void runtime_nsane_map_loading(const char *map);
 void runtime_nsane_tick(void);                   /* the game's thread, every frame: the second slot's roulette */
@@ -306,9 +323,13 @@ void runtime_pad_report(void);
 int runtime_pad_user_present(int user);
 uint32_t runtime_pad_host_buttons(void);   /* runtime_pad.c: the first port's BTN_* bits at its last read */
 uint32_t runtime_pad_host_right_stick(void);   /* runtime_pad.c: right stick x | y << 8 (128 centred) */
+uint32_t runtime_pad_host_left_stick(void);
+int runtime_free_camera_on(void);             /* Tacho: runtime_free_camera.c */
 void runtime_services_user_change(int user, int login);
 uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
+/* Tacho: the host file of a save folder of player 1 (0 when the folder is not there) */
+int runtime_savedata_file(const char *dir, const char *name, char *out, size_t size);
 const char *runtime_file_progress_dir(void); /* saves and trophies: BB_PROGRESS_DIR or the user folder */
 /* Pack Tacho's reserves bar starts off (runtime_reserves_bar.c). */
 void runtime_reserves_bar_start(unsigned char *image, size_t size);

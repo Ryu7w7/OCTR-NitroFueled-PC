@@ -618,8 +618,8 @@ struct App {
     // lines): percent, -1 when no build is on; its stage (extract, export, translate, compile).
     std::atomic<int> shader_percent{-1};
     std::string shader_stage;
-    std::atomic<int> track_percent{-1};    // a new track downloading (scripts/track_content.py)
-    std::string track_name;
+    std::atomic<int> update_percent{-1};   // an update downloading from the mirror (tracks, components)
+    std::string update_version;          // the version it names ("" = the package's own is unknown)
     unsigned long exit_code = 0;
     bool show_exit = false, stopped = false;
 
@@ -1300,20 +1300,26 @@ bool ListHas(const std::string& csv, const std::string& name) {
 /// run.py's "@progress native-shaders ..." lines: the launcher comes back to show the shader build
 /// (ShaderProgressPopup) and goes away again when the game starts. Not shown in the log.
 bool ShaderProgressLine(const std::string& line) {
-    static const std::string tracks = "@progress tracks ";
-    if (line.compare(0, tracks.size(), tracks) == 0) {
-        // "@progress tracks <percent> <name>" while a new track downloads, "@progress tracks done" after
-        const std::string rest = line.substr(tracks.size());
+    // "@progress update <percent> <version>" while anything comes from the mirror (the server's tracks,
+    // scripts/track_content.py; DLSS, DXC or the content package, scripts/components.py), "@progress
+    // update done" after: one title and one bar for all of it, never what it is (a new track's name would
+    // give it away before its release).
+    static const std::string update = "@progress update ";
+    if (line.compare(0, update.size(), update) == 0) {
+        App& a = g_app;
+        const std::string rest = line.substr(update.size());
         if (rest.rfind("done", 0) == 0) {
-            g_app.track_percent = -1;
+            a.update_percent = -1;
             return true;
         }
         const size_t space = rest.find(' ');
         {
-            std::scoped_lock lock{g_app.mutex};
-            g_app.track_name = space == std::string::npos ? "" : Trim(rest.substr(space + 1));
+            std::scoped_lock lock{a.mutex};
+            a.update_version = space == std::string::npos ? "" : Trim(rest.substr(space + 1));
         }
-        g_app.track_percent = std::clamp(std::atoi(rest.substr(0, space).c_str()), 0, 100);
+        const int percent = std::clamp(std::atoi(rest.substr(0, space).c_str()), 0, 100);
+        // Shown even when Play sent the launcher to the tray: a download can take minutes.
+        if (a.update_percent.exchange(percent) < 0 && a.hwnd) BringLauncherToFront();
         return true;
     }
     static const std::string prefix = "@progress native-shaders ";
@@ -2064,10 +2070,10 @@ bool RankedLinkRequest(const std::string& link) {
     }
     a.game.Set("online", "1");  // Ranked is online
     SaveGameIni();
-    a.notice = mode ? T("Sala Ranked Sin objetos: el juego se abre y, en Online, Ranked ya estará elegido.",
-                        "Ranked Itemless room: the game starts and, in Online, Ranked is already chosen.")
-                    : T("Sala Ranked Normal: el juego se abre y, en Online, Ranked ya estará elegido.",
-                        "Ranked Normal room: the game starts and, in Online, Ranked is already chosen.");
+    a.notice = mode ? T("Sala Ranked Sin objetos: el juego se abre y, desde el menú principal, entras solo en la sala.",
+                        "Ranked Itemless room: the game starts and takes you into the room from the main menu.")
+                    : T("Sala Ranked Normal: el juego se abre y, desde el menú principal, entras solo en la sala.",
+                        "Ranked Normal room: the game starts and takes you into the room from the main menu.");
     a.pending_play = true;  // PollJobs presses PLAY as soon as the game folder is checked
     return false;
 }
@@ -2247,7 +2253,7 @@ void PollJobs() {
     } else if (finished == Job::Play) {
         ReleaseGameProcess();
         a.game_running = false;
-        a.track_percent = -1;
+        a.update_percent = -1;
         // Back from the tray where Play put it: a launcher left hidden there was missed and a second
         // one opened (20/11).
         if (!LauncherVisible()) BringLauncherToFront();
@@ -3127,14 +3133,17 @@ void PlayTab() {
         std::scoped_lock lock{a.mutex};
         status = a.last_status;
     }
-    if (a.game_running && a.track_percent.load() >= 0) {
-        std::string name;
+    if (a.game_running && a.update_percent.load() >= 0) {
+        std::string version;
         {
             std::scoped_lock lock{a.mutex};
-            name = a.track_name;
+            version = a.update_version;
         }
-        const int percent = a.track_percent.load();
-        ImGui::TextColored(kYellow, "%s %s", T("Descargando pista nueva:", "Downloading a new track:"), name.c_str());
+        const int percent = a.update_percent.load();
+        if (version.empty())
+            ImGui::TextColored(kYellow, "%s", T("Descargando actualización de OCTR...", "Downloading an OCTR update..."));
+        else
+            ImGui::TextColored(kYellow, T("Descargando actualización OCTR v%s", "Downloading OCTR update v%s"), version.c_str());
         char overlay[16];
         std::snprintf(overlay, sizeof overlay, "%d %%", percent);
         ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
@@ -8520,7 +8529,7 @@ void ToolsContentPage() {
             c.progress_read = now;
             c.progress_text = ReadText(c.progress);
         }
-        // "scan 40" or "tracks 40 <name>" (scripts/content_cli.py --progress)
+        // "scan 40" or "update 40 <version>" (scripts/content_cli.py --progress)
         int percent = -1;
         if (const auto space = c.progress_text.find(' '); space != std::string::npos)
             percent = std::clamp(std::atoi(c.progress_text.c_str() + space + 1), 0, 100);
@@ -8543,18 +8552,17 @@ void ToolsContentPage() {
         FormNote(T("El servidor no tiene contenido adicional ahora mismo.", "The server has no extra content right now."));
         return;
     }
-    for (const auto& row : c.rows) {
-        const bool ok = row.state == "ok";
-        const char* state = ok                         ? T("Correcto", "OK")
-                            : row.state == "missing"   ? T("Sin descargar", "Not downloaded")
-                            : row.state == "outdated"  ? T("Versión antigua", "Old version")
-                                                       : T("Dañado", "Damaged");
-        ImGui::TextUnformatted(row.name.c_str());
-        ImGui::SameLine();
-        ImGui::TextColored(kGrey, "%s", row.version.c_str());
-        ImGui::SameLine();
-        ImGui::TextColored(ok ? kGreen : kRed, "%s", state);
-    }
+    // Counted, not named: a track the server added before its release would show up here by name.
+    int counts[4] = {};   // ok, not downloaded, old version, damaged
+    for (const auto& row : c.rows)
+        ++counts[row.state == "ok" ? 0 : row.state == "missing" ? 1 : row.state == "outdated" ? 2 : 3];
+    ImGui::Text(T("Paquetes de contenido adicional: %d", "Extra content packages: %d"), int(c.rows.size()));
+    const char* labels[4] = {T("Correctos", "OK"), T("Sin descargar", "Not downloaded"),
+                             T("Versión antigua", "Old version"), T("Dañados", "Damaged")};
+    for (int k = 0; k < 4; ++k)
+        if (counts[k]) {
+            ImGui::TextColored(k ? kRed : kGreen, "%s: %d", labels[k], counts[k]);
+        }
     if (c.problems == 0)
         ImGui::TextColored(kGreen, "%s", T("Todo el contenido está completo y al día.", "All content is whole and up to date."));
 }

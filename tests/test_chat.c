@@ -9,6 +9,8 @@ static const char *reply_text = "ok 0\n";
 
 int runtime_online_mode_room_on(void) { return room_on_now; }
 void runtime_online_team_points_heard(const char *nick, const char *data) { (void)nick; (void)data; }
+void runtime_online_team_draw_heard(const char *nick, const char *data) { (void)nick; (void)data; }
+int runtime_online_room_members(char names[][24], int max) { (void)names; (void)max; return 0; }
 int runtime_online_mode_public_on(void) { return public_now; }
 int runtime_public_found_room(void) { return public_found_now; }
 int runtime_replay_chat_allowed(void) { return 1; }

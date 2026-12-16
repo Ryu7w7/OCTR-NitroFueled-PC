@@ -304,7 +304,8 @@ def main():
         shutil.copy2(script, folder / 'scripts')
     # assets: the art the port puts into the game (scripts/ctr_tv_logo.py); tacho_pack: Pack Tacho's
     # game files (scripts/tacho_pack.py)
-    for data in ('aspect_ratio_data', 'widescreen_data', 'button_prompts', 'assets', 'tacho_pack'):
+    # tacho_card: the online menus' straight buttons (scripts/lobby_card.py)
+    for data in ('aspect_ratio_data', 'widescreen_data', 'button_prompts', 'assets', 'tacho_pack', 'tacho_card', 'tacho_cnk'):
         shutil.copytree(ROOT / 'scripts' / data, folder / 'scripts' / data, dirs_exist_ok=True)
     # lang/: the port's translations, read by scripts/octr_texts.py at start-up (online_mode.py, tacho_pack.py)
     shutil.copytree(ROOT / 'lang', folder / 'lang', dirs_exist_ok=True)

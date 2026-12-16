@@ -76,8 +76,8 @@ TRUSTED_PATCHES = {
     'CrashTeamRacingEU.xml/Resolution Patch (1080p for PS4 Pro)': {'6cfa8a868b22', '70b234720583'},
     'CrashTeamRacingOnline.xml/Online: custom Demonware key': {'82b3ba109feb'},
     'CrashTeamRacingOnlineEU.xml/Online: custom Demonware key': {'e94f7ec0be7a'},
-    'CrashTeamRacingUnlockAll.xml/Unlock Everything': {'043039356707'},
-    'CrashTeamRacingUnlockAllEU.xml/Unlock Everything': {'f7b9af6efb8f'},
+    'CrashTeamRacingUnlockAll.xml/Unlock Everything': {'279c0871903f'},
+    'CrashTeamRacingUnlockAllEU.xml/Unlock Everything': {'8fdf660bca15'},
 }
 
 
@@ -87,6 +87,19 @@ APPROVED_MOD_PATCHES = {
     '54f024bf4952': 'Input Display 1.0.1 (Onur): draws the pressed buttons, USA 1.21',
     # the same code for EU 1.21 (tools/port_patch_eu.py; its one call into the game moves 0x149fca0 -> 0x149fc90)
     'dc2025aa9102': 'Input Display 1.0.1 (Onur): draws the pressed buttons, EU 1.21',
+    # the port's own packages by calum (scripts/tacho_cnk.py), on for everyone
+    'b4ba934b5977': 'CNK Sounds: countdown and final lap sounds of the Nitro Kart tracks, USA 1.21',
+    'ec055f53aa7e': 'CNK Sounds, EU 1.21',
+    'cb3a531fc42b': 'Customisation Loadouts: saved racer, skin and kart sets, USA 1.21',
+    'b29578a6a415': 'Customisation Loadouts, EU 1.21',
+}
+# Those packages' mod.json by SHA-256, which names the SHA-256 of each of their files: sounds, the Nitro Kart tracks'
+# zones in the track menu (the online vote goes by track name) and the customization screen's layout.
+OWN_MANIFESTS = {
+    '11ede93b261617263ee70a486e4546ffaa5f5c803a0a0c4fc4ecc7140aea68fe',     # cnk-restored-tacho.zip
+    'f53bb553d19f7c47c852503cf43222e1b82c375e04386c8ad495f3bd131e9b0e',     # cnk-restored-tacho-eu.zip
+    '70091b32546fbacd56f3eb59812a96a672108f1b8dd62a145973b1b2871d9d5a',     # loadouts-tacho.zip
+    '127d566500b55d5ee5717da85e95f27e6b6644d5bb3a7f40eddc57ee5c3273ac',     # loadouts-tacho-eu.zip
 }
 
 
@@ -117,7 +130,7 @@ def approved_track_file(relative, path):
 
 
 # The patches scripts/patches.py writes itself (render_plan_patches, theme_patches, end_race_patches)
-PORT_PATCHES = ('render/', 'theme/', 'end_race/')
+PORT_PATCHES = ('render/', 'theme/', 'end_race/', 'mask/')
 
 
 def patch_digest(meta, value=True):
@@ -192,18 +205,30 @@ class GameIndex:
             for f in archive.files:
                 self.where.setdefault(f['path'].lower(), []).append((archive, f))
         self._digests = {}
+        self.own = {}               # the port's own content (scripts/builtin_content.py): path -> digests
+        self.own_system = None      # its systemData.igz, which the racers of mods are added to
+
+    def add_own(self, path, data):
+        """An entry of the port's own content: counted as the game's"""
+        key = path.lower().replace('\\', '/')
+        self.own.setdefault(key, set()).add(sha(data))
+        if key == SYSTEM_DATA:
+            self.own_system = data
 
     def has(self, path):
-        return path.lower() in self.where
+        return path.lower() in self.where or path.lower() in self.own
 
     def digests(self, path):
         key = path.lower()
         if key not in self._digests:
             self._digests[key] = {sha(a.extract(f)) for a, f in self.where.get(key, [])}
-        return self._digests[key]
+        return self._digests[key] | self.own.get(key, set())
 
     def system_data(self):
-        """The game's own systemData.igz: the last update archive's (update2 in 1.21)"""
+        """The game's own systemData.igz: the last update archive's (update2 in 1.21); with the port's own
+        content, its copy (the game's racers and karts, with that content's outfits and cosmetics)"""
+        if self.own_system is not None:
+            return self.own_system
         for name in sorted(self.archives, reverse=True):
             if name.startswith('update'):
                 for f in self.archives[name].files:
@@ -396,6 +421,89 @@ def read_file_map(path):
     return out
 
 
+def own_package(path):
+    """The folder of the port's own content package (scripts/builtin_content.py) a file of a launch comes from,
+    None for any other: the launcher unpacks a package into mod-state/packages/<its SHA-256>/<id>/, and that
+    package is pinned by its SHA-256 (scripts/components.py), so its files are the release's (a changed one is
+    another package). Or of one of OWN_MANIFESTS' packages, its files checked."""
+    try:
+        import builtin_content
+        pinned = builtin_content.digests()
+    except ImportError:
+        pinned = set()
+    parts = Path(path).parts
+    for i, part in enumerate(parts[:-1]):
+        if part.lower() in pinned:
+            return Path(*parts[:i + 2])
+    for folder in (Path(path), *Path(path).parents):
+        if (folder / 'mod.json').is_file():
+            return folder if own_manifest(folder) else None
+    return None
+
+
+_manifests = {}
+
+
+def own_manifest(folder):
+    """whether the package unpacked in folder is one of OWN_MANIFESTS', every file as released"""
+    if folder not in _manifests:
+        try:
+            manifest = (folder / 'mod.json').read_bytes()
+            _manifests[folder] = sha(manifest) in OWN_MANIFESTS and all(
+                sha((folder / f['file']).read_bytes()) == f['sha256'] for f in json.loads(manifest)['files'])
+        except (OSError, ValueError, KeyError):
+            _manifests[folder] = False
+    return _manifests[folder]
+
+
+def own_content(game, file_map, archive_plan):
+    """The launch's files from the port's own content, given to `game` as the game's own, all its archives' entries
+    too (so a racer registration merged from it and a mod's is judged against it): (file map sources, plan
+    folders) to leave out of the check"""
+    from mod_components import payload_bytes
+    sources, folders, roots = set(), set(), {}
+    for relative, source in (read_file_map(file_map) if file_map else []):
+        root = own_package(source)
+        if root:
+            sources.add(source)
+            roots[str(root)] = root
+    records = json.loads(Path(archive_plan).read_text(encoding='utf-8')) if archive_plan else []
+    for record in records:
+        root = own_package(record['folder'])
+        if root:
+            folders.add(str(Path(record['folder'])))
+            roots[str(root)] = root
+    for root in roots.values():
+        try:
+            manifest = json.loads((root / 'mod.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        ops = manifest.get('operations', [])
+        # the archive edits first: the update archive's registration is read after them in the game, so its
+        # systemData is the one that counts
+        for op in [o for o in ops if o.get('kind') == 'archive_asset']:
+            archive = game.archives.get(str(op.get('archive', '')).lower())
+            if archive is not None and 0 <= op.get('index', -1) < len(archive.files):
+                try:
+                    game.add_own(op['asset'], payload_bytes(op, root, archive.extract(archive.files[op['index']])))
+                except (ValueError, OSError):
+                    pass
+        for op in [o for o in ops if o.get('kind') == 'game_file']:
+            path = root / op['payload']
+            target = op['target'].lower()
+            if not (target.startswith('archives/') and target.endswith('.pak')):
+                if path.is_file():
+                    game.add_own(op['target'], path.read_bytes())
+                continue
+            try:
+                archive = Archive(path)
+                for f in archive.files:
+                    game.add_own(f['path'], archive.extract(f))
+            except (ValueError, OSError, AssertionError, IndexError, lzma.LZMAError, zlib.error):
+                pass
+    return sources, folders
+
+
 def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
     """Why the launch's mods are more than character mods; (reasons, number of mod files looked at).
     own_dir: the launch's out folder; files the port makes there itself (scripts/online_mode.py's
@@ -411,6 +519,7 @@ def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
         return [], 0                            # no mod: the game's archives are not even opened
     game = GameIndex(game_dir)
     reasons, looked = [], 0
+    own_sources, own_folders = own_content(game, file_map if has_map else None, archive_plan if has_plan else None)
     # loose mods (scripts/mods.py): the view's files that are not the game's own
     if view_dir and Path(view_dir).resolve() != Path(game_dir).resolve():
         view = Path(view_dir)
@@ -438,6 +547,8 @@ def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
     for relative, source in (read_file_map(file_map) if file_map and Path(file_map).is_file() else []):
         if own and Path(source).resolve().is_relative_to(own):
             continue                            # made by the port itself
+        if source in own_sources:
+            continue                            # the port's own content, as released
         looked += 1
         if relative.lower().startswith('archives/') and relative.lower().endswith('.pak'):
             reasons += archive_reasons(source, game, f'mod archive {Path(relative).name}')
@@ -447,6 +558,8 @@ def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
         from mod_components import payload_bytes
         for record in json.loads(Path(archive_plan).read_text(encoding='utf-8')):
             op, folder = record['operation'], Path(record['folder'])
+            if str(folder) in own_folders:
+                continue                        # the port's own content, as released
             looked += 1
             kind = op.get('kind', '')
             if kind == 'localized_strings' or kind.startswith('shader_'):
@@ -467,19 +580,45 @@ def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
     return reasons, looked
 
 
-def stamp(paths):
-    """What the result depends on: these files' sizes and times (folders: their files')"""
+def stamp(view, lists, sources=()):
+    """What the result depends on: the launch's game view and the mods' files used in place (sources) by size and time;
+    its lists and patches (lists: files and folders) by content, as each launch writes them again"""
     h = hashlib.sha256(Path(__file__).read_bytes())
-    for p in paths:
+
+    def stat(name, path):
+        try:
+            st = os.stat(path)
+            h.update(f'{name}|{st.st_size}|{st.st_mtime_ns}\n'.encode())
+        except OSError:
+            h.update(f'{name}|-\n'.encode())
+
+    view = Path(view) if view else None
+    for f in sorted(x for x in view.rglob('*') if x.is_file()) if view and view.is_dir() else []:
+        stat(f.relative_to(view).as_posix(), f)
+    for p in lists:
         p = Path(p) if p else None
         if not p or not p.exists():
-            h.update(b'-')
+            h.update(b'-\n')
             continue
-        files = [p] if p.is_file() else sorted(x for x in p.rglob('*') if x.is_file())
-        for f in files:
-            st = f.stat()
-            h.update(f'{f}|{st.st_size}|{st.st_mtime_ns}'.encode())
+        for f in [p] if p.is_file() else sorted(x for x in p.rglob('*') if x.is_file()):
+            h.update(f'{f.name if f == p else f.relative_to(p).as_posix()}|{sha(f.read_bytes())}\n'.encode())
+    for f in sources:
+        stat(f, f)
     return h.hexdigest()
+
+
+def mod_sources(file_map, archive_plan, own_dir):
+    """The files of mods a launch uses where they are (mod_reasons): the file map's and the archive plan's, but not
+    those the port makes in its out folder"""
+    own, found = Path(own_dir).resolve(), set()
+    for _relative, source in (read_file_map(file_map) if file_map and Path(file_map).is_file() else []):
+        if not Path(source).resolve().is_relative_to(own):
+            found.add(source)
+    if archive_plan and Path(archive_plan).is_file():
+        for record in json.loads(Path(archive_plan).read_text(encoding='utf-8')):
+            if record['operation'].get('payload'):
+                found.add(str(Path(record['folder']) / record['operation']['payload']))
+    return sorted(found)
 
 
 def classify(game_dir, view_dir, out, file_map=None, archive_plan=None, layout_dir=None, patch_dirs=(),
@@ -488,7 +627,8 @@ def classify(game_dir, view_dir, out, file_map=None, archive_plan=None, layout_d
     out = Path(out)
     applied_path = out / 'patches-applied.json'
     applied = json.loads(applied_path.read_text(encoding='utf-8')) if applied_path.is_file() else []
-    key = stamp([view_dir, file_map, archive_plan, applied_path, layout_dir, *patch_dirs]) + app_version + title_id
+    key = stamp(view_dir, [file_map, archive_plan, applied_path, layout_dir, *patch_dirs],
+                mod_sources(file_map, archive_plan, out)) + app_version + title_id
     cache = out / 'online-content.json'
     try:
         kept = json.loads(cache.read_text(encoding='utf-8'))

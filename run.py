@@ -50,11 +50,13 @@ import archive_patch  # noqa: E402  (scripts/)
 import button_prompts  # noqa: E402
 import season_art  # noqa: E402
 import signed_in_name  # noqa: E402
+import golden_odds  # noqa: E402
 import ctr_tv_logo  # noqa: E402
 import tacho_pack  # noqa: E402
 import track_names  # noqa: E402
 import track_content  # noqa: E402
 import speed_mode  # noqa: E402
+import tacho_cnk  # noqa: E402
 import item_rules  # noqa: E402
 import custom_cup_art  # noqa: E402
 import online_mode  # noqa: E402
@@ -857,6 +859,14 @@ def setup_online(env, config, data):
         env['BB_THEME'] = theme
         if theme != 'default':
             say(f'Season theme from the server: {theme}')
+    # The season event apart from the theme (scripts/patches.py: 0 none, 1 Spooky ghosts, 2 golden Wumpa).
+    hidden = announced.get('hidden_objects')
+    if not env.get('BB_HIDDEN_OBJECTS') and isinstance(hidden, int) and not isinstance(hidden, bool) and 0 <= hidden <= 2:
+        env['BB_HIDDEN_OBJECTS'] = str(hidden)
+    odds = announced.get('golden_odds')
+    if not env.get('BB_GOLDEN_ODDS') and isinstance(odds, list) and len(odds) == 3 and \
+            all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in odds):
+        env['BB_GOLDEN_ODDS'] = ','.join(str(float(v)) for v in odds)
     end_race = announced.get('end_race_timeout')
     if not env.get('BB_END_RACE_TIMEOUT') and isinstance(end_race, (int, float)) and 10 <= end_race <= 120:
         env['BB_END_RACE_TIMEOUT'] = str(end_race)
@@ -1196,17 +1206,31 @@ def launch(args, restarted=False):
 
     import mod_packages
     source_game = game          # the game's own files, before any mod (scripts/online_content.py)
+    import components
     try:
         game, config = startup_call('mod_packages.prepare', mod_packages.prepare, PORT, data, env, game, config,log=say)
+    except components.MissingComponent as error:
+        fail(components.missing_message(error))
     except (ValueError, RuntimeError, OSError) as error:
         fail('Mod launch blocked: ' + str(error) + '\nChoose compatible settings or disable the indicated mod in Mods.')
     original_game = game.resolve()
     import mod_file_paths
     mod_file_paths.configure(env)
-    game = Path(run_python('scripts/mods.py', game, '--out', out,
-                           '--mods-dir', env.get('BB_MODS_DIR', data / 'mods'),
-                           '--config', env.get('BB_MODS_CONFIG', data / 'mods.json'),
-                           '--enabled', env.get('BB_MODS_ENABLED', '1'), capture=True).stdout.strip())
+    import mods
+    mods.remove_stale_views(out, game, log=say)
+    if env.get('BB_MODS_ENABLED', '1') == '0' and (os.environ.get('BB_NO_FILE_LINKS') == '1'
+                                                   or not mods.links_available(out, game)):
+        # A drive without links (FAT32/exFAT, 12/12): no view of the game; the new tracks go through
+        # the runtime's file map with the packages' files. Loose mods still need the view.
+        say('Game drive without file links: the new tracks are read through the file map')
+        game = startup_call('mods.file_map_view', mods.file_map_view, game, out,
+                            track_content.level_archives(), env)
+        mod_file_paths.configure(env)
+    else:
+        game = Path(run_python('scripts/mods.py', game, '--out', out,
+                               '--mods-dir', env.get('BB_MODS_DIR', data / 'mods'),
+                               '--config', env.get('BB_MODS_CONFIG', data / 'mods.json'),
+                               '--enabled', env.get('BB_MODS_ENABLED', '1'), capture=True).stdout.strip())
     # The Options menu's Graphics tab, the main menu's Quit Game and the new tracks' lists
     # (scripts/graphics_tab.py): an extra archive the runtime serves as archives/update3.pak (no copy
     # of the game folder), or after a mod's own update archives (update4.pak...): made from the mods'
@@ -1215,6 +1239,7 @@ def launch(args, restarted=False):
     # (gpu/shim/bbport_graphics_tab.cpp), and without them the runtime leaves the menus alone.
     env.pop('BB_GRAPHICS_TAB_ARCHIVE', None)
     env.pop('BB_GRAPHICS_TAB_SLOT', None)
+    result = None
     if title_id in ('CUSA13795', 'CUSA14876') and app_version == '01.21':
         result = run_python('scripts/graphics_tab.py', game, '--out', out, '--settings', config,
                             capture=True, check=False)
@@ -1230,6 +1255,9 @@ def launch(args, restarted=False):
     # The port's tracks are in that archive: without it the game would start without them (26/11: a player
     # entered online without Neo Bowser City). They are part of the game, as track_content.sync says.
     if track_content.packages() and not env.get('BB_GRAPHICS_TAB_ARCHIVE'):
+        incomplete = track_content.INCOMPLETE.search(result.stdout) if result else None
+        if incomplete:
+            fail(track_content.INCOMPLETE_MESSAGE.format(incomplete[1], incomplete[1]))
         fail(track_content.NOT_ADDED_MESSAGE.format('graphics_tab.py', 'graphics_tab.py'))
     # The tracks' own files are served before any mod's of the same name (runtime_file.c), and without
     # them (or the archive with their lists) the game is "modified" online: every player has the same
@@ -1276,10 +1304,10 @@ def launch(args, restarted=False):
         # always: public rooms draw from the same pool for everyone. The game reads it through an
         # archive patch; the archives stay as they are. When it cannot be built, the game's own.
         env.pop('BB_ARCHIVE_PATCHES', None)
-        # The port's new tracks are in it for Ranked rooms only (the game's map draw skips them elsewhere,
-        # src/runtime_online_mode.c vote_pick_map): Ranked needs the latest version, a public room may not.
+        # The port's new tracks are drawn in every room since v0.9.9 (v0.9.8, the server's minimum, has them).
+        # BB_TRACKS_ONLINE=0 brings back Ranked only (src/runtime_online_mode.c vote_pick_map skips them elsewhere).
         try:
-            ranked_only = [] if os.environ.get('BB_TRACKS_ONLINE') == '1' else \
+            ranked_only = [] if os.environ.get('BB_TRACKS_ONLINE', '1') != '0' else \
                 sorted({track_content.zone(m) for _folder, m in track_content.packages()})
         except (OSError, ValueError, KeyError):
             ranked_only = []
@@ -1307,6 +1335,11 @@ def launch(args, restarted=False):
             base_patches.update(startup_call('signed_in_name.prepare', signed_in_name.prepare, game, out, config, env, base_patches))
         except (OSError, ValueError) as error:
             say(f'Nickname in the menus: {error}; not shown')
+        # The golden Wumpa season event: how often it comes out in a race (scripts/golden_odds.py), by archive patch.
+        try:
+            base_patches.update(startup_call('golden_odds.prepare', golden_odds.prepare, game, out, config, env, base_patches))
+        except (OSError, ValueError, KeyError) as error:
+            say(f"Golden Wumpa: {error}; the game's own odds")
         # The port's own CTR TV logo (bbport.ini ctr_tv_logo, scripts/ctr_tv_logo.py), by archive patch.
         try:
             base_patches.update(startup_call('ctr_tv_logo.prepare', ctr_tv_logo.prepare, game, out, config, env, base_patches))
@@ -1385,7 +1418,8 @@ def launch(args, restarted=False):
                     env[key] = value
             layout_saved.clear()
             layout = startup_call('aspect_ratio.prepare', aspect_ratio.prepare, game, out, config, env, title_id, app_version, base_patches, boot_dir=boot)
-            if mod_packages.ACTIVE and aspect_ratio.selection(aspect_ratio.read_ini(config)) and not layout:
+            if mod_packages.ACTIVE and aspect_ratio.selection(aspect_ratio.read_ini(config)) and not layout \
+                    and not tacho_cnk.only_built_in(env):
                 raise ValueError('The selected mods cannot use this aspect ratio; see the preparation message above.')
             if layout:
                 layout_saved.update({key: env.get(key) for key in layout['env']})
@@ -1452,6 +1486,11 @@ def launch(args, restarted=False):
                         env['BB_PRIVATE_ARCHIVE_PATCHES'] = '|'.join(map(str, speed_patches))
                         env['BB_NSANE_ARCHIVE_PATCHES'] = '|'.join(map(str, speed_mode.nsane_view(out / 'speed-mode')))
                         say(f'ITEMLESS: HUD prepared; native Time Trial track rules cover {track_count} tracks')
+            if env.get('BB_ONLINE') != '1' and title_id in ('CUSA13795', 'CUSA14876') and app_version == '01.21':
+                try:  # Tacho: the Sound page's menu music (online, online_mode.py serves it)
+                    startup_call('tacho_cnk.offline_map', tacho_cnk.offline_map, game, out, env)
+                except (OSError, ValueError, KeyError) as error:
+                    say(f"Menu music: only the game's own ({error})")
             if archives:
                 env['BB_ARCHIVE_PATCHES'] = archives
             else:
@@ -1502,10 +1541,13 @@ def launch(args, restarted=False):
             renderer_changes.clear()
             previous = env.copy()
             # NVIDIA DLSS (nvngx_dlss.dll, 59 MB) is not in the package since 27/11 (scripts/components.py): the
-            # first launch with DLSS chosen downloads it; without it the game runs without DLSS, as before.
+            # first launch with DLSS chosen downloads it; a download that does not arrive whole stops the launch.
             if ini_value(config, 'temporal') == 'dlss' and os.name == 'nt':
                 import components
-                components.ensure('dlss', PORT, log=say)
+                try:
+                    components.require('dlss', PORT, log=say)
+                except components.MissingComponent as error:
+                    fail(components.missing_message(error))
             if ini_value(config, 'renderer') == 'd3d11':
                 env['BB_D3D11'] = '1'
                 shaders = out / 'd3d11-shaders' / 'hlsl'
@@ -1531,7 +1573,12 @@ def launch(args, restarted=False):
                             if percent != last[0]:
                                 last[0] = percent
                                 emit(f'@progress native-shaders {percent} {stage}\n')
-                        built = native_shaders.build(PORT, game, shaders, say, progress=progress)
+                        import components
+                        try:
+                            built = native_shaders.build(PORT, game, shaders, say, progress=progress)
+                        except components.MissingComponent as error:
+                            emit('@progress native-shaders done failed\n')
+                            fail(components.missing_message(error))
                         emit(f'@progress native-shaders done {"ok" if built else "failed"}\n')
                     if native_shaders.ready(shaders, game):
                         env.update(native_shaders.environment(shaders, ini_value(config, 'temporal') or ''))
@@ -1688,7 +1735,8 @@ def launch(args, restarted=False):
             say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} (restart from the menu)')
     finally:
         if mod_view:
-            shutil.rmtree(mod_view, ignore_errors=True)
+            import mods
+            mods.remove_view(mod_view)   # its links only, never the game's files
 
 
 if __name__ == '__main__':

@@ -166,7 +166,7 @@ class Aspect16x10Tests(unittest.TestCase):
                         self.assertEqual(env, {'BB_HUD_SCALE': 'old shader override'})
                         self.assertEqual(plan['archive_patches'], {})
                         self.assertIn('playlist.bbpatch', aspect_ratio.archive_list(base, plan))
-                        self.assertEqual(plan['env'], {'BB_TEMPORAL': 'off', 'BB_HUD_SCALE': ''})
+                        self.assertEqual(plan['env'], {'BB_TEMPORAL': 'off', 'BB_HUD_SCALE': '', 'BB_PICTURE': output})
                         settings = patches.read_settings(plan['config'])
                         self.assertEqual(settings['layout_internal'], internal)
                         for key, value in {'render_res': '1080', 'temporal': 'off', 'upscaler': 'off',

@@ -208,6 +208,69 @@ class HiddenFileTests(unittest.TestCase):
             self.assertIn(archive_patch.path_hash(names[1]), hashes)
 
 
+class AreaNameTests(unittest.TestCase):
+    @unittest.skipUnless(__import__('os').environ.get('BB_TEST_GAME'), 'needs the game (BB_TEST_GAME)')
+    def test_the_intro_area_is_the_new_tracks_area(self):
+        # the line under the name in the race intro: Power Charged in every language, not the source track's area
+        import os
+        import re
+        from racer_registry import File
+        pattern = re.compile(r'maps/octane/t114_sewer_speedway/t114_sewer_speedway_zoneinfo_([a-z]+)\.lng\Z')
+        texts = tc.newest(os.environ['BB_TEST_GAME'], pattern)
+        self.assertTrue(texts)
+        for _low, (_full, _logical, data) in texts.items():
+            z = File(tc.with_name(data, 'Neo Bowser City', lambda s: s))
+            fields = {z.handle(z.u32(o + 0x20))[0]: z.string_at(o + 0x10)
+                      for o in z.items(z.find('igLocalizedStringDataList'))}
+            self.assertEqual(fields['CZoneInfo::_displayName'], 'Neo Bowser City')
+            self.assertEqual(fields[tc.AREA_NAME_FIELD], tc.AREA_TITLE)
+
+
+class LevelFileTests(unittest.TestCase):
+    """track.json level_files: the registration's copy replaces the level archive's (Baku's intro icon)."""
+
+    def archive(self, path, files):
+        from graphics_tab import write_archive
+
+        class Template:
+            flags = 1
+        write_archive(path, [(name, name, 0, data) for name, data in files.items()], Template())
+
+    def test_the_registration_copy_replaces_the_level_one(self):
+        import os
+        from unittest.mock import patch
+        import archive_patch
+        from graphics_tab import Archive
+        material = 'materialinstances/UI/T506_Luminous_Minimap_materials.igz'
+        with tempfile.TemporaryDirectory() as root:
+            folder = package(root, level_files=[material], name_source='')
+            self.archive(folder / 'archives' / 'update3.pak', {material: b'new material'})
+            level = folder / 'archives' / 't929_neo_bowser_city.pak'
+            self.archive(level, {material: b'old material', 'maps/other.igz': b'other'})
+            (Path(root) / 'game' / 'archives').mkdir(parents=True)
+            with patch.dict(os.environ, {'BB_CONTENT_DIR': root}):
+                found = tc.prepare(Path(root) / 'game', Path(root) / 'out', None, {}, {})
+            target = found['/app0/archives/t929_neo_bowser_city.pak']
+            a = Archive(level)
+            try:
+                index = {a.logical(i): i for i in range(len(a.names))}
+                count = len(a.names)
+            finally:
+                a.f.close()
+            self.assertEqual(archive_patch.replaced_entry(level, count, index[material], target), b'new material')
+            self.assertIsNone(archive_patch.replaced_entry(level, count, index['maps/other.igz'], target))
+
+    def test_a_level_file_missing_from_the_registration_is_refused(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            folder = package(root, level_files=['materialinstances/ui/missing.igz'])
+            self.archive(folder / 'archives' / 'update3.pak', {'maps/x.igz': b'x'})
+            (Path(root) / 'game' / 'archives').mkdir(parents=True)
+            with patch.dict(os.environ, {'BB_CONTENT_DIR': root}), self.assertRaises(ValueError):
+                tc.prepare(Path(root) / 'game', Path(root) / 'out', None, {}, {})
+
+
 class PackageTests(unittest.TestCase):
     def test_a_package_is_found(self):
         with tempfile.TemporaryDirectory() as root:

@@ -224,6 +224,8 @@ class Copier:
             at = new + site - off
             if tag == 'RSTT':
                 t.set_u64(at, t.string_index(s.strings[s.u64(site)]))
+            elif tag == 'RPID' and not s.u64(site) & MASK:
+                pass  # an empty memory reference: its size and flags, no pointer
             elif tag in ('ROFS', 'RPID'):
                 value = s.u64(site)
                 ref = value & MASK
@@ -372,10 +374,12 @@ def write(dest, entries, template):
                   template)
 
 
-def prepare(game, files, sources, log=print):
+def prepare(game, files, sources, log=print, base_mods=()):
     """The merged registration written to files/<target> when two or more of the update archives
     the enabled mods add hold one. sources: [(mod, target, path, [archives the mod adds])] in mod
-    order. Returns the target it replaced (the highest-numbered archive), or None."""
+    order. Returns the target it replaced (the highest-numbered archive), or None.
+    base_mods: the port's own content (scripts/builtin_content.py): its registration, which also changes
+    the game's racers and karts (outfits, kart cosmetics), is the base instead of the game's."""
     found = []
     for mod, target, path, archives in sources:
         number = update_number(target)
@@ -387,8 +391,11 @@ def prepare(game, files, sources, log=print):
     if len(found) < 2:
         return None
     found.sort(key=lambda f: f[0])  # the game loads update archives by number
+    own = [e for _, _, _, m, e, _ in found if m in base_mods]
+    base = ({p: d for p, d in own[-1].items() if p in (SYSTEM, LISTING) or LANGUAGE.match(p)}
+            if own else game_registration(game))
     try:
-        merged, _ = merge(game_registration(game), [(m, e, a) for _, _, _, m, e, a in found], log)
+        merged, _ = merge(base, [(m, e, a) for _, _, _, m, e, a in found], log)
     except ValueError as error:
         raise ValueError('Racer mods ' + ', '.join(f[3] for f in found) +
                          ' each register racers, and they could not be merged: ' + str(error)) from error

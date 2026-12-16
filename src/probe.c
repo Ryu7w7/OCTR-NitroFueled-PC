@@ -974,6 +974,39 @@ static int mapped(Segment *segments, uint64_t count, uint64_t address, uint64_t 
             address - segments[i].address <= segments[i].size - bytes) return 1;
     return 0;
 }
+/* The unlock rules of items bought or won (COctanePitStopUnlockable, 1.21; EU 0x10 lower): a player's patch may open
+ * them all but the Grand Prix season's (both +0x1a and +0x1b set, tools/gp_season.py; the game's own Champion Kart
+ * decals have +0x1b only and open too). Checked here and not only in
+ * patches/CrashTeamRacingUnlockAll.xml, which is edited to open those too. Image offsets. */
+enum { SEASON_FIRST=0xfa39a0, SEASON_END=0xfa4800, SEASON_CHECK=7 };
+static const uint32_t season_checks[]={0xfa39de,0xfa3a40,0xfa3c5a,0xfa3cbd,0xfa3eda,0xfa3f34,
+                                       0xfa414a,0xfa41a4,0xfa43ca,0xfa4424,0xfa465d,0xfa46fd};
+static const unsigned char season_original[SEASON_CHECK]={0x80,0xbb,0x81,0,0,0,0};          /* cmp byte [rbx+0x81], 0 */
+static const unsigned char season_kept[SEASON_CHECK]={0x66,0x41,0x81,0x7e,0x1a,1,1};       /* cmp word [r14+0x1a], 0x0101 */
+/* How much lower this edition's checks are (0 USA, 0x10 EU); -1: another game version, nothing to keep. */
+static int season_shift(Segment *segments, uint64_t ns) {
+    for (int shift=0;shift<=0x10;shift+=0x10) {
+        size_t found=0;
+        if (!mapped(segments,ns,SEASON_FIRST-shift,SEASON_END-SEASON_FIRST)) continue;
+        for (size_t i=0;i<sizeof(season_checks)/sizeof(*season_checks);++i)
+            found+=!memcmp(image+season_checks[i]-shift,season_original,SEASON_CHECK);
+        if (found==sizeof(season_checks)/sizeof(*season_checks)) return shift;
+    }
+    return -1;
+}
+/* 1: the write goes on (data may be changed to the one that keeps the season's items), 0: it is left out. */
+static int season_write(int shift, uint64_t offset, uint64_t length, unsigned char *data) {
+    if (shift<0 || offset>=(uint64_t)(SEASON_END-shift) || offset+length<=(uint64_t)(SEASON_FIRST-shift)) return 1;
+    for (size_t i=0;i<sizeof(season_checks)/sizeof(*season_checks);++i) {
+        if (offset!=season_checks[i]-(uint64_t)shift || length!=SEASON_CHECK) continue;
+        if (!memcmp(data,season_kept,SEASON_CHECK)) return 1;
+        memcpy(data,season_kept,SEASON_CHECK);
+        printf("Patches: the write at 0x%" PRIx64 " leaves the Grand Prix season's items locked\n",offset+0x400000);
+        return 1;
+    }
+    printf("Patches: left out a write at 0x%" PRIx64 " (the Grand Prix season's items)\n",offset+0x400000);
+    return 0;
+}
 /* BBPATCH2 (patches.py): the patches' image base, then byte writes at image offsets, applied
  * after relocation. A write may replace a whole base-relative pointer slot (60/90 FPS++ swap
  * function pointers): the patch holds the address at the patches' base, rebased here. */
@@ -983,10 +1016,12 @@ static void apply_patches(const char *path, Segment *segments, uint64_t ns, cons
     if (!f || fread(magic,1,8,f)!=8 || memcmp(magic,"BBPATCH2",8)) fail("invalid patch file");
     uint64_t base=read64(f), count=read64(f), bytes=0, rebased=0;
     unsigned char data[4096];
+    const int season=season_shift(segments,ns);
     for (uint64_t i=0;i<count;++i) {
         uint64_t offset=read64(f), length=read64(f);
         if (!length || length>sizeof(data) || !mapped(segments,ns,offset,length) || fread(data,1,length,f)!=length)
             fail("bad patch entry");
+        if (!season_write(season,offset,length,data)) continue;
         uint64_t slots[sizeof(data)/8]; size_t nslots=0;
         for (uint64_t r=0;r<nr;++r) {
             if (!(relocs[r].target<offset+length && offset<relocs[r].target+8)) continue;
@@ -1388,6 +1423,8 @@ int main(int argc, char **argv) {
     }
     if (!executable_entry) fail("entry is not executable");
     printf("Mapped %" PRIu64 " bytes, %" PRIu64 " segments; applied %" PRIu64 " relocations\n", size, ns, nr);
+    const char *neo = getenv("BB_NEO");
+    runtime_memory_pools_start(image, size, neo && neo[0] == '1'); /* before the modules: libc takes the game's memory */
     if (native_libc) {
         for (uint64_t m=0;m<module_count;++m) {
             int init_executable=0;
@@ -1416,6 +1453,8 @@ int main(int argc, char **argv) {
     if (!runtime_race_options_start(image, size)) fail("native race option callback could not be installed");
     runtime_elimination_start(image, size); /* elimination mode (test): never fatal */
     runtime_profile_item_guard_start(image, size); /* a save's equipped item missing here: no stop in a room */
+    runtime_save_inventory_start(image, size); /* BB_ONLINE_INVENTORY=save: the Grand Prix items too */
+    runtime_hidden_object_trace_start(image, size); /* golden Wumpa / ghosts: the event manager's state in the log */
     runtime_meta_dump_start(image, size); /* BB_META_DUMP=1 (lab) */
     if (!runtime_public_itemless_start(image, size)) fail("native public Itemless callbacks could not be installed");
     if (!runtime_time_trial_start(image, size)) fail("Time Trial challenge callback could not be installed");
@@ -1427,6 +1466,7 @@ int main(int argc, char **argv) {
     /* After the replays: N.Sane chains through their item-box hook (runtime_nsane.c). */
     if (!runtime_nsane_start(image, size)) fail("native N.Sane item callbacks could not be installed");
     if (!runtime_hero_guard_start(image, size)) fail("start screen racer guard could not be installed");
+    runtime_time_digits_start(image, size); /* race times with thousandths (BB_TIME_MS=0 off) */
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};

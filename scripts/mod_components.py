@@ -11,6 +11,48 @@ def sha(path):
     with Path(path).open('rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest()
 
+# The digests of mod files already read whole, by path, size and modification time: every launch asks for those of
+# the mods folder and of the unpacked packages several times (20 s of reading for 1.5 GB of mods, 13/12).
+_digests, _digest_store, _digests_saved = {}, None, None
+DIGEST_AGE = 3e9   # ns: a file just written is not kept on disk yet (it may change again within its time stamp)
+
+def kept_digests(path):
+    """Keep the digests in this file from now on (save_digests)"""
+    global _digest_store, _digests_saved
+    if _digest_store != Path(path):
+        _digest_store, _digests_saved = Path(path), None
+        try:
+            saved = json.loads(_digest_store.read_text(encoding='utf-8'))
+            _digests.update({k: v for k, v in saved.items() if len(v) == 3 and len(v[2]) == 64})
+            _digests_saved = saved
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+
+def save_digests():
+    global _digests_saved
+    if _digest_store is None:
+        return
+    import time
+    now = time.time_ns()
+    kept = {k: v for k, v in _digests.items() if now - v[1] > DIGEST_AGE and os.path.exists(k)}
+    if kept != _digests_saved:
+        try:
+            save_json(_digest_store, kept)
+            _digests_saved = kept
+        except OSError:
+            pass   # read again next time
+
+def kept_sha(path):
+    """sha(path), read again only when the file's size or time changed"""
+    path = os.path.abspath(path)
+    st = os.stat(path)
+    known = _digests.get(path)
+    if known and known[0] == st.st_size and known[1] == st.st_mtime_ns:
+        return known[2]
+    digest = sha(path)
+    _digests[path] = [st.st_size, st.st_mtime_ns, digest]
+    return digest
+
 def save_json(path, obj):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

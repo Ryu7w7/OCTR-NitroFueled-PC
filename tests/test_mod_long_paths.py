@@ -50,8 +50,37 @@ class LongPathTests(unittest.TestCase):
             file_map(game, mapping, root / 'dirs', [(Path('ui/cup.igz'), source)])
             stamp = mapping.stat()
             _, files = read_map(str(mapping), str(game), stamp.st_mtime_ns, stamp.st_size)
-            self.assertEqual(files['ui/cup.igz'], plain_path(source))
+            # Past 259 characters the engine is given the extended form, which Windows opens
+            # without the system's long-path setting; a shorter one keeps the usual form.
+            self.assertGreater(len(str(plain_path(source))), 259)
+            self.assertEqual(files['ui/cup.igz'], long_path(plain_path(source)))
+            short = root / 'short.igz'
+            short.write_bytes(b'short')
+            file_map(game, mapping, root / 'dirs', [(Path('ui/short.igz'), short)])
+            stamp = mapping.stat()
+            _, files = read_map(str(mapping), str(game), stamp.st_mtime_ns, stamp.st_size)
+            self.assertEqual(files['ui/short.igz'], plain_path(long_path(short).resolve()))
             shutil.rmtree(long_path(root / ('a' * 120)))
+
+    def test_overlays_prepared_past_the_limit(self):
+        """A port in a deep folder (C:\\Users\\<name>\\Desktop\\...-windows\\...) with a mod file of a long name
+        (sound_streams/wavs/Music/mus_...,music_bank,NoLoc,48000,40,0,1.snd) failed with [Errno 2] and left
+        the port's own packages out of the launch."""
+        import mod_content
+        with tempfile.TemporaryDirectory() as temp:
+            state = long_path(Path(temp)) / ('s' * 150) / 'mod-state'
+            state.mkdir(parents=True)
+            target = 'sound_streams/wavs/Music/mus_frontscreen_menu_lp_cnk,music_bank,NoLoc,48000,40,0,1.snd'
+            cache = state / 'extensions/overlays' / ('0' * 24)
+            self.assertGreater(len(str(plain_path(cache / 'files' / target))), 259)
+            cache.parent.mkdir(parents=True)
+            staging = Path(tempfile.mkdtemp(prefix='building-', dir=cache.parent))
+            dest = mod_content.under(staging / 'files', target)
+            dest.parent.mkdir(parents=True)
+            dest.write_bytes(b'snd')
+            mod_content.publish_profile(staging, cache, print)
+            self.assertEqual((cache / 'files' / target).read_bytes(), b'snd')
+            shutil.rmtree(long_path(Path(temp)) / ('s' * 150))
 
 
 if __name__ == '__main__':

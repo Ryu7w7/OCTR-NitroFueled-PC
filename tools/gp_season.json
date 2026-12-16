@@ -1,0 +1,440 @@
+{
+ "slots": [
+  [
+   "GX8_Skin_LZ_P1"
+  ],
+  [
+   "GY5_Skin_IBA_P1"
+  ],
+  [
+   "GX5_Skin_AM_P1"
+  ],
+  [
+   "Skin_Megumi_S97Christmas_02"
+  ],
+  [
+   "Skin_Coco_Titan"
+  ],
+  [
+   "SystemData_availableDrivers_Miku"
+  ],
+  [
+   "Skin_Cortex_Angel"
+  ],
+  [
+   "Skin_Megumi_S97Christmas_03"
+  ],
+  [
+   "SilverRimeWhite"
+  ],
+  [
+   "Skin_Megumi_S97Christmas_04"
+  ],
+  [
+   "BlueNebulaPaint"
+  ],
+  [
+   "Skin_Megumi_S97Christmas_01"
+  ],
+  [
+   "Skin_PapuPapu_Sumo"
+  ],
+  [
+   "Skin_Miku_Diva"
+  ],
+  [
+   "OrangeNebulaPaint"
+  ],
+  [
+   "RedNebulaPaint"
+  ],
+  [
+   "Skin_HereIAm_HereIAmChristmasPresent"
+  ],
+  [
+   "Skin_Miku_Christmas"
+  ]
+ ],
+ "costs": [
+  833,
+  1667,
+  2500,
+  3333,
+  4167,
+  5000,
+  7000,
+  9000,
+  11000,
+  13000,
+  15000,
+  17000,
+  21167,
+  25333,
+  29500,
+  33667,
+  37833,
+  42000
+ ],
+ "extras": [
+  [],
+  [],
+  [],
+  [],
+  [],
+  [],
+  [],
+  [],
+  [
+   "ShavedIceWhite"
+  ],
+  [],
+  [
+   "BlueNebulaWheels"
+  ],
+  [],
+  [],
+  [],
+  [
+   "OrangeNebulaWheels"
+  ],
+  [
+   "RedNebulaWheels"
+  ],
+  [],
+  []
+ ],
+ "video_id": 20,
+ "champion": "SystemData_availableKarts_Revenant",
+ "late": {},
+ "open": [
+  "kartChampion",
+  "Color_Champion",
+  "SystemData_kartCustomizationGlobalData_kartWheelsCustomizationData_24"
+ ],
+ "challenge_points": 4,
+ "challenges": {
+  "themed": [
+   {
+    "name": "win_T_multiplayers_race_TRACKNAME",
+    "coins": 125,
+    "target": 3,
+    "track": "t927_bakuxmas"
+   },
+   {
+    "name": "finish_first_in_multiplayers_race_CHARACTER",
+    "coins": 150,
+    "target": 1,
+    "character": "Miku"
+   },
+   {
+    "name": "complete_T_mirror_mode_monthly",
+    "coins": 125,
+    "target": 10
+   },
+   {
+    "name": "drift_for_T_seconds_with_CHARACTER",
+    "coins": 100,
+    "target": 180,
+    "character": "Megumi"
+   },
+   {
+    "name": "complete_T_ring_race_theme",
+    "coins": 125,
+    "target": 5
+   },
+   {
+    "name": "complete_relic_race_GP_TRACKNAME",
+    "coins": 100,
+    "target": 1,
+    "track": "t506_luminous"
+   },
+   {
+    "name": "complete_CTR_challenge_GP_TRACKNAME",
+    "coins": 100,
+    "target": 1,
+    "track": "t141_blizzard_bluff"
+   },
+   {
+    "name": "use_shortcut_TRACKNAME_theme",
+    "coins": 100,
+    "target": 1,
+    "track": "t143_polar_pass"
+   },
+   {
+    "name": "beat_ntropy_ghost_TRACKNAME_theme",
+    "coins": 175,
+    "target": 1,
+    "track": "t143_polar_pass"
+   }
+  ],
+  "quick": [
+   [
+    "win_a_race",
+    "win_a_battle",
+    "complete_multiplayers_race"
+   ],
+   [
+    "use_shortcut",
+    "customize_kart_try_in_game",
+    "destroy_crate_with_powerup_routine"
+   ]
+  ],
+  "quick_coins": 25
+ },
+ "pit_stop": [
+  {
+   "item": "SilverRimeBlue",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_blue"
+  },
+  {
+   "item": "ShavedIceBlue",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_blue"
+  },
+  {
+   "item": "SilverRimeAqua",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_aqua"
+  },
+  {
+   "item": "ShavedIceAqua",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_aqua"
+  },
+  {
+   "item": "SilverRimeGreen",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_green"
+  },
+  {
+   "item": "ShavedIceGreen",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_green"
+  },
+  {
+   "item": "SilverRimeYellow",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_yellow"
+  },
+  {
+   "item": "ShavedIceYellow",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_yellow"
+  },
+  {
+   "item": "SilverRimeOrange",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_orange"
+  },
+  {
+   "item": "ShavedIceOrange",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_orange"
+  },
+  {
+   "item": "SilverRimeRed",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_red"
+  },
+  {
+   "item": "ShavedIceRed",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_red"
+  },
+  {
+   "item": "SilverRimePink",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_pink"
+  },
+  {
+   "item": "ShavedIcePink",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_pink"
+  },
+  {
+   "item": "SilverRimePurple",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_purple"
+  },
+  {
+   "item": "ShavedIcePurple",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_purple"
+  },
+  {
+   "item": "SilverRimeBlack",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "silver_rime_paint_black"
+  },
+  {
+   "item": "ShavedIceBlack",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "shaved_ice_wheel_black"
+  },
+  {
+   "item": "AquaNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_aqua_nebula_paint"
+  },
+  {
+   "item": "AquaNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_aqua_nebula_wheel"
+  },
+  {
+   "item": "GreenNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_green_nebula_paint"
+  },
+  {
+   "item": "GreenNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_green_nebula_wheel"
+  },
+  {
+   "item": "YellowNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_yellow_nebula_paint"
+  },
+  {
+   "item": "YellowNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_yellow_nebula_wheel"
+  },
+  {
+   "item": "PinkNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_pink_nebula_paint"
+  },
+  {
+   "item": "PinkNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_pink_nebula_wheel"
+  },
+  {
+   "item": "PurpleNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_purple_nebula_paint"
+  },
+  {
+   "item": "PurpleNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_purple_nebula_wheel"
+  },
+  {
+   "item": "WhiteNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_white_nebula_paint"
+  },
+  {
+   "item": "WhiteNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_white_nebula_wheel"
+  },
+  {
+   "item": "BlackNebulaPaint",
+   "kind": "paint",
+   "price": 1500,
+   "icon": "christmas_black_nebula_paint"
+  },
+  {
+   "item": "BlackNebulaWheels",
+   "kind": "wheels",
+   "price": 2500,
+   "icon": "christmas_black_nebula_wheel"
+  }
+ ],
+ "nitro_bonus": {
+  "25": [
+   "GX8_Skin_LZ_P1",
+   "GY5_Skin_IBA_P1",
+   "GX5_Skin_AM_P1",
+   "Skin_Megumi_S97Christmas_02",
+   "Skin_Coco_Titan",
+   "Skin_Cortex_Angel",
+   "Skin_Megumi_S97Christmas_03",
+   "Skin_Megumi_S97Christmas_04",
+   "Skin_Megumi_S97Christmas_01",
+   "Skin_PapuPapu_Sumo",
+   "Skin_Miku_Diva",
+   "Skin_HereIAm_HereIAmChristmasPresent",
+   "Skin_Miku_Christmas"
+  ],
+  "20": [
+   "SystemData_availableKarts_Revenant"
+  ],
+  "5": [
+   "SilverRimeWhite",
+   "BlueNebulaPaint",
+   "OrangeNebulaPaint",
+   "RedNebulaPaint",
+   "ShavedIceWhite",
+   "BlueNebulaWheels",
+   "OrangeNebulaWheels",
+   "RedNebulaWheels",
+   "SilverRimeBlue",
+   "ShavedIceBlue",
+   "SilverRimeAqua",
+   "ShavedIceAqua",
+   "SilverRimeGreen",
+   "ShavedIceGreen",
+   "SilverRimeYellow",
+   "ShavedIceYellow",
+   "SilverRimeOrange",
+   "ShavedIceOrange",
+   "SilverRimeRed",
+   "ShavedIceRed",
+   "SilverRimePink",
+   "ShavedIcePink",
+   "SilverRimePurple",
+   "ShavedIcePurple",
+   "SilverRimeBlack",
+   "ShavedIceBlack",
+   "AquaNebulaPaint",
+   "AquaNebulaWheels",
+   "GreenNebulaPaint",
+   "GreenNebulaWheels",
+   "YellowNebulaPaint",
+   "YellowNebulaWheels",
+   "PinkNebulaPaint",
+   "PinkNebulaWheels",
+   "PurpleNebulaPaint",
+   "PurpleNebulaWheels",
+   "WhiteNebulaPaint",
+   "WhiteNebulaWheels",
+   "BlackNebulaPaint",
+   "BlackNebulaWheels"
+  ]
+ }
+}

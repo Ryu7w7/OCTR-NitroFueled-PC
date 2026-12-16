@@ -53,12 +53,18 @@ def fnv1a(text):
     return h
 
 
+class Incomplete(ValueError):
+    """An archive cut short: a copy or download of the game that did not finish."""
+
+
 class Archive:
     """An igArchive (IGA version 13) read in place: the header and tables, then file data."""
 
     def __init__(self, path):
         self.f = open(path, 'rb')
         head = self.f.read(0x38)
+        if len(head) != 0x38:
+            raise Incomplete(f'{path.name} is incomplete ({len(head)} bytes)')
         (magic, version, _toc, count, sector, self.divider, self.slop, n_large, n_medium, n_small,
          name_off, name_size, self.flags) = struct.unpack('<IIIIIIIIIIQII', head)
         if magic != 0x1A414749 or version != 13 or sector != SECTOR:
@@ -72,6 +78,9 @@ class Archive:
         self.small = tables[pos:pos + n_small]
         self.f.seek(name_off)
         names = self.f.read(name_size)
+        if len(names) != name_size:     # the names are the archive's last part
+            raise Incomplete(f'{path.name} is incomplete ({self.f.seek(0, 2)} bytes, at least '
+                             f'{name_off + name_size} expected)')
         self.names = []
         for i in range(count):
             o = struct.unpack_from('<i', names, 4 * i)[0]
@@ -579,10 +588,10 @@ def main():
     required = bool(track_content.packages())
     if not enabled(args.settings) and not required:
         return
-    from mod_file_paths import resolve
+    from mod_file_paths import resolve, file_stamp
     archive_paths = [(a, resolve(args.game / 'archives' / a)) for a in search_archives(args.game)]
     stamp = hashlib.sha256(repr([
-        (a, str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns)
+        (a, *file_stamp(p))
         for a, p in archive_paths if p.is_file()]).encode()).hexdigest()[:16]
     output = 'archives/' + slot(args.game)
     if output != OUTPUT:

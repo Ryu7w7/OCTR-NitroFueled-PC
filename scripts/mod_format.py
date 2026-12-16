@@ -5,7 +5,7 @@ from pathlib import Path
 import json,math,re,stat,zipfile,hashlib,itertools
 from collections import OrderedDict
 import xml.etree.ElementTree as ET
-from mod_components import safe_path,under,sha,regular_tree
+from mod_components import safe_path,under,kept_sha as sha,regular_tree
 
 MARKER='octr-mod.required'
 MARKER_CONTENT=b'OCTR Mod Package 2\n'
@@ -15,6 +15,7 @@ SETTINGS={'output_res','render_res','widescreen_layout','upscaler','temporal','d
 ENVIRONMENT={'BB_NEO','BB_FPS','BB_VBLANK_HZ','BB_DMEM_MB','BB_PREUPLOAD'}
 KINDS={'archive_asset':'archive-assets','game_file':'game-files','shader_file':'shaders',
  'shader_bytes':'shaders','shader_position_scale':'shaders','localized_strings':'localized-strings'}
+MAX_EXPANDED=32*1024**3   # a ZIP's files; its free disk space is checked too
 HEX=re.compile('[0-9a-f]{64}')
 
 def error(message):raise ValueError('OCTR mod format 2: '+message)
@@ -341,7 +342,7 @@ def unpack_v2(package,destination,manifest_path):
             seen.add(key);total+=item.file_size
             mode=item.external_attr>>16
             if stat.S_IFMT(mode) not in (0,stat.S_IFREG,stat.S_IFDIR) or item.flag_bits&1:error('linked/encrypted/special ZIP member')
-        if total>12*1024**3:error('expanded ZIP exceeds 12 GB')
+        if total>MAX_EXPANDED:error('expanded ZIP exceeds 32 GB')
         import shutil
         if shutil.disk_usage(destination).free<total+128*1024**2:error('insufficient extraction space')
         for item in z.infolist():

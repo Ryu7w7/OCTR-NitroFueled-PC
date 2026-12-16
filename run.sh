@@ -143,9 +143,20 @@ original_game=$game
 # run.py): what is missing or changed, before anything reads the content folder.
 # They are part of the game: without all of them, whole, it does not start (track_content.py says why).
 startup_python scripts/track_content.py --sync --settings "$BB_CONFIG" || exit 1
+# A drive without links (exFAT/FAT32, a Steam Deck's SD card): mods.py writes the file map's settings to
+# $map_env instead of making a view, as run.py does (scripts/mods.py file_map_view).
+map_env="$out/mods-map.env"
+rm -f "$map_env"
 game=$(startup_python scripts/mods.py "$game" --out "$out" \
     --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \
-    --enabled "${BB_MODS_ENABLED:-1}")
+    --enabled "${BB_MODS_ENABLED:-1}" --env-out "$map_env")
+if [[ -f $map_env ]]; then
+    while IFS= read -r setting; do
+        [[ $setting == BB_MOD_FILE_MAP=* || $setting == BB_MOD_FILE_DIRS=* || $setting == BB_MOD_SOURCE_GAME=* ]] &&
+            export "$setting"
+    done < "$map_env"
+    rm -f "$map_env"
+fi
 # The Options menu's Graphics tab, the main menu's Quit Game and the new tracks' lists
 # (scripts/graphics_tab.py, as in run.py): an extra archive the runtime serves as
 # archives/update3.pak, or after a mod's own update archives (BB_GRAPHICS_TAB_SLOT: update4.pak...),
@@ -157,12 +168,18 @@ if [[ ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01
             export BB_GRAPHICS_TAB_SLOT=${BASH_REMATCH[1]} BB_GRAPHICS_TAB_ARCHIVE=${BASH_REMATCH[2]}
         elif [[ -n $line ]]; then
             echo "$line"
+            if [[ $line =~ \(([^ ]+\.pak)\ is\ incomplete ]]; then incomplete_pak=${BASH_REMATCH[1]}; fi
         fi
     done < <(startup_python scripts/graphics_tab.py "$game" --out "$out" --settings "$BB_CONFIG" ||
              echo "Graphics tab: off (scripts/graphics_tab.py stopped)")
 fi
 # The port's tracks are in that archive: without it the game would start without them (as run.py, 26/11).
 if [[ -z ${BB_GRAPHICS_TAB_ARCHIVE:-} ]] && compgen -G "${BB_CONTENT_DIR:-content}/tracks/*/track.json" > /dev/null; then
+    if [[ -n ${incomplete_pak:-} ]]; then
+        echo "The game's file $incomplete_pak is incomplete: copy or extract the game again." >&2
+        echo "El archivo $incomplete_pak del juego está incompleto: vuelve a copiar o extraer el juego." >&2
+        exit 1
+    fi
     echo "The game could not add its tracks (graphics_tab.py). It does not start without them." >&2
     echo "El juego no pudo añadir sus pistas (graphics_tab.py). No arranca sin ellas." >&2
     exit 1
@@ -185,7 +202,8 @@ if files:
     print("BB_CONTENT_FILES=" + "|".join(files))
     print("BB_CONTENT_REQUIRED=1")
 try:
-    ranked = [] if os.environ.get("BB_TRACKS_ONLINE") == "1" else \
+    # every room since v0.9.9, as run.py; BB_TRACKS_ONLINE=0 brings back Ranked only
+    ranked = [] if os.environ.get("BB_TRACKS_ONLINE", "1") != "0" else \
         sorted({track_content.zone(m) for _folder, m in track_content.packages()})
 except (OSError, ValueError, KeyError):
     ranked = []
@@ -194,7 +212,8 @@ print("BB_RANKED_ONLY_TRACKS=" + ",".join(ranked))
 # A private merged view lasts for this launch, including restarts. Cleanup only our own view.
 if [[ $game != "$(realpath "$original_game")" ]]; then
     mod_game=$game
-    trap 'startup_python -c '\''import shutil,sys; shutil.rmtree(sys.argv[1])'\'' "$mod_game"' EXIT
+    # its links only, never the game's files (scripts/mods.py remove_view)
+    trap 'startup_python -c '\''import sys; sys.path.insert(0, "scripts"); import mods; mods.remove_view(sys.argv[1])'\'' "$mod_game"' EXIT
 fi
 boot=$(startup_python scripts/boot_cache.py "$game" --out "$out") || exit 1
 # SacredFire: symbol names for this eboot's host-side imports (shadPS4's aerolib list, fetched once).
@@ -345,6 +364,28 @@ if [[ ${BB_ONLINE:-0} == 1 || ${BB_SPEED_SOLO_TEST:-0} == 1 ]]; then
             esac
         done <<< "$speed_result"
     fi
+fi
+# The Sound page's menu music for a game started offline (scripts/tacho_cnk.py offline_map), as run.py: online,
+# online_mode.py serves it.
+if [[ ${BB_ONLINE:-0} != 1 && ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01.21 ]]; then
+    while IFS= read -r line; do
+        case $line in
+            BB_MOD_*=*) export "$line" ;;
+            ?*) echo "$line" ;;
+        esac
+    done < <(startup_python -c '
+import os, sys
+sys.path.insert(0, "scripts")
+import mod_file_paths, tacho_cnk
+env = dict(os.environ)
+try:
+    mod_file_paths.configure(env)
+    tacho_cnk.offline_map(sys.argv[1], sys.argv[2], env)
+    for key in ("BB_MOD_FILE_MAP", "BB_MOD_SOURCE_GAME"):
+        print(key + "=" + env[key])
+except (OSError, ValueError, KeyError) as error:
+    print("Menu music: only the game own one (" + str(error) + ")")
+' "$game" "$out")
 fi
 # The game runs at its own 30 FPS against a 60 Hz vblank unless the 60 FPS patch is on. Patches
 # come from patches/CrashTeamRacing.xml (community patches by illusion and TroyWarez, from

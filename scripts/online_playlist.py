@@ -16,10 +16,9 @@ when the archives change.
 
     online_playlist.py <game> --out <dir> [--weight 100]
 
-The port's new tracks (scripts/track_content.py) are in it too, at RANKED_FACTOR times the weight, but only
-Ranked rooms draw them (src/runtime_online_mode.c vote_pick_map, BB_RANKED_ONLY_TRACKS from run.py): Ranked
-needs the latest version, so every player there has them; a public room may have an older client (27/11, the
-user: Neo Bowser City in Ranked, "que salga seguido").
+The port's new tracks (scripts/track_content.py) are in it too, at RANKED_FACTOR times the weight (27/11, the
+user: Neo Bowser City in Ranked, "que salga seguido"). Every room draws them since v0.9.9; with BB_TRACKS_ONLINE=0
+only Ranked rooms do (src/runtime_online_mode.c vote_pick_map, BB_RANKED_ONLY_TRACKS from run.py).
 """
 import argparse
 import json
@@ -53,8 +52,8 @@ def track_key(name):
 
 
 def content_tracks():
-    """The port's new tracks (scripts/track_content.py): in the playlist for Ranked only (vote_pick_map), unless
-    BB_TRACKS_ONLINE=1 (every public room has them: then they are ordinary tracks)."""
+    """The port's new tracks (scripts/track_content.py), at RANKED_FACTOR times the weight; drawn in every room
+    unless BB_TRACKS_ONLINE=0 (run.py), BB_TRACKS_ONLINE=1 makes them ordinary tracks (the same weight)."""
     if os.environ.get('BB_TRACKS_ONLINE') == '1':
         return set()
     try:
@@ -176,7 +175,7 @@ def build(game, out, weight):
     ranked_only = content_tracks()
     stamp = {'format': FORMAT, 'weight': weight, 'ranked_only': sorted(ranked_only), 'factor': RANKED_FACTOR,
              'code': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-             'archives': [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns] for p in paks]}
+             'archives': [mod_file_paths.file_stamp(p) for p in paks]}
     try:
         if target.is_file() and json.loads(stamp_file.read_text())['stamp'] == stamp:
             return 0

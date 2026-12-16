@@ -15,6 +15,9 @@ from mod_variants import choose
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
+        # the port's own content (scripts/builtin_content.py) is a download: never fetched here
+        import builtin_content
+        own=patch.object(builtin_content,'active',return_value={});own.start();self.addCleanup(own.stop)
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.port=self.root/'port';self.port.mkdir()
         self.mods=self.port/'mods';self.mods.mkdir();(self.port/'patches').mkdir()

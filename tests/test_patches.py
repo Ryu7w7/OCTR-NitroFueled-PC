@@ -266,6 +266,15 @@ class ThemeTests(unittest.TestCase):
             self.assertEqual(compile_external(patches.theme_patches({'theme': 'golden'}), segments, elf), want(1))
         with patch.dict('os.environ', {'BB_THEME': 'default'}):
             self.assertEqual(patches.theme_patches({'theme': 'golden'}), [])
+        # Christmas brings golden Wumpa; the server's hidden_objects (BB_HIDDEN_OBJECTS) wins over the theme.
+        with patch.dict('os.environ', {'BB_THEME': 'christmas', 'BB_HIDDEN_OBJECTS': ''}):
+            self.assertEqual(compile_external(patches.theme_patches({}), segments, elf), want(2))
+        with patch.dict('os.environ', {'BB_THEME': 'christmas', 'BB_HIDDEN_OBJECTS': '0'}):
+            self.assertEqual(patches.theme_patches({}), [])
+        with patch.dict('os.environ', {'BB_THEME': 'default', 'BB_HIDDEN_OBJECTS': '1'}):
+            self.assertEqual(compile_external(patches.theme_patches({}), segments, elf), want(1))
+        with patch.dict('os.environ', {'BB_THEME': 'christmas', 'BB_HIDDEN_OBJECTS': '7'}):
+            self.assertEqual(compile_external(patches.theme_patches({}), segments, elf), want(2))
 
     def test_replacement_keeps_the_call(self):
         # 13 bytes replaced, so the call to setMode (e8, the signature's last byte) stays in place.

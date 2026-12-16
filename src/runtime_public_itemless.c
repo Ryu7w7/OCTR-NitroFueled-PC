@@ -76,6 +76,7 @@ int runtime_ranked_queue_available(void);   /* runtime_ranked_queue.c: 0 unless 
 void runtime_ranked_queue_leave(const char *why);
 int runtime_ranked_queue_state(void);
 void runtime_ranked_queue_tick(void);
+void runtime_ranked_queue_discord(int mode, uint64_t room);   /* Discord's Join: ready at once, that room */
 int runtime_online_mode_mode_select_index(void);   /* runtime_online_mode.c: 0 Normal, 1 Itemless */
 int runtime_net_is_online(void);
 /* The overlay menu's Ranked page (bbport_overlay.cpp RankedTab, its own thread): 0/1 search Normal/Itemless in the
@@ -506,6 +507,15 @@ void runtime_public_itemless_menu_return(void) {
 void runtime_public_itemless_select(int enabled) {
     runtime_public_itemless_reset();
     selected = !!enabled;
+}
+/* The public Mode Select opened showing this mode (its last one, a returned search's, a Discord Join's): what a
+ * search sends must be what the screen shows, also when the player does not touch the selector (staff, 09/12:
+ * "no te deja buscar el modo de juego diferente al que hayas elegido antes"). */
+void runtime_public_itemless_shown(int itemless) {
+    if (selected == !!itemless) return;
+    fprintf(stderr, "Mode Select: shows %s, the search had %s: now %s\n", itemless ? "ITEMLESS" : "NORMAL",
+            selected ? "ITEMLESS" : "NORMAL", itemless ? "ITEMLESS" : "NORMAL");
+    selected = !!itemless;
 }
 int runtime_public_itemless_selected(void) { return selected; }
 int runtime_ranked_selected(void) { return ranked_selected; }
@@ -2248,15 +2258,22 @@ static uint64_t check_clock(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t);
     return (uint64_t)t.tv_sec*1000+t.tv_nsec/1000000;
 }
+#define PRIVATE_CHECK_MS 45000u   /* how long entering a room waits for the server's checks (defer_private) */
+#define CHECK_RETRY_MS 30000u     /* no new try after this: the answer would come after the room's wait */
+
 static void *check_worker(void *arg) {
     struct CheckRequest *request=arg;
     char *key=request->key, body[512]="";
+    const uint64_t started=check_clock();
     /* A request that failed (no answer, the lobby connection not back yet: 409 "connect first", a 5xx) is tried
      * again twice, 1.5 s apart; every failure is logged with the server's answer (02/12: "Cannot verify Ranked server
      * and party compatibility" after switching Ranked mode, with nothing in the log to say why). */
     int status=0;
     for (int attempt=0; attempt<3; ++attempt) {
-        if (attempt) { struct timespec pause={1,500000000}; nanosleep(&pause,NULL); }
+        if (attempt) {
+            if (check_clock()-started >= CHECK_RETRY_MS) break;
+            struct timespec pause={1,500000000}; nanosleep(&pause,NULL);
+        }
         body[0]=0;
         const int announced=runtime_public_itemless_announce();
         status=announced ? runtime_ryunet_request("GET",key,body,sizeof body) : 0;
@@ -2530,7 +2547,9 @@ static void defer_private(void *self, void *event, void (ABI *resume)(void *)) {
     }
     pending_private.resume=resume;
     pending_private.generation=__atomic_load_n(&session_generation,__ATOMIC_SEQ_CST);
-    pending_private.deadline=check_clock()+15000;
+    /* 45 s (12/12: 15 were too few for a player whose connection drops packets: each try can wait 8 s per form
+     * of the request, runtime_http.c, and check_worker tries three times; "Ranked status check timed out" was common) */
+    pending_private.deadline=check_clock()+PRIVATE_CHECK_MS;
     snprintf(pending_private.party,sizeof pending_private.party,"%s",checked_party);
     fputs("Lobby entry: waiting for server check\n",stderr);
 }
@@ -2772,7 +2791,9 @@ static int online_return_button;
 /* ---- Join from Discord: a Ranked room still filling (the server's ranked_lfg.go) -----------------
  * Its "Join" button opens sacredfire://ranked?mode=N; the launcher writes ryunet_ranked.txt
  * ("mode=N", "time=<unix>") next to bbport.ini, as ryunet_join.txt for invites. Picked up here at
- * most once a second, on the game's thread, and removed. Then the online menu's focus lands on
+ * most once a second, on the game's thread, and removed. Since 08/12 the game then goes into the room
+ * by itself, as the background search does (discord_join_tick). Where it cannot (the server has the
+ * background search off, a game session under way), the old way: the online menu's focus lands on
  * Ranked with a notice once, and its Mode Select opens on that mode (0 Normal, 1 Itemless): the
  * player confirms, and the server puts them in the room that waits. Kept for 10 minutes. */
 static int ranked_request_mode = -1, ranked_request_notice, ranked_request_pending;
@@ -2792,7 +2813,8 @@ static void *bot_join_worker(void *unused) {
     const char *me = runtime_np_get_online_name();
     char target[256], body[128] = "";
     if (me && *me) {
-        snprintf(target, sizeof target, "/ryunet/ranked-join?name=%s", me);
+        /* direct=1: this game enters the room by itself (the bot words its answer with it) */
+        snprintf(target, sizeof target, "/ryunet/ranked-join?name=%s&direct=%d", me, runtime_ranked_queue_available());
         if (runtime_ryunet_request("GET", target, body, sizeof body) == 200 && !strncmp(body, "ok\n", 3)) {
             const char *mode = strstr(body, "mode="), *room = strstr(body, "room=");
             if (mode && room) {
@@ -2824,7 +2846,7 @@ static void ranked_request_apply(int mode, uint64_t room, uint64_t now, const ch
            (unsigned long long)room, from);
 }
 
-/* The background queue's "go", straight into the Ranked room (28/11, the user: "que cargue directamente a la sala",
+/* The background queue's "go", straight into the Ranked room (28/11: it loads the room directly,
  * not a script through the menus; joining the host's session as an invitation fails for public rooms: "Failed to
  * join host"). Matchmaking needs the online lobby (its party session and async matchmaking: called from the main
  * menu, the party went to state 2 and stayed there, test 28/11), so the game's own functions, in turn:
@@ -2846,13 +2868,13 @@ static void (ABI *native_enter_lobby_notice)(unsigned char);
  * that type's room menu (Octane_Lobby_Matchmaking for 1) unless it is open already, and closes Octane_Lobby_Main and
  * Octane_Lobby_WaitingRoom. Only node+0x20 is read. */
 static void (ABI *native_enter_lobby_node)(void *);
-/* The node's own checks (USA addresses only): it does nothing unless [0x2acc7b0] (the network game) is set and the
+/* The node's own checks (the same addresses in USA and EU): it does nothing unless [0x2acc7b0] (the network game) is set and the
  * session's host flag [[0x2a30500]+0x28]+0xc is clear, and it needs the online lobby's object (the registry handle
  * [0x2a92888] in the table [0x2a92880], cast 0x3dbf90 to the type [0x2ae3230]) with its byte +0x90 set. */
 static unsigned char *enter_gate_image;
 static void *(ABI *native_dynamic_cast)(void *, void *, int);
 
-/* The online lobby's object (USA addresses), as the game finds it: the registry handle [0x2a92888] in the table
+/* The online lobby's object (USA and EU), as the game finds it: the registry handle [0x2a92888] in the table
  * [0x2a92880], cast 0x3dbf90 to the type [0x2ae3230]. Its fields (meta 0x2750c80): _pendingUpdates, _lockControls,
  * _pendingRemovals, _customizationEnabled, _isLobbyHost, _gameStarted, _useNewLobby, _isPrivateGame (+0x44),
  * _mapVoteMapList, _raceModesList, _lobbyTimerEntity, _votedMapName, _votedRaceMode, _finalVoteCount,
@@ -2920,7 +2942,7 @@ static void enter_lobby_node(const char *when) {
             puts("Ranked direct: enter-the-lobby node run (a guest)");
         }
     } else {
-        printf("Ranked direct: enter-the-lobby node (%s): no USA addresses, not run\n", when);
+        printf("Ranked direct: enter-the-lobby node (%s): its addresses are missing, not run\n", when);
     }
 }
 static uint64_t direct_room, direct_until, direct_next_log, direct_lobby_at, direct_ready_at, direct_search_at,
@@ -2996,6 +3018,15 @@ static void ranked_direct_stop(const char *why) {
     direct_phase = DIRECT_OFF;
 }
 
+/* Not in: the banner goes, and Online opens on Ranked with the room still asked for. */
+static void ranked_direct_failed(const char *why) {
+    ranked_direct_stop(why);
+    runtime_ranked_queue_leave("the room could not be entered");
+    ranked_request_apply(direct_mode, direct_room, check_clock(), "the direct entry failed");
+    __atomic_store_n(&ranked_request_notice, 0, __ATOMIC_SEQ_CST);
+    notice("Could not enter the Ranked room. Open Online > Ranked to join it.");
+}
+
 static void ranked_direct_watch(void) {
     if (direct_phase == DIRECT_OFF) return;
     const uint64_t now = check_clock();
@@ -3050,8 +3081,7 @@ static void ranked_direct_watch(void) {
         return;
     }
     if (now > direct_until) {
-        ranked_direct_stop("not in within 60 s");
-        notice("Could not enter the Ranked room. Open Online > Ranked to join it.");
+        ranked_direct_failed("not in within 60 s");
         return;
     }
     const char *level = rr_current_level();
@@ -3200,8 +3230,7 @@ static void ranked_direct_watch(void) {
         const int state = party ? *(int *)(party + 0x54) : -1;
         if ((state == 0 || state == 1) && now - direct_search_at >= 2000) {
             if (direct_attempts >= 3) {
-                ranked_direct_stop("the party reset 3 times, no search");
-                notice("Could not enter the Ranked room. Open Online > Ranked to join it.");
+                ranked_direct_failed("the party reset 3 times, no search");
                 return;
             }
             printf("Ranked direct: the game reset the party (state %d), no search: Go to lobby again\n", state);
@@ -3237,6 +3266,63 @@ static void matchmaking_watch(void) {
     }
 }
 
+/* Discord's Join (the bot's button or the join page's link), straight into the room (08/12: the player is joined
+ * to the room directly): the request waits here until the game can act on it, then goes the background search's
+ * way (runtime_ranked_queue_discord: banner, 3 s, runtime_public_itemless_ranked_direct). It waits
+ *   - while the game starts: until the main menu has been on screen (main_menu_seen_ms) for 3 s;
+ *   - in a private room or a party, and where the entry has no way out (the adventure's hub, a replay, a load): until
+ *     the player leaves it. A private room also gets the old way at once: Online opens on Ranked with the room.
+ * In a public search or match, or with the background search off on the server: only the old way. 5 minutes at most. */
+static int join_wait, join_wait_mode, join_wait_steered;
+static uint64_t join_wait_room, join_wait_until, main_menu_seen_ms;
+static const char *join_wait_from = "";
+
+static void discord_join(int mode, uint64_t room, uint64_t now, const char *from) {
+    join_wait = 1;
+    join_wait_mode = mode;
+    join_wait_room = room;
+    join_wait_from = from;
+    join_wait_steered = 0;
+    join_wait_until = now + 300000;
+    printf("Ranked join: Discord asks for Ranked %s, room %llu (%s)\n", mode ? "Itemless" : "Normal",
+           (unsigned long long)room, from);
+}
+
+static void discord_join_tick(uint64_t now) {
+    if (!join_wait) return;
+    if (now > join_wait_until) {
+        join_wait = 0;
+        puts("Ranked join: the request expired (5 minutes)");
+        return;
+    }
+    const int available = runtime_ranked_queue_available();   /* asks the server the first time */
+    if (!main_menu_seen_ms || now - main_menu_seen_ms < 3000) return;
+    if (runtime_public_match_active()) {
+        join_wait = 0;
+        if (!ranked_selected) ranked_request_apply(join_wait_mode, join_wait_room, now, join_wait_from);
+        return;
+    }
+    /* the server's answer comes a moment after the first ask */
+    if (!runtime_net_is_online() || (!available && now - main_menu_seen_ms >= 15000)) {
+        join_wait = 0;
+        ranked_request_apply(join_wait_mode, join_wait_room, now, join_wait_from);
+        return;
+    }
+    if (!available || runtime_level_loading()) return;
+    if (queue_private_room()) {
+        if (!join_wait_steered) ranked_request_apply(join_wait_mode, join_wait_room, now, join_wait_from);
+        join_wait_steered = 1;
+        return;
+    }
+    const char *level = rr_current_level();
+    if (!runtime_replay_race_active() &&
+        (!level || (!strstr(level, "octane_startscreen") && !strstr(level, "octane_onlinelobby")))) return;
+    join_wait = 0;
+    if (!ranked_entry_allowed() || !ranked_account_allowed() || !public_content_allowed()) return;   /* told why */
+    if (direct_phase != DIRECT_OFF) ranked_direct_stop("another room asked for from Discord");
+    runtime_ranked_queue_discord(join_wait_mode, join_wait_room);
+}
+
 void runtime_public_itemless_poll_ranked_request(void) {
     static uint64_t next_check;
     const uint64_t now = check_clock();
@@ -3266,14 +3352,17 @@ void runtime_public_itemless_poll_ranked_request(void) {
     if (__atomic_exchange_n(&bot_join_ready, 0, __ATOMIC_SEQ_CST)) {
         const int mode = __atomic_load_n(&bot_join_mode, __ATOMIC_SEQ_CST);
         if (mode == 0 || mode == 1)
-            ranked_request_apply(mode, __atomic_load_n(&bot_join_room, __ATOMIC_SEQ_CST), now, "the bot's button");
+            discord_join(mode, __atomic_load_n(&bot_join_room, __ATOMIC_SEQ_CST), now, "the bot's button");
     }
+    discord_join_tick(now);
     /* Not while searching or in a room (public, Ranked or private): a join from the bot could not be taken
-     * there anyway, and these asks were ~90 a second on the server at 140 players (21/11). */
-    const int busy_online = runtime_public_match_active() || runtime_online_mode_room_players() > 0;
+     * there anyway, and these asks were ~90 a second on the server at 140 players (21/11). A private room is
+     * queue_private_room (08/12): the game's list of players also has this one alone on the online menu, the very
+     * place a Join is waited for. Every 5 s instead of 3, as more games ask now. */
+    const int busy_online = runtime_public_match_active() || queue_private_room() || direct_phase != DIRECT_OFF;
     if (busy_online) bot_join_next = now + 3000;
     if (!busy_online && now >= bot_join_next && !__atomic_exchange_n(&bot_join_busy, 1, __ATOMIC_SEQ_CST)) {
-        bot_join_next = now + 3000;
+        bot_join_next = now + 5000;
         pthread_t thread;
         pthread_attr_t attr;
         pthread_attr_init(&attr);
@@ -3311,7 +3400,7 @@ void runtime_public_itemless_poll_ranked_request(void) {
         printf("Ranked join: ignored a request file (mode=%d age=%llds)\n", mode, wall - written);
         return;
     }
-    ranked_request_apply(mode, (uint64_t)room, now, "the join page");
+    discord_join(mode, (uint64_t)room, now, "the join page");
 }
 
 /* Mode Select (runtime_online_mode.c), Ranked chosen: the mode the Discord join asked for, once; -1 none. */
@@ -3377,6 +3466,8 @@ static void native_return_focus(void *node, int ancestors) {
             const char *name = vsc_graph_name(items[i]);
             const int was_in_room = guest_room_open;
             if (!ancestors) {
+                if (!main_menu_seen_ms && name && !strncmp(name, "Scripts.Graph.Octane_MainMenu", 29))
+                    main_menu_seen_ms = check_clock();   /* past the title screen, the save loaded (discord_join_tick) */
                 note_room_screen(name);
                 if (name && !strncmp(name, "Scripts.Graph.Octane_Lobby_", 27)) {
                     if (lobby_graph_back(name, last_lobby_graph)) notify_room_left();
@@ -3610,6 +3701,8 @@ static void ABI placeable_event(void *self, void *event) {
                 }
                 if (confirm && ranked_selected && !private_room && name &&
                     !strcmp(name, "Scripts.Graph.Octane_Lobby_ModeSelect_GoToLobbyButton")) {
+                    fprintf(stderr, "Ranked Go to lobby: selector %d, search %s\n", runtime_online_mode_mode_select_index(),
+                            selected ? "ITEMLESS" : "NORMAL");
                     if (!ranked_entry_allowed()) return;
                     const int state = runtime_ranked_status(1);
                     if (state == -1) {
@@ -4684,8 +4777,10 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
         const unsigned char *notice_fn = image + (0xebb080 - shift);
         if (!memcmp(notice_fn, "\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x54\x53\x48\x83\xec\x10", 15))
             native_enter_lobby_notice = (void (ABI *)(unsigned char))notice_fn;
-        /* its checks, logged (USA addresses only); the cast 0x3dbf90: push rbp; mov rbp,rsp */
-        if (!shift && !memcmp(image + 0x3dbf90, "\x55\x48\x89\xe5", 4)) {
+        /* its checks and the lobby object, the same data addresses in both editions (08/12, the two eboots compared:
+         * 0xeb81c0 and setIsPrivateGame 0xf505a0 read the same ones; only USA had them, so an EU player's direct entry
+         * left the lobby's private flag on); the cast 0x3dbf90: push rbp; mov rbp,rsp */
+        if (!memcmp(image + 0x3dbf90, "\x55\x48\x89\xe5", 4)) {
             enter_gate_image = image;
             native_dynamic_cast = (void *(ABI *)(void *, void *, int))(image + 0x3dbf90);
         }

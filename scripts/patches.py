@@ -181,14 +181,26 @@ def render_patches(settings):
 # EOctaneHiddenObjectGameplayModes: eOOGM_None 0, eOOGM_SpookyGhost 1, eOOGM_GoldenWumpa 2 (the
 # game itself swaps golden Wumpa for ghosts on Twilight Tour). BB_THEME (run.py: the season the
 # online server announces) or bbport.ini theme= picks it.
-THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':0}  # christmas: the title screen's (season_art.py)
+# christmas: golden Wumpa (v0.9.9) besides the title screen's (season_art.py)
+THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':2}
 THEME_SIGNATURE='49 8b 87 30 01 00 00 4c 89 ef 8b 70 18 e8'
+
+
+def season_event(settings, env=None):
+    """(theme, hidden-object mode: 0 none, 1 Spooky ghosts, 2 golden Wumpa) for this launch."""
+    env=os.environ if env is None else env
+    theme=(env.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
+    value=THEME_VALUES.get(theme,0)
+    # The server may name the event apart from the theme (run.py, /ryunet/theme hidden_objects: 0, 1 or 2).
+    chosen=env.get('BB_HIDDEN_OBJECTS','').strip()
+    if chosen in ('0','1','2'):
+        value=int(chosen)
+    return theme,value
 
 
 def theme_patches(settings):
     """The built-in patch element for the season event (none for the normal season)."""
-    theme=(os.environ.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
-    value=THEME_VALUES.get(theme,0)
+    theme,value=season_event(settings)
     if not value:
         return []
     meta=ET.Element('Metadata',Name=f'Season event {theme}',AppVer=APP_VERSION,AppElf='eboot.bin')
