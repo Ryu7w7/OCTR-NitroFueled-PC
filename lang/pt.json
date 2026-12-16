@@ -3,6 +3,7 @@
   "RACE TYPE": "TIPO DE CORRIDA",
   "SINGLE": "ÚNICA",
   "CUP": "COPA",
+  "CUSTOM CUP": "COPA PERSONALIZADA",
   "NORMAL": "NORMAL",
   "ITEMLESS": "SEM ITENS",
   "BATTLE": "BATALHA",
@@ -164,6 +165,7 @@
   "Entering the room in %d s": "Entrando na sala em %d s",
   "Entering the Ranked room...": "Entrando na sala Ranqueada...",
   "Could not enter the Ranked room. Open Online > Ranked to join it.": "Não foi possível entrar na sala Ranqueada. Abra Online > Ranqueada para entrar.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Nenhuma copa personalizada: crie uma no menu (Insert ou L3+R3) > Custom Cups."
   "Classic race with items: the first to cross the finish line wins.": "Corrida clássica com itens: vence quem cruzar a linha primeiro.",
   "No items: pure driving and boosts.": "Sem itens: só pilotagem e turbos.",
   "Two items at once: chaos from start to finish.": "Dois itens de uma vez: caos do início ao fim.",

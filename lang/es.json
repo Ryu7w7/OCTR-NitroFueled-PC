@@ -3,6 +3,7 @@
   "RACE TYPE": null,
   "SINGLE": null,
   "CUP": null,
+  "CUSTOM CUP": null,
   "NORMAL": null,
   "ITEMLESS": "SIN OBJETOS",
   "BATTLE": null,
@@ -164,6 +165,7 @@
   "Entering the room in %d s": null,
   "Entering the Ranked room...": null,
   "Could not enter the Ranked room. Open Online > Ranked to join it.": null,
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": null
   "Classic race with items: the first to cross the finish line wins.": "Carrera clásica con objetos: gana el primero en cruzar la meta.",
   "No items: pure driving and boosts.": "Sin objetos: puro manejo y turbos.",
   "Two items at once: chaos from start to finish.": "Dos objetos a la vez: caos de principio a fin.",

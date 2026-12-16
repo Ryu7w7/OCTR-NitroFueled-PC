@@ -3,6 +3,7 @@
   "RACE TYPE": "TIPO DI GARA",
   "SINGLE": "SINGOLA",
   "CUP": "COPPA",
+  "CUSTOM CUP": "COPPA PERSONALIZZATA",
   "NORMAL": "NORMALE",
   "ITEMLESS": "SENZA OGGETTI",
   "BATTLE": "BATTAGLIA",
@@ -164,6 +165,7 @@
   "Entering the room in %d s": "Ingresso nella stanza tra %d s",
   "Entering the Ranked room...": "Ingresso nella stanza Classificata...",
   "Could not enter the Ranked room. Open Online > Ranked to join it.": "Impossibile entrare nella stanza Classificata. Apri Online > Classificata per unirti.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Nessuna coppa personalizzata: creane una nel menu (Insert o L3+R3) > Custom Cups."
   "Classic race with items: the first to cross the finish line wins.": "Gara classica con oggetti: vince chi taglia per primo il traguardo.",
   "No items: pure driving and boosts.": "Senza oggetti: pura guida e turbo.",
   "Two items at once: chaos from start to finish.": "Due oggetti alla volta: caos dall'inizio alla fine.",

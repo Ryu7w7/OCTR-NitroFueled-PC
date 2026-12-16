@@ -3,6 +3,7 @@
   "RACE TYPE": "RENNTYP",
   "SINGLE": "EINZELN",
   "CUP": "POKAL",
+  "CUSTOM CUP": "EIGENER POKAL",
   "NORMAL": "NORMAL",
   "ITEMLESS": "OHNE ITEMS",
   "BATTLE": "KAMPF",
@@ -164,6 +165,7 @@
   "Entering the room in %d s": "Betritt den Raum in %d s",
   "Entering the Ranked room...": "Betritt den Ranglisten-Raum...",
   "Could not enter the Ranked room. Open Online > Ranked to join it.": "Der Ranglisten-Raum konnte nicht betreten werden. Öffne Online > Rangliste, um beizutreten.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Noch kein eigener Pokal: erstelle einen im Menü (Insert oder L3+R3) > Custom Cups."
   "Classic race with items: the first to cross the finish line wins.": "Klassisches Rennen mit Items: Wer zuerst ins Ziel kommt, gewinnt.",
   "No items: pure driving and boosts.": "Ohne Items: reines Fahren und Turbos.",
   "Two items at once: chaos from start to finish.": "Zwei Items auf einmal: Chaos von Anfang bis Ende.",

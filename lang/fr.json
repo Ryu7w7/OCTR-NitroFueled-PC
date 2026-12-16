@@ -3,6 +3,7 @@
   "RACE TYPE": "TYPE DE COURSE",
   "SINGLE": "SIMPLE",
   "CUP": "COUPE",
+  "CUSTOM CUP": "COUPE PERSO",
   "NORMAL": "NORMAL",
   "ITEMLESS": "SANS OBJETS",
   "BATTLE": "BATAILLE",
@@ -164,6 +165,7 @@
   "Entering the room in %d s": "Entrée dans le salon dans %d s",
   "Entering the Ranked room...": "Entrée dans le salon Classé...",
   "Could not enter the Ranked room. Open Online > Ranked to join it.": "Impossible d'entrer dans le salon Classé. Ouvrez En ligne > Classé pour le rejoindre.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "Aucune coupe perso : créez-en une dans le menu (Insert ou L3+R3) > Custom Cups."
   "Classic race with items: the first to cross the finish line wins.": "Course classique avec objets : le premier à franchir la ligne gagne.",
   "No items: pure driving and boosts.": "Sans objets : pilotage et turbos purs.",
   "Two items at once: chaos from start to finish.": "Deux objets à la fois : le chaos du début à la fin.",

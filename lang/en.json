@@ -3,6 +3,7 @@
   "RACE TYPE": "RACE TYPE",
   "SINGLE": "SINGLE",
   "CUP": "CUP",
+  "CUSTOM CUP": "CUSTOM CUP",
   "NORMAL": "NORMAL",
   "ITEMLESS": "ITEMLESS",
   "BATTLE": "BATTLE",
@@ -164,6 +165,7 @@
   "Entering the room in %d s": "Entering the room in %d s",
   "Entering the Ranked room...": "Entering the Ranked room...",
   "Could not enter the Ranked room. Open Online > Ranked to join it.": "Could not enter the Ranked room. Open Online > Ranked to join it.",
+  "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups.": "No custom Cup yet: make one in the menu (Insert or L3+R3) > Custom Cups."
   "Classic race with items: the first to cross the finish line wins.": "Classic race with items: the first to cross the finish line wins.",
   "No items: pure driving and boosts.": "No items: pure driving and boosts.",
   "Two items at once: chaos from start to finish.": "Two items at once: chaos from start to finish.",

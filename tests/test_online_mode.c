@@ -2,6 +2,7 @@
 #include "runtime.h"
 #include "runtime_ranked.h"
 #include "runtime_name_colors.h"
+#include "runtime_custom_cups.h"
 #include <assert.h>
 #include <math.h>
 #include <stdlib.h>
@@ -475,12 +476,17 @@ static void ABI dispatch_lobby(void *project, void *event) {
     ++gui_updates;
 }
 static void ABI publish_track(unsigned char *slot) {
-    assert(*(char **)slot && !strcmp(*(char **)slot, "0track"));
+    /* The first track's map ("0track", or its octane/ path in the custom Cup checks). */
+    assert(*(char **)slot && !strcmp(*(char **)slot, *(char **)(test_zones[0] + 0x10)));
     ++published_tracks;
 }
 static void *ABI lookup_zone(void *manager, const char *map) {
     (void)manager;
     if (map && !strcmp(map, "octane/octane_onlinelobby/octane_onlinelobby")) return lobby_zone;
+    for (int i = 0; map && i < 4; ++i) {
+        const char *path = *(char **)(test_zones[i] + 0x10);
+        if (path && !strcmp(path, map)) return test_zones[i];
+    }
     return map && map[0] >= '0' && map[0] <= '3' ? test_zones[map[0] - '0'] : NULL;
 }
 static void ABI clear_list(unsigned char *list) { memset(list + 12, 0, 4); }
@@ -1761,6 +1767,186 @@ static void test_region(size_t shift) {
     int (ABI *check_finished)(void *) = (void *)(image + (0xf34430 - shift));
     void (ABI *receive_results)(unsigned char *);
     memcpy(&receive_results, image + 0x254c430, sizeof receive_results);
+    {   /* Custom Cups: four tracks of this game in their own order, carried by the game Cup. */
+        const char *paths[4] = {"octane/0track/0track", "octane/1track/1track",
+                                "octane/2track/2track", "octane/3track/3track"};
+        for (int i = 0; i < 4; ++i) put_pointer(test_zones[i], 0x10, paths[i]);
+        const int order[4] = {0, 3, 1, 2};
+        CustomCup custom;
+        memset(&custom, 0, sizeof custom);
+        strcpy(custom.name, "Fede Cup");
+        for (int i = 0; i < 4; ++i) strcpy(custom.tracks[i], paths[order[i]]);
+        char wire[CUSTOM_CUP_WIRE_MAX];
+        assert(custom_cup_encode(&custom, wire, sizeof wire));
+        assert(!strcmp(wire, "OCTRCUP1|Fede Cup|0track|3track|1track|2track"));
+        /* The picture launch made for it (scripts/custom_cup_art.py): slot 3's handle is in a copy
+         * of a game Cup past the Cup list's count (entry capacity - 16 + 3). */
+        char art_path[256];
+        snprintf(art_path, sizeof art_path, "%s/custom-cup-slots.txt", getenv("TEST_TMP") ? getenv("TEST_TMP") : ".");
+        FILE *art_file = fopen(art_path, "w");
+        assert(art_file);
+        fprintf(art_file, "3|%s|%s|%s|%s|%s\n", custom.name, custom.tracks[0], custom.tracks[1], custom.tracks[2], custom.tracks[3]);
+        fclose(art_file);
+        setenv("BB_CUSTOM_CUP_ART", art_path, 1);
+        unsigned char art_cup[0x90] = {0}, art_handle[48] = {0}, art_material[16] = {0};
+        const unsigned registered = 1; /* the game's name table holds one reference of its own */
+        memcpy(art_handle, &registered, 4);
+        put_pointer(art_handle, 0x28, art_material);
+        put_pointer(art_cup, 0x28, "OCTRCustom3");
+        put_pointer(art_cup, 0x58, art_handle);
+        void *art_items[32] = {cup_data};
+        art_items[32 - 16 + 3] = art_cup;
+        const int art_capacity = 32;
+        memcpy(cup_list + 0x10, &art_capacity, 4);
+        put_pointer(cup_list, 0x20, art_items);
+        /* A guest receives it: the carrier stays, the zone list takes the custom order, and the
+         * native receiver sees the first track as for a game Cup. */
+        unsigned char custom_packet[80] = {0};
+        memcpy(custom_packet + 0x20, &racing, 4);
+        memcpy(custom_packet + 0x3c, &cup_mode, 4);
+        put_pointer(custom_packet, 0x28, make_string(NULL, wire));
+        received(custom_packet);
+        assert(runtime_online_mode_private_cup() && *(void **)(manager + 0xd88) == cup_handle);
+        assert(!strcmp(*(char **)(custom_packet + 0x28), paths[0]));
+        assert(*(int *)(selected_list + 12) == 4);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* The lobby card shows the custom name and the picture made for it. */
+        card_update(NULL, card, 0.25f);
+        assert(!strcmp(*(char **)(card_name + 0x30), "Fede Cup"));
+        assert(*(void **)(image_asset + 0x20) == art_handle);
+        /* The runtime keeps its own reference: the card letting it go never destroys it. */
+        assert(*(unsigned *)art_handle == 3);
+        /* A copy that is not slot 3's (another launch's list) is not used. */
+        put_pointer(art_cup, 0x28, "OCTRCustom4");
+        put_pointer(image_asset, 0x20, NULL);
+        --*(unsigned *)art_handle;
+        card_update(NULL, card, 0.25f);
+        assert(*(void **)(image_asset + 0x20) != art_handle);
+        put_pointer(art_cup, 0x28, "OCTRCustom3");
+        /* Sending the room's settings again carries the custom Cup, not its first track. */
+        unsigned char sent[80] = {0};
+        memcpy(sent + 0x20, &racing, 4);
+        put_pointer(sent, 0x28, make_string(NULL, paths[0]));
+        send_settings(sent);
+        assert(*(int *)(sent + 0x3c) == 6 && !strcmp(*(char **)(sent + 0x28), wire));
+        free_string(NULL, *(char **)(sent + 0x28) - 16);
+        /* The overlay's view: the game Cups' tracks by name, and the room's custom Cup. */
+        CustomCupTrack listed[CUSTOM_CUP_TRACKS_MAX];
+        assert(runtime_online_mode_cup_tracks(listed, CUSTOM_CUP_TRACKS_MAX) == 4);
+        assert(!strcmp(listed[0].path, "0track") && !strcmp(listed[3].name, "3track"));
+        int playing = 0;
+        CustomCup shown;
+        memset(&shown, 0, sizeof shown);
+        assert(runtime_online_mode_custom_cup_state(&playing, &shown) && playing && custom_cup_equal(&shown, &custom));
+        /* The host chooses another Cup from the overlay's thread: the lobby's update applies it
+         * and publishes the first track, as a Cup change does. */
+        CustomCup other = custom;
+        const int other_order[4] = {0, 2, 3, 1};
+        strcpy(other.name, "Other Cup");
+        for (int i = 0; i < 4; ++i) strcpy(other.tracks[i], paths[other_order[i]]);
+        const int published = published_tracks;
+        assert(runtime_online_mode_request_custom_cup(&other));
+        assert(zone_items[1] == test_handles[3]); /* not before the update */
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        assert(published_tracks == published + 1);
+        assert(runtime_online_mode_custom_cup_state(&playing, &shown) && playing && !strcmp(shown.name, "Other Cup"));
+        assert(!strcmp(*(char **)(card_name + 0x30), "Other Cup"));
+        /* A guest of another host cannot choose. */
+        following_host = 1;
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        assert(zone_items[1] == test_handles[2] && !runtime_online_mode_custom_cup_state(&playing, NULL));
+        following_host = 0;
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* RACE TYPE: SINGLE, CUP, CUSTOM CUP. CUSTOM CUP plays the room's custom Cup, or the
+         * first saved one; CUP plays the game Cup again; the overlay's choice moves the row. */
+        char config[256];
+        snprintf(config, sizeof config, "%s/bbport.ini", getenv("TEST_TMP") ? getenv("TEST_TMP") : ".");
+        setenv("BB_CONFIG", config, 1);
+        const CustomCup saved[2] = {other, custom};
+        assert(runtime_custom_cups_save(saved, 2));
+        unsigned char typed[0x1d0] = {0}, typed_options[40] = {0};
+        const char *typed_labels[3] = {"SINGLE", "CUP", "CUSTOM CUP"};
+        const int three = 3;
+        put_pointer(typed, 0x148, "RACE TYPE");
+        put_pointer(typed, 0x1a8, typed_options);
+        memcpy(typed_options + 12, &three, 4);
+        put_pointer(typed_options, 0x20, typed_labels);
+        void (ABI *update_race_type)(void *, void *, float);
+        memcpy(&update_race_type, image + 0x2773b50, 8);
+        event.index = 1;
+        handle(typed, &event, race_row);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        event.index = 2;
+        handle(typed, &event, race_row);
+        assert(runtime_online_mode_private_cup());
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        event.index = 1;
+        handle(typed, &event, race_row);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        /* CUSTOM CUP chosen before the room has its Cup (the screen that creates it) plays once the
+         * room has one, with the lobby's updates. */
+        put_pointer(manager, 0xd80, NULL);
+        event.index = 2;
+        handle(typed, &event, race_row);
+        put_pointer(manager, 0xd80, selected_list);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]); /* tried again in a second */
+        usleep(1100 * 1000);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[other_order[i]]);
+        event.index = 1;
+        handle(typed, &event, race_row);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* The race starts on the race settings' zone (+0x18): the custom Cup's first track. */
+        assert(*(void **)(native_settings + 0x18) == test_handles[order[0]]);
+        update_race_type(typed, NULL, 0.25f);
+        assert(*(int *)(typed + 0x190) == 2);
+        remove(runtime_custom_cups_path());
+        runtime_online_mode_request_custom_cup(&custom);
+        card_update(NULL, card, 0.25f);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[order[i]]);
+        /* The race index comes from the custom order: the fourth zone is race 2/4. */
+        load_map(paths[3], 8);
+        assert(runtime_online_mode_private_cup_race() && *(int *)(manager + 0xd68) == 1);
+        load_map("octane/octane_onlinelobby/octane_onlinelobby", 8);
+        *(int *)(manager + 0xd68) = 0;
+        *race_mode = 1;
+        /* A repeated track, a missing one or a malformed message is refused like an unknown
+         * game Cup: the guest keeps its settings and returns from the race's load. */
+        const char *refused[] = {"OCTRCUP1|Bad|0track|0track|1track|2track",
+                                 "OCTRCUP1|Bad|0track|1track|2track|9track", "OCTRCUP1|Bad|0track"};
+        following_host = 1;
+        for (int i = 0; i < 3; ++i) {
+            put_pointer(custom_packet, 0x28, make_string(NULL, refused[i]));
+            received(custom_packet);
+            const int returns = lobby_returns;
+            load_map(paths[0], 8);
+            assert(lobby_returns == returns + 1);
+            free_string(NULL, *(char **)(custom_packet + 0x28) - 16);
+        }
+        following_host = 0;
+        /* A game Cup replaces the custom one, though it is the same carrier. */
+        for (int i = 0; i < 4; ++i) put_pointer(test_zones[i], 0x10, maps[i]);
+        put_pointer(packet, 0x28, maps[0]);
+        received(packet);
+        for (int i = 0; i < 4; ++i) assert(zone_items[i] == test_handles[i]);
+        card_update(NULL, card, 0.25f);
+        assert(!strcmp(*(char **)(card_name + 0x30), "WUMPA CUP"));
+        /* The Cup list's own items again (art_items lives in this block). */
+        const int no_capacity = 0;
+        memcpy(cup_list + 0x10, &no_capacity, 4);
+        put_pointer(cup_list, 0x20, cup_items);
+        unsetenv("BB_CUSTOM_CUP_ART");
+        remove(art_path);
+    }
     /* Both confirmed Ranked queues override every track default, never spawn AI,
      * and restore native settings before returning to an unranked lobby. */
     void (ABI *ranked_spawn_ai)(void *) = (void *)(image + (0xfff740 - shift));

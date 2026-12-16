@@ -237,3 +237,10 @@ with the desktop apps closed.
 - `--cpu-features` names the missing sets before the game starts; fatal sets (SSE4.2, POPCNT, AVX)
   still stop the launch. Tested on an i7-3770 / RX 580: the table applies with 0 skipped and the
   game boots to the start screen.
+
+## Custom Cups (2026-12-09)
+
+- Private rooms play Cups of four tracks a player saves (in-game menu, Custom Cups): RACE TYPE
+  CUSTOM CUP opens the game's Cup screen with the host's saved Cups, each with its own 4-track
+  picture made at launch. Guests receive the Cup with the room's settings. Notes:
+  25-custom-cups.md. Tested on Windows with two players (all four races); `run.sh` untested.
