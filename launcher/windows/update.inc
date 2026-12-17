@@ -33,6 +33,7 @@ void StartUpdateInstall();
 
 /// Asks GitHub for the latest release; with auto_install a newer one is installed at once.
 void StartUpdateCheck(bool auto_install) {
+    if (Env("RECOMPLAUNCHER") == "1") return;  // RecompLauncher installs the releases
     if (UpdateBusy()) return;
     if (g_update.worker.joinable()) g_update.worker.join();
     g_update.stage = UpdateState::Checking;
@@ -68,6 +69,7 @@ void StartUpdateCheck(bool auto_install) {
 
 void StartUpdateInstall() {
     App& a = g_app;
+    if (Env("RECOMPLAUNCHER") == "1") return;
     if (g_update.stage != UpdateState::Available && g_update.stage != UpdateState::Dismissed &&
         g_update.stage != UpdateState::Failed)
         return;
@@ -220,6 +222,10 @@ void UpdateBanner() {
 void UpdateSection() {
     App& a = g_app;
     ImGui::SeparatorText(T("Actualizaciones", "Updates"));
+    if (Env("RECOMPLAUNCHER") == "1") {
+        ImGui::TextColored(kGrey, "%s", T("RecompLauncher mantiene el juego al día.", "RecompLauncher keeps this up to date."));
+        return;
+    }
     ImGui::PushTextWrapPos(0.0f);
     ImGui::TextColored(kGrey, "%s",
                        T("Descarga la última versión publicada en GitHub y la instala encima. Tus ajustes, amigos, apodo, "
