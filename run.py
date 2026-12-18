@@ -47,6 +47,7 @@ OUT_OF_MEMORY = re.compile(r'^Runtime: cannot commit \d+ MiB of guest memory \(e
 
 sys.path.insert(0, str(PORT / 'scripts'))
 import archive_patch  # noqa: E402  (scripts/)
+import data_folder  # noqa: E402
 import button_prompts  # noqa: E402
 import season_art  # noqa: E402
 import signed_in_name  # noqa: E402
@@ -1004,6 +1005,10 @@ def main():
         wait_for(int(args[1]))
         args = args[2:]
     os.chdir(PORT)  # as run.sh: relative paths are from the port
+    # 1.0.0's folder (scripts/data_folder.py): the program in app\, the player's in data\ beside it.
+    layout = data_folder.split(PORT)
+    if layout and 'BB_DATA_DIR' not in os.environ:
+        os.environ['BB_DATA_DIR'] = str(layout[1])
     try:
         with launch_lock.session(Path(os.environ.get('BB_DATA_DIR', PORT))):
             return launch(args, restarted)
@@ -1098,6 +1103,15 @@ def launch(args, restarted=False):
     data = Path(env.get('BB_DATA_DIR', PORT))
     out = data / 'out'
     out.mkdir(parents=True, exist_ok=True)
+    layout = data_folder.split(PORT)
+    if layout and data.resolve() == layout[1].resolve():
+        # 1.0.0's folder: the player's data in data\ beside the program, so the patch files are in data\patches
+        # (the package's kept there beside the player's own) and the downloads in data\content. Another data
+        # folder (a tool's own session, scripts/mod_shaders.py) keeps the port's, as before.
+        data_folder.prepare(PORT, data, log=say)
+        env.setdefault('BB_PATCHES_DIR', str(data / 'patches'))
+        env.setdefault('BB_MOD_LIBRARY_DIR', str(data / 'patches'))
+        env.setdefault('BB_CONTENT_DIR', str(data / 'content'))
     env.setdefault('BB_CONFIG', str(data / 'bbport.ini'))
     config = env['BB_CONFIG']
     # A portable package ships bbport.default.ini, so a new version unzipped over an old one keeps
@@ -1283,7 +1297,8 @@ def launch(args, restarted=False):
             if result.returncode == 0:
                 isa_args = ['--isa-rewrite', str(isa_out / 'isa-rewrite.bin')]
         # Symbol names for the eboot's host-side imports (shadPS4's aerolib list, fetched once).
-        run_python('tools/gen_import_names.py', '--out', out, '--boot-dir', boot)
+        run_python('tools/gen_import_names.py', '--out', out, '--boot-dir', boot,
+                   *(['--aerolib', PORT / 'out' / 'aerolib.inl'] if (PORT / 'out' / 'aerolib.inl').is_file() else []))
         # DLC (optional): the player's add-on packages in dlc\ (BB_DLC_DIR), reported installed.
         run_python('scripts/content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'),
                    '--dlc-dir', env.get('BB_DLC_DIR') or data / 'dlc')  # empty: dlc\, as run.sh

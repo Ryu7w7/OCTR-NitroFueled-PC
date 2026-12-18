@@ -55,10 +55,18 @@ fs::file_time_type LastUse(const fs::path& dir) {
 
 }  // namespace
 
-bool IsUsedInstall(const fs::path& dir) {
+fs::path DataOf(const fs::path& dir) {
     std::error_code ec;
+    return fs::is_regular_file(dir / L"app" / L"run.py", ec) ? dir / L"data" : dir;
+}
+
+bool IsUsedInstall(const fs::path& folder) {
+    std::error_code ec;
+    const fs::path dir = DataOf(folder);
 #ifdef _WIN32
-    if (!fs::is_regular_file(dir / L"run.py", ec)) return false;
+    // 0.9.9 and earlier: run.py beside the settings; 1.0.0: data\ beside app\run.py.
+    if (!fs::is_regular_file(dir / L"run.py", ec) && !fs::is_regular_file(dir.parent_path() / L"app" / L"run.py", ec))
+        return false;
 #endif
     return
            (fs::is_regular_file(dir / L"bbport.ini", ec) || fs::is_regular_file(dir / L"launcher.ini", ec));
@@ -78,7 +86,8 @@ void Remember(const fs::path& installs_file, const fs::path& root) {
 std::vector<fs::path> Previous(const fs::path& installs_file, const fs::path& root) {
     std::vector<fs::path> found;
     std::vector<std::string> keys{Key(root)};
-    auto consider = [&](const fs::path& dir) {
+    auto consider = [&](const fs::path& folder) {
+        const fs::path dir = DataOf(folder);
         const std::string key = Key(dir);
         if (std::find(keys.begin(), keys.end(), key) != keys.end() || !IsUsedInstall(dir)) return;
         keys.push_back(key);
@@ -86,7 +95,9 @@ std::vector<fs::path> Previous(const fs::path& installs_file, const fs::path& ro
     };
     for (const fs::path& dir : ReadList(installs_file)) consider(dir);
     // Releases before the list: unpacked next to this one ("...-v0.5.2-windows\CTR-NitroFueled-PC-portable").
-    for (const fs::path& parent : {root.parent_path(), root.parent_path().parent_path()}) {
+    // A 1.0.0 data folder is one level deeper (...\CTR-NitroFueled-PC-portable\data): one more parent.
+    for (const fs::path& parent : {root.parent_path(), root.parent_path().parent_path(),
+                                   root.parent_path().parent_path().parent_path()}) {
         std::error_code ec;
         if (parent.empty() || parent == root.root_path()) continue;
         for (fs::directory_iterator it(parent, ec), end; !ec && it != end; it.increment(ec)) {

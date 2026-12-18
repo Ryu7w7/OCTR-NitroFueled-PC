@@ -453,15 +453,23 @@ FolderInfo Analyze(const fs::path& dir) {
 
 fs::path ExeDir();
 
-/// The port folder: the launcher's own (portable package), or the source tree above out\.
+/// The port folder: app\ beside the launcher (1.0.0's package, scripts/data_folder.py), the launcher's own
+/// (0.9.9 and earlier), or the source tree above out\.
 fs::path FindRoot() {
     fs::path dir = ExeDir();
     for (int i = 0; i < 3 && !dir.empty(); ++i) {
         std::error_code ec;
+        if (i == 0 && fs::is_regular_file(dir / L"app" / L"run.py", ec)) return dir / L"app";
         if (fs::is_regular_file(dir / L"run.py", ec)) return dir;
         dir = dir.parent_path();
     }
     return ExeDir();
+}
+
+/// The installation's own folder: the one holding app\ and data\ (1.0.0), else the port folder itself.
+fs::path TopFolder(const fs::path& root) {
+    std::error_code ec;
+    return root.filename() == L"app" && fs::is_regular_file(root / L"run.py", ec) ? root.parent_path() : root;
 }
 
 std::wstring Quote(const std::wstring& s) {
@@ -3140,13 +3148,20 @@ void PlayTab() {
             version = a.update_version;
         }
         const int percent = a.update_percent.load();
-        if (version.empty())
+        if (percent >= 100) {   // downloaded: its "done" line takes the line away (scripts/components.py progress)
+            if (version.empty())
+                ImGui::TextColored(kGreen, "%s", T("Actualización de OCTR descargada.", "OCTR update downloaded."));
+            else
+                ImGui::TextColored(kGreen, T("Actualización OCTR v%s descargada.", "OCTR update v%s downloaded."), version.c_str());
+        } else if (version.empty())
             ImGui::TextColored(kYellow, "%s", T("Descargando actualización de OCTR...", "Downloading an OCTR update..."));
         else
             ImGui::TextColored(kYellow, T("Descargando actualización OCTR v%s", "Downloading OCTR update v%s"), version.c_str());
-        char overlay[16];
-        std::snprintf(overlay, sizeof overlay, "%d %%", percent);
-        ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
+        if (percent < 100) {
+            char overlay[16];
+            std::snprintf(overlay, sizeof overlay, "%d %%", percent);
+            ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
+        }
     } else if (a.game_running) {
         ImGui::TextColored(kYellow, "%s", T("El juego está abierto. El primer arranque compila shaders y tarda un poco.",
                                             "The game is running. The first start compiles shaders and takes a while."));
@@ -8254,10 +8269,10 @@ void ToolsDataPage() {
     ImGui::BeginDisabled(g_import.state == ImportState::Copying || a.game_running);
     if (ImGui::Button(T("Traer ajustes de otra instalación...", "Bring settings from another installation..."))) {
         if (const auto dir = PickFolder(a.hwnd, L"Otra instalación del port / Another installation of the port",
-                                        a.root.parent_path())) {
+                                        TopFolder(a.root).parent_path())) {
             std::error_code ec;
-            if (SettingsImport::IsUsedInstall(*dir) && !fs::equivalent(*dir, a.root, ec)) {
-                g_import.from = {*dir};
+            if (SettingsImport::IsUsedInstall(*dir) && !fs::equivalent(SettingsImport::DataOf(*dir), a.data, ec)) {
+                g_import.from = {SettingsImport::DataOf(*dir)};
                 g_import.choice = 0;
                 g_import.ask = true;
             } else {
@@ -8418,11 +8433,9 @@ ContentState g_content;
 fs::path ContentFolder() {
     const auto override = Env("BB_CONTENT_DIR");
     if (!override.empty()) return TextPath(override);
-#ifdef _WIN32
-    return g_app.root / L"content";    // run.py: content/ beside scripts/ (track_content.content_root)
-#else
-    return g_app.data / L"content";    // run.sh: BB_CONTENT_DIR=$data/content
-#endif
+    // run.py and run.sh: BB_CONTENT_DIR = the data folder's content\ (0.9.9 and earlier on Windows: the port's,
+    // which was its data folder too)
+    return g_app.data / L"content";
 }
 
 void ContentRun(bool repair, bool keep_message = false) {

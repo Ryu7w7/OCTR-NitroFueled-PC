@@ -91,11 +91,15 @@ static void Protected() {
     for (const char* p : {"bbport.ini", "launcher.ini", "ryunet_online.key", "patches.json", "BBPORT.INI",
                           "user/savedata/1/x.bin", "backups/saves-1/a", "dlc/a.pkg", "logs/x.log", "update/x.zip",
                           "out/eboot.elf", "out/patches.bin", "CUSA13795-1.21/eboot.bin", "last_run_Ryu.log",
-                          "last_run.log", "../escape.txt", "ryunet_join.txt"})
+                          "last_run.log", "../escape.txt", "ryunet_join.txt",
+                          // 1.0.0: the player's folder (scripts/data_folder.py)
+                          "data/bbport.ini", "data/user/savedata/1/x.bin", "DATA/mods/m/mod.json"})
         CHECK(IsProtected(fs::path(reinterpret_cast<const char8_t*>(p))));
     for (const char* p : {"bin/sacredfire.exe", "bin/VERSION", "python/python.exe", "scripts/patches.py",
                           "patches/CrashTeamRacing.xml", "out/aerolib.inl", "run.py", "bbport.default.ini",
-                          "LEEME.txt", "art/menu.png"})
+                          "LEEME.txt", "art/menu.png",
+                          // 1.0.0: the program in app\, replaced whole
+                          "app/run.py", "app/bin/sacredfire.exe", "app/patches/CrashTeamRacing.xml"})
         CHECK(!IsProtected(fs::path(reinterpret_cast<const char8_t*>(p))));
 }
 

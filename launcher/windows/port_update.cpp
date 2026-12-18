@@ -359,7 +359,7 @@ bool IsProtected(const fs::path& relative) {
         // out/aerolib.inl is the package's (the symbol names it ships); the rest of out/ is generated.
         if (first == "out") return !(parts.size() == 2 && parts[1] == "aerolib.inl");
         // The player's data, the update's own work folder and game dumps kept next to the port.
-        static const char* const kFolders[] = {"user", "backups", "dlc", "logs", "update"};
+        static const char* const kFolders[] = {"data", "user", "backups", "dlc", "logs", "update"};
         for (const char* folder : kFolders)
             if (first == folder) return true;
         return first.rfind("cusa", 0) == 0;

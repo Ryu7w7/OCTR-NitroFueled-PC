@@ -26,8 +26,13 @@ PACKAGES = {'CUSA13795': 'content-usa', 'CUSA14876': 'content-eu'}
 
 
 def root(data):
-    """Where the components go: the port's folder on Windows, the data folder on Linux (the AppImage is read-only)"""
-    return components.ROOT if os.name == 'nt' else Path(data)
+    """Where the components go: the data folder (Linux's, as the AppImage is read-only; 1.0.0's data\\ on Windows,
+    kept by an update), or the port's own folder when that is the data folder too (0.9.9 and earlier)."""
+    if os.name != 'nt':
+        return Path(data)
+    import data_folder
+    layout = data_folder.split(components.ROOT)
+    return layout[1] if layout else components.ROOT   # the installation's data\ (also for a tool's own session)
 
 
 def digests():

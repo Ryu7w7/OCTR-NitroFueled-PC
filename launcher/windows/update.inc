@@ -19,7 +19,8 @@ bool UpdateBusy() {
            s == UpdateState::Installing || s == UpdateState::Done;
 }
 
-fs::path UpdateDir() { return g_app.root / L"update"; }
+/// The update's downloads and the replaced files: in data\ (1.0.0), never in the program it replaces.
+fs::path UpdateDir() { return g_app.data / L"update"; }
 
 void UpdateFail(const std::string& error) {
     {
@@ -89,10 +90,10 @@ void StartUpdateInstall() {
     if (g_update.worker.joinable()) g_update.worker.join();
     g_update.progress.cancel = false;
     g_update.stage = UpdateState::Downloading;
-    const fs::path root = a.root;
+    const fs::path root = TopFolder(a.root);   // the package holds the launcher and app\ (1.0.0)
+    const fs::path dir = UpdateDir();
     const Python python = *a.python;
-    g_update.worker = std::thread([release, root, python] {
-        const fs::path dir = root / L"update";
+    g_update.worker = std::thread([release, root, dir, python] {
         const fs::path zip = dir / Widen(release.asset_name);
         const fs::path staging = dir / L"staging";
         std::error_code ec;
@@ -109,8 +110,11 @@ void StartUpdateInstall() {
                                  L" " + Quote(zip.wstring()) + L" " + Quote(staging.wstring());
         const Captured r = RunCaptured(python.exe, cmd, dir, 600000);
         const fs::path package = staging / PortUpdate::kPackageFolder;
-        const std::string unpacked_version = Trim(ReadText(package / L"bin" / L"VERSION"));
-        if (!r.started || r.code != 0 || !fs::is_regular_file(package / L"bin" / L"sacredfire.exe", ec) ||
+        // 1.0.0's package: the program in app\ (its bin\ at the top only holds stand-ins for 0.9.9's updater)
+        const fs::path bin = fs::is_regular_file(package / L"app" / L"run.py", ec) ? package / L"app" / L"bin"
+                                                                                    : package / L"bin";
+        const std::string unpacked_version = Trim(ReadText(bin / L"VERSION"));
+        if (!r.started || r.code != 0 || !fs::is_regular_file(bin / L"sacredfire.exe", ec) ||
             !PortUpdate::ParseVersion(unpacked_version).valid) {
             fs::remove_all(staging, ec);
             UpdateFail(std::string(T("No se pudo descomprimir la actualización. ", "Could not unpack the update. ")) +
@@ -153,20 +157,21 @@ void PollUpdate() {
 /// At start: the previous update's leftovers (the old launcher in rollback\ may still be running
 /// for a moment, so this retries in the background).
 void CleanupUpdate() {
-    const fs::path dir = UpdateDir();
-    std::error_code ec;
-    if (!fs::is_directory(dir, ec)) return;
-    std::thread([dir] {
-        for (int attempt = 0; attempt < 20; ++attempt) {
+    for (const fs::path& dir : {UpdateDir(), TopFolder(g_app.root) / L"update"}) {  // and 0.9.9's, at the top
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec)) continue;
+        std::thread([dir] {
+            for (int attempt = 0; attempt < 20; ++attempt) {
+                std::error_code e;
+                fs::remove_all(dir / L"rollback", e);
+                fs::remove_all(dir / L"staging", e);
+                if (!fs::exists(dir / L"rollback", e) && !fs::exists(dir / L"staging", e)) break;
+                Sleep(500);
+            }
             std::error_code e;
-            fs::remove_all(dir / L"rollback", e);
-            fs::remove_all(dir / L"staging", e);
-            if (!fs::exists(dir / L"rollback", e) && !fs::exists(dir / L"staging", e)) break;
-            Sleep(500);
-        }
-        std::error_code e;
-        fs::remove(dir, e);  // only when empty (a download in progress keeps it)
-    }).detach();
+            fs::remove(dir, e);  // only when empty (a download in progress keeps it)
+        }).detach();
+    }
 }
 
 /// The update line under the header: a newer version, the progress, or what went wrong.

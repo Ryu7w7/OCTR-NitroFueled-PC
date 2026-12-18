@@ -217,7 +217,7 @@ Captured RunCaptured(const std::wstring& exe, const std::wstring& command_line, 
 void OpenInShell(const fs::path& target) {
     ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
-fs::path PortFolder() { return g_app.root; }
+fs::path PortFolder() { return TopFolder(g_app.root); }   // the one holding app\ and data\ (1.0.0)
 
 std::vector<fs::path> PickFiles(LauncherWindow owner, const wchar_t* title, const wchar_t* filter_name, const wchar_t* filter) {
     std::vector<fs::path> result;
@@ -619,7 +619,7 @@ bool CreateDesktopShortcut(std::string& out_error) {
     const auto ours = [&](const fs::path& link) {
         if (!fs::is_regular_file(link, ec)) return true;
         const fs::path t = ShortcutTarget(link);
-        return t.parent_path() == a.root || t == target_exe;
+        return t.parent_path() == a.root || t.parent_path() == TopFolder(a.root) || t == target_exe;
     };
     fs::path link_path = fs::path(desktop) / (std::wstring(kLauncherName) + L".lnk");
     if (!ours(link_path)) link_path = fs::path(desktop) / (std::wstring(kLauncherName) + L" (PC).lnk");
@@ -662,7 +662,7 @@ void MigrateOldLauncher() {
     App& a = g_app;
     std::error_code ec;
     const fs::path self = LauncherExe();
-    const fs::path old_exe = a.root / kOldLauncherExe;
+    const fs::path old_exe = TopFolder(a.root) / kOldLauncherExe;   // beside the launcher, also in 1.0.0
     if (self.filename() == kOldLauncherExe) return;
     if (fs::is_regular_file(old_exe, ec) &&
         (fs::file_size(old_exe, ec) != fs::file_size(self, ec) || ReadText(old_exe) != ReadText(self)))
@@ -671,7 +671,7 @@ void MigrateOldLauncher() {
     wchar_t desktop[MAX_PATH];
     if (FAILED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, desktop))) return;
     const fs::path old_link = fs::path(desktop) / kOldShortcut;
-    if (fs::is_regular_file(old_link, ec) && ShortcutTarget(old_link).parent_path() == a.root) {
+    if (fs::is_regular_file(old_link, ec) && ShortcutTarget(old_link).parent_path() == TopFolder(a.root)) {
         std::string error;
         CreateDesktopShortcut(error);
     }
@@ -964,7 +964,7 @@ bool RestartLauncher(const std::wstring& args) {
     GetModuleFileNameW(nullptr, self, DWORD(std::size(self)));
     fs::path exe = self;
     std::error_code ec;
-    const fs::path packaged = a.root / (std::wstring(kLauncherName) + L".exe");
+    const fs::path packaged = TopFolder(a.root) / (std::wstring(kLauncherName) + L".exe");
     if (fs::is_regular_file(packaged, ec)) exe = packaged;
     std::wstring cmd = Quote(exe.wstring()) + (args.empty() ? L"" : L" " + args);
     STARTUPINFOW si{sizeof si};
@@ -1098,8 +1098,30 @@ void ReleaseGameProcess() {
     if (g_app.job_object) CloseHandle(g_app.job_object);
     g_app.job_object = nullptr;
 }
-fs::path DataRoot(const fs::path& root) { return root; }
-void PrepareData() {}
+/// The player's folder: BB_DATA_DIR; 1.0.0's data\ beside app\ (scripts/data_folder.py); else the port folder
+/// itself (0.9.9 and earlier, a source tree).
+fs::path DataRoot(const fs::path& root) {
+    const auto override = Env("BB_DATA_DIR");
+    if (!override.empty()) return fs::absolute(TextPath(override));
+    const fs::path top = TopFolder(root);
+    return top == root ? root : top / L"data";
+}
+/// 1.0.0's layout: data\ made, a folder unzipped over 0.9.9 or earlier moved into it, the package's patches kept
+/// there (scripts/data_folder.py); run.py and the tools the launcher starts get BB_DATA_DIR.
+void PrepareData() {
+    App& a = g_app;
+    if (a.data == a.root) return;
+    std::error_code ec;
+    fs::create_directories(a.data, ec);
+    SetEnv(L"BB_DATA_DIR", PathText(a.data));
+    const fs::path script = a.root / L"scripts" / L"data_folder.py";
+    if (!a.python || !fs::is_regular_file(script, ec)) return;
+    const std::wstring cmd = Quote(a.python->exe) + L" " + a.python->args + L"-X utf8 " + Quote(WidePath(script)) +
+                             L" prepare --app " + Quote(WidePath(a.root)) + L" --data " + Quote(WidePath(a.data));
+    const Captured r = RunCaptured(a.python->exe, cmd, a.root, 120000);
+    if (!r.output.empty()) AddLog(r.output);
+    if (!r.started || r.code != 0) AddLog("Data folder: could not prepare data\\ (see above).");
+}
 void SetPlatformGameEnv() {}
 void BeginGameEnv() {}
 std::vector<fs::path> PlatformFonts() {

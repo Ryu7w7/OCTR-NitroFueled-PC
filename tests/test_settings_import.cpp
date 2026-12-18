@@ -103,6 +103,25 @@ int main() {
     CHECK(Copy(old_install, fresh).empty());
     CHECK(Read(fresh / "user/savedata" / u8"日本語") == "unicode save");
 
+    // 1.0.0's folder (scripts/data_folder.py): the program in app\, the settings in data\. Its data folder is what is
+    // listed and copied, whether the installation or its data folder is named; the 0.9.9 one beside it is found.
+    const fs::path v100 = base / L"CTR-NitroFueled-PC-portable-v1.0.0-windows" / L"CTR-NitroFueled-PC-portable";
+    Write(v100 / L"app" / L"run.py", "");
+    CHECK(DataOf(v100) == v100 / L"data" && DataOf(old_install) == old_install);
+    CHECK(!IsUsedInstall(v100));                                  // not played yet
+    Write(v100 / L"data" / L"launcher.ini", "language=es\n");
+    CHECK(IsUsedInstall(v100) && IsUsedInstall(v100 / L"data"));
+    const auto beside = Previous(base / L"none.txt", v100 / L"data");
+    bool found_old = false;
+    for (const auto& dir : beside) found_old |= fs::equivalent(dir, old_install);
+    CHECK(found_old);
+    const auto from_old = Previous(base / L"none.txt", old_install);
+    bool found_new = false;
+    for (const auto& dir : from_old) found_new |= fs::equivalent(dir, v100 / L"data");
+    CHECK(found_new);
+    CHECK(Copy(old_install, v100 / L"data").empty());
+    CHECK(Read(v100 / L"data" / L"bbport.ini") == "key.cross=Mouse Left\nonline_name=ceffe\n");
+
     fs::remove_all(base);
     if (failures) {
         std::fprintf(stderr, "%d failures\n", failures);
