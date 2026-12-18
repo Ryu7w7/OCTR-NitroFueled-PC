@@ -171,8 +171,10 @@ def ensure(name, root=ROOT, log=print, tries=2):
             if not error:
                 break
         if error:
+            progress(log, None)   # the launcher's bar goes (the error says what happened)
             log(f'Components: {title} could not be downloaded ({error})')
             return False
+    progress(log, None)   # "@progress update done": without it the bar stayed at 100 % with the game open
     log(f'Components: {title} ready')
     return True
 

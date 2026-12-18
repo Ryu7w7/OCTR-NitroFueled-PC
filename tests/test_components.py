@@ -46,6 +46,15 @@ class MirrorTests(unittest.TestCase):
             self.assertTrue(components.ensure('test', self.root, log=lambda _s: None))
         self.assertEqual(len(self.asked), 1)
 
+    def test_the_launchers_bar_goes_after(self):
+        # "@progress update done" after a download, else the launcher kept a full bar with the game open
+        for working, ok in ((components.MIRROR, True), ('nowhere', False)):
+            lines = []
+            (self.root / PART['test'][0][0]).unlink(missing_ok=True)
+            with mock.patch.object(components, 'download', self.fake(working)):
+                self.assertEqual(components.ensure('test', self.root, log=lines.append), ok)
+            self.assertIn('@progress update done', lines)
+
     def test_neither(self):
         with mock.patch.object(components, 'download', self.fake('nowhere')):
             self.assertFalse(components.ensure('test', self.root, log=lambda _s: None))
