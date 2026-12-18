@@ -18,7 +18,7 @@ ASSETS = (
     ('juicedomain_race_flareday.pak', BOOST),
     ('juicedomain_race_flarenight.pak', BOOST),
 )
-OUTPUTS = ((1280, 800), (1920, 1200), (2560, 1600))
+OUTPUTS = ((1280, 800), (1920, 1200), (2560, 1600), (2880, 1800), (3840, 2400))
 
 
 def named(ig, name):

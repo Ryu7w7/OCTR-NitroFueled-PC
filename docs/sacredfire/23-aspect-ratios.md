@@ -9,8 +9,8 @@ aspect_ratio=16x10
 aspect_output=1920x1200
 ```
 
-16:10 offers 1280x800, 1920x1200 (default), and 2560x1600. Changing the ratio resets
-an incompatible output size. The existing `widescreen_layout` / `widescreen_output`
+16:10 offers 1280x800, 1920x1200 (default), 2560x1600, 2880x1800, and 3840x2400.
+Changing the ratio resets an incompatible output size. The existing `widescreen_layout` / `widescreen_output`
 preferences remain accepted when the new keys are absent; new keys take precedence
 regardless of their order in the file. Saving a 21:9 or 32:9 choice also updates
 the older keys for compatibility. A 16:10 choice sets `widescreen_layout=off`.
@@ -64,7 +64,7 @@ the selected 16:10 output, while the internal targets retain their authored 16:9
 ## Verification and limits
 
 Automated checks cover selection and old-setting compatibility, both editions, all
-three 16:10 outputs and six internal resolutions, strict patch compilation without
+five 16:10 outputs and six internal resolutions, strict patch compilation without
 overlaps, signature and projection-data fallback, the shell launch plan, and execution
 of the camera-copy instructions to check pixel proportions. C++ checks cover settings
 load/save precedence, all four in-game choices, output-size changes and restart detection.

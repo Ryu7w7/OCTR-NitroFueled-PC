@@ -3,9 +3,11 @@
 #include <cassert>
 #include <fstream>
 #include <iterator>
+#include <utility>
 
 extern "C" {
 int runtime_graphics_tab_ready = 0;
+int runtime_port_archive_plain = 0;
 void runtime_restart() {}
 extern "C" const char* runtime_text(const char* english) { return english; }
 }
@@ -279,10 +281,13 @@ int main(int argc, char** argv) {
     settings.SetAspectRatio(BbSettings::Aspect16x9);
     assert(settings.ultrawide == 0 && !settings.GraphicsRestartRequired());
     settings.shad_live_graphics = false;
-    settings.aspect_w = 2560;
-    settings.aspect_h = 1600;
-    assert(Row(1, 1) == "16:10");
-    assert(settings.aspect_w == 2560 && settings.aspect_h == 1600);
+    for (const auto& [width, height] : {std::pair{2560, 1600}, std::pair{2880, 1800}, std::pair{3840, 2400}}) {
+        settings.SetAspectRatio(BbSettings::Aspect16x9);
+        settings.aspect_w = width;
+        settings.aspect_h = height;
+        assert(Row(1, 1) == "16:10");
+        assert(settings.aspect_w == width && settings.aspect_h == height);
+    }
     assert(std::strcmp(TabLabel(21), "ﺍﻟﺮﺳﻮﻣﻴﺎﺕ") == 0);
     assert(std::strcmp(TabLabel(1), "Graphics") == 0);
     assert(std::strcmp(TabLabel(2), "Graphismes") == 0);

@@ -3427,7 +3427,8 @@ void AspectRatioSettings() {
                 if (mode != "16x9") {
                     a.game.Set("ultrawide", "0");
                     std::string output = a.game.Get("aspect_output", a.game.Get("widescreen_output"));
-                    const bool tall = output == "1920x1200" || output == "1280x800" || output == "2560x1600";
+                    const bool tall = output == "1920x1200" || output == "1280x800" || output == "2560x1600" ||
+                                      output == "2880x1800" || output == "3840x2400";
                     const bool wide = output == "3440x1440" || output == "2560x1080";
                     const bool super = output == "5120x1440" || output == "3840x1080" ||
                                        output == "2560x720" || output == "7680x2160";
@@ -3444,7 +3445,9 @@ void AspectRatioSettings() {
     if (mode == "16x9") return;
     static constexpr Choice tall[] = {{"1920 x 1200", "1920 x 1200", "1920x1200"},
                                       {"1280 x 800", "1280 x 800", "1280x800"},
-                                      {"2560 x 1600", "2560 x 1600", "2560x1600"}};
+                                      {"2560 x 1600", "2560 x 1600", "2560x1600"},
+                                      {"2880 x 1800", "2880 x 1800", "2880x1800"},
+                                      {"3840 x 2400", "3840 x 2400", "3840x2400"}};
     static constexpr Choice wide[] = {{"3440 x 1440", "3440 x 1440", "3440x1440"},
                                       {"2560 x 1080", "2560 x 1080", "2560x1080"}};
     static constexpr Choice super[] = {{"5120 x 1440", "5120 x 1440", "5120x1440"},

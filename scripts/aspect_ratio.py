@@ -23,7 +23,7 @@ from nitro_components import read_ini
 from widescreen import archive_list
 
 DATA = Path(__file__).resolve().parent / 'aspect_ratio_data'
-OUTPUTS = {'16x10': ('1920x1200', '1280x800', '2560x1600'), **widescreen.OUTPUTS}
+OUTPUTS = {'16x10': ('1920x1200', '1280x800', '2560x1600', '2880x1800', '3840x2400'), **widescreen.OUTPUTS}
 INTERNAL = ('480', '720', '1080', '1440', '1620', '2160')
 TITLE_ID, EU_TITLE, APP_VERSION = 'CUSA13795', 'CUSA14876', '01.21'
 MESSAGES = sys.stdout  # run.sh reads shell lines on stdout; messages go to stderr
