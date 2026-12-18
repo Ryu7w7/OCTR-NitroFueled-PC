@@ -226,6 +226,34 @@ class AreaNameTests(unittest.TestCase):
             self.assertEqual(fields[tc.AREA_NAME_FIELD], tc.AREA_TITLE)
 
 
+class JoinedAreaTests(unittest.TestCase):
+    @unittest.skipUnless(__import__('os').environ.get('BB_TEST_GAME'), 'needs the game (BB_TEST_GAME)')
+    def test_a_mods_area_of_the_same_title_is_joined(self):
+        # a track mod with its own "Power Charged" area: one area, the port's tracks first, the mod's after them
+        import os
+        from racer_registry import File
+        menu = File(tc.newest(os.environ['BB_TEST_GAME'], {tc.SELECT})[tc.SELECT][2])
+        kind, owner, field, _area, name = tc.AREAS[tc.SELECT]
+        areas = menu.items(menu.ref(menu.find(owner) + field))
+        names = {o: n for n, o in menu.roots()[2]}
+        game, mods, ours = len(areas), menu.items(areas[0])[:1], menu.items(areas[1])[:1]
+        tc.add_area(menu, tc.SELECT, mods)                      # the mod's: another name, its title in the menu
+        area = menu.items(menu.ref(menu.find(owner) + field))[-1]
+        root_names = menu.roots()[1]
+        at = menu.ref(root_names + 0x20) + 16 * (menu.u32(root_names + 0xC) - 1)
+        menu.set_u64(at, menu.string_index('LevelList_Custom1'))
+        menu.set_u64(area + tc.AREA_TITLE_TEXT, menu.string_index(tc.AREA_TITLE))
+        menu.add_site('RSTT', area + tc.AREA_TITLE_TEXT)
+        tc.add_area(menu, tc.SELECT, ours)
+        built = File(menu.build())
+        areas = built.items(built.ref(built.find(owner) + field))
+        self.assertEqual(len(areas), game + 1)
+        self.assertEqual({o: n for n, o in built.roots()[2]}[areas[-1]], name)
+        level = lambda z, o: z.string_at(o + 0x10)
+        self.assertEqual([level(built, o) for o in built.items(areas[-1])], [level(menu, o) for o in ours + mods])
+        self.assertEqual(len(names), len(menu.roots()[2]) - 1)
+
+
 class LevelFileTests(unittest.TestCase):
     """track.json level_files: the registration's copy replaces the level archive's (Baku's intro icon)."""
 
@@ -292,6 +320,51 @@ class PackageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             self.assertEqual(tc.entries(root, root), [])
             self.assertEqual(tc.packages(root), [])
+
+
+
+class MappedListTests(unittest.TestCase):
+    """newest() takes the track lists of a mod's update archive given by the launch's file map (Colonel420 and
+    el3asheq: it looked only in the game folder, so a track mod's tracks left the menu)."""
+
+    class _Menu:
+        # stands in for the archive reader only: a file starting with '+' holds the track menu
+        def __init__(self, file):
+            self.f = Path(file).open('rb')
+            self.names = [('menu', tc.GUI)] if self.f.read(1) == b'+' else []
+
+        def logical(self, i):
+            return self.names[i][1]
+
+        def read(self, i):
+            return self.f.read()
+
+    def menu(self, physical, mapped):
+        from unittest.mock import patch
+        import mod_file_paths
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            archives = root / 'game' / 'archives'
+            archives.mkdir(parents=True)
+            (archives / 'update2.pak').write_bytes(b'+base')
+            for n, data in physical.items():
+                (archives / f'update{n}.pak').write_bytes(data)
+            files = {}
+            for n, data in mapped.items():
+                (root / f'mapped-{n}.pak').write_bytes(data)
+                files[f'archives/update{n}.pak'] = root / f'mapped-{n}.pak'
+            with patch.object(mod_file_paths, 'records', return_value=(root / 'game', files)), \
+                    patch.object(tc, 'mod_assets', return_value={}), patch.object(tc, 'Archive', self._Menu):
+                return tc.newest(root / 'game', {tc.GUI})[tc.GUI][2]
+
+    def test_lists_come_from_the_newest_archive(self):
+        self.assertEqual(self.menu({}, {}), b'base')
+        self.assertEqual(self.menu({3: b'+physical'}, {}), b'physical')
+        self.assertEqual(self.menu({}, {3: b'+mapped'}), b'mapped')
+        self.assertEqual(self.menu({3: b'+old'}, {3: b'+mapped'}), b'mapped')
+        self.assertEqual(self.menu({}, {3: b'+mapped', 4: b'-'}), b'mapped')
+        self.assertEqual(self.menu({}, {3: b'+earlier', 4: b'+later'}), b'later')
+        self.assertEqual(self.menu({}, {4: b'+later'}), b'base')   # update3 missing: update4 is not loaded
 
 
 if __name__ == '__main__':

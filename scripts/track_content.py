@@ -46,7 +46,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from graphics_tab import Archive  # noqa: E402
+from graphics_tab import Archive, fnv1a  # noqa: E402
 from igz_file import Igz  # noqa: E402
 from racer_registry import Copier, File  # noqa: E402
 
@@ -141,9 +141,11 @@ def newest(game, wanted):
         pattern = wanted
         wanted = type('Matching', (), {'__contains__': lambda _self, low: bool(pattern.match(low))})()
     found, mods = {}, mod_assets()
-    from mod_file_paths import extra_updates
+    from mod_file_paths import extra_updates, resolve
     for name in list(reversed(extra_updates(game))) + list(NEWEST):   # a track mod's own lists first
-        path = Path(game) / 'archives' / name
+        # A mod's archive is in the launch's file map, not in the game folder (Colonel420 and el3asheq):
+        # without resolve() its track lists were skipped and only the port's tracks showed.
+        path = resolve(Path(game) / 'archives' / name)
         if not path.is_file():
             continue
         archive = Archive(path)
@@ -188,6 +190,23 @@ def copy_level(t, source, level, item):
     return Copier(s, t).object(found[0])
 
 
+AREA_TITLE_TEXT = 0x28   # CGuiOctaneLevelSelectDataList: a title written in the menu itself (a mod's own area)
+
+
+def join_area(t, path, area, items):
+    """A track mod's own area of the same title made the new tracks' area: items first, then the mod's tracks. Two
+    areas of one title showed otherwise."""
+    _root, names, named = t.roots()
+    at = t.ref(names + 0x20) + 16 * [o for _n, o in named].index(area)
+    t.set_u64(at, t.string_index(AREAS[path][4]))        # its name: with_area_title's texts find it by it
+    t.set_u32(at + 8, fnv1a(AREAS[path][4]))
+    t.grow(area, items)
+    data, count = t.ref(area + 0x20), t.u32(area + 0xC)
+    values = [t.u64(data + 8 * i) for i in range(count)]
+    for i, value in enumerate(values[count - len(items):] + values[:count - len(items)]):
+        t.set_u64(data + 8 * i, value)
+
+
 def add_area(t, path, items):
     """t (a File) with the new tracks' area (AREAS[path]) holding items, after the race areas."""
     listlist_kind, owner_kind, field, area_kind, name = AREAS[path]
@@ -195,6 +214,11 @@ def add_area(t, path, items):
         raise ValueError(f'{path} has a {name} already')
     owner = t.find(owner_kind)
     areas = t.ref(owner + field)
+    if path == SELECT:
+        for area in t.items(areas):
+            if ('RSTT', area + AREA_TITLE_TEXT) in set(t.sites_in(area, t.size(area))) \
+                    and t.string_at(area + AREA_TITLE_TEXT) == AREA_TITLE:
+                return join_area(t, path, area, items)
     if t.typed.get(areas) != listlist_kind:
         raise ValueError(f'{path}: no {listlist_kind} at {owner_kind}+{field:#x}')
     template = t.items(areas)[0]
