@@ -110,15 +110,19 @@ LINKED = {}
 
 
 def make_link(link, target, copy=False):
+    from mod_components import plain_path
+    folder = target.is_dir()
+    # Windows makes no working link to a folder from its extended-length form (a deep game folder).
+    place = plain_path(target) if folder else target
     try:
-        link.symlink_to(target, target_is_directory=target.is_dir())
+        link.symlink_to(place, target_is_directory=folder)
         return
     except OSError:
         if os.name != 'nt':
             raise
-    if target.is_dir():
+    if folder:
         import _winapi
-        _winapi.CreateJunction(str(target), str(link))
+        _winapi.CreateJunction(str(place), str(link))
     else:
         try:
             os.link(target, link)
@@ -153,7 +157,7 @@ def links_available(out, game):
         return True
     if os.name != 'nt':
         return False
-    place = out if out.drive.casefold() == game.drive.casefold() else game.parent
+    place = out if same_drive(out, game) else game.parent
     try:
         probe = Path(tempfile.mkdtemp(prefix='link-test-', dir=place))
     except OSError:
@@ -169,6 +173,11 @@ def links_available(out, game):
         return False
     finally:
         shutil.rmtree(probe, ignore_errors=True)
+
+
+def same_drive(a, b):
+    from mod_components import plain_path   # a deep game folder comes in extended-length form
+    return plain_path(a).drive.casefold() == plain_path(b).drive.casefold()
 
 
 VIEW_NAME = re.compile(r'mod-game-[A-Za-z0-9_]{8}')
@@ -251,7 +260,8 @@ def file_map_view(game, out, content, env):
     shutil.rmtree(dirs, ignore_errors=True)
     file_map(game, target, dirs, [(Path(name), source) for name, source in files.items()])
     env['BB_MOD_FILE_MAP'] = str(target.resolve())
-    env['BB_MOD_FILE_DIRS'] = str(dirs.resolve())
+    from mod_components import plain_path
+    env['BB_MOD_FILE_DIRS'] = str(plain_path(dirs.resolve()))   # the engine adds the rest with its own slashes
     env.setdefault('BB_MOD_SOURCE_GAME', str(game))
     return game
 
@@ -306,7 +316,7 @@ def build_overlay(game, out, mods, replacements=None):
         return game
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    if os.name == 'nt' and not symlinks_work(out) and out.drive.casefold() != game.drive.casefold():
+    if os.name == 'nt' and not symlinks_work(out) and not same_drive(out, game):
         # Hard links only reach files on the same volume: the overlay goes beside the game.
         out = game.parent
     overlay = Path(tempfile.mkdtemp(prefix='mod-game-', dir=out))

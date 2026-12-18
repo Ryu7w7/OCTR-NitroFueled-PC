@@ -82,13 +82,46 @@ def prepare(port,data,environment,game,config,prepare_only=False,log=print):
     """The launch's mods. The port's own packages (scripts/tacho_cnk.py) are on by default: one that does not go with
     the player's mods, patches or game files is left out, it never stops the launch."""
     before=dict(environment)
-    try:return _prepare(port,data,environment,game,config,prepare_only,log)
-    except (OSError,ValueError,RuntimeError,LookupError) as error:
-        if not OWN_PACKAGES:raise
-        log("OCTR mods: the port's own packages are left out of this launch ("+str(error)+')')
-    for key in [k for k in environment if k not in before]:del environment[key]
-    environment.update(before)
-    return _prepare(port,data,environment,game,config,prepare_only,log,own=False)
+    # First without the optional ones (Crash Nitro Kart, loadouts): one of them that fails used to take the
+    # Grand Prix and the port's racers with it.
+    for own,left in ((True,"Crash Nitro Kart and the loadouts"),('content',"the port's own packages"),(False,'')):
+        try:return _prepare(port,data,environment,game,config,prepare_only,log,own)
+        except (OSError,ValueError,RuntimeError,LookupError) as error:
+            if not OWN_PACKAGES:raise
+            log('OCTR mods: '+left+' are left out of this launch ('+str(error)+')')
+        for key in [k for k in environment if k not in before]:del environment[key]
+        environment.update(before)
+
+def settle(root,names,content,game,config,state,log):
+    """The names that can go together (mod_content.clashes). What cannot leaves out one mod, never the launch: the
+    port's content (everyone online has it) stays, then the player's mods, then the port's optional packages; of two
+    of the player's, the first by name."""
+    import mod_content as nx,mod_options,tacho_cnk
+    rank=lambda n:0 if n in content else 2 if n in OWN_PACKAGES else 1
+    names=sorted(names,key=lambda s:(s.casefold(),s))
+    while True:
+        try:settings=nx.launch_settings(root,names,config)
+        except ValueError:return names   # prepare() says which settings the mods disagree on
+        options=mod_options.load(state/'options.json')
+        moves=nx.update_moves(root,names,game,settings,options,content)
+        found=nx.clashes(root,names,game,settings,options,moves)
+        if not found:return names
+        _,first,second=found[0];out=second if rank(second)>=rank(first) else first
+        stays=first if out==second else second
+        files=sorted({k for k,a,b in found if {a,b}=={first,second}})
+        shown=', '.join(files[:3])+(', ...' if len(files)>3 else '')
+        if out==tacho_cnk.CNK_ID and options.get(out,{}).get('track-order'):
+            # only its track list is in the way of a track mod: the rest of it stays
+            mod_options.save(state/'options.json',out,nx.metadata(nx.package_folder(root,out)),dict(options[out],**{'track-order':False}))
+            log("OCTR mods: Crash Nitro Kart's track order is off in this launch: "+stays+' changes the same list ('+shown+')')
+            continue
+        gone=[out]
+        for n in names:   # and the mods that need it
+            if any(r['id'] in gone for r in nx.metadata(nx.package_folder(root,n)).get('requires',[])):gone.append(n)
+        names=[n for n in names if n not in gone]
+        why="it replaces the port's own content (" if stays in content else 'it changes the same files as '+stays+' ('
+        log('OCTR mods: '+out+' is left out of this launch: '+why+shown+')')
+        for n in gone[1:]:log('OCTR mods: '+n+' is left out of this launch: it needs '+out)
 
 OWN_PACKAGES=[]
 
@@ -104,11 +137,16 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
     mod_file_paths.configure({})
     root=Path(environment.get('BB_MODS_DIR',Path(data)/'mods'))
     # Preserve the zero-package path, including custom patches/settings/data locations.
-    if environment.get('BB_MODS_ENABLED','1')=='0' or not root.is_dir():return Path(game),str(config)
+    if environment.get('BB_MODS_ENABLED','1')=='0':return Path(game),str(config)
     from game_check import sfo_info
     game_info=sfo_info(game)
     title_id,app_version=game_info.get('TITLE_ID'),game_info.get('APP_VER')
     supported=title_id in ('CUSA13795','CUSA14876') and app_version=='01.21'
+    if not root.is_dir():
+        # The release's zip carries no empty folders, so a new install has no mods folder until the Mods page is
+        # opened: the port's own content (the Grand Prix, its racers) was left out, and nothing said so.
+        if not supported:return Path(game),str(config)
+        root.mkdir(parents=True,exist_ok=True)
     state=root.parent/'mod-state'
     lock=launch_lock(state);lock.__enter__()
     try:
@@ -118,7 +156,7 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
         builtin,content={},{}
         try:  # Tacho: the port's own packages the player turned on in the game's Options
             import tacho_cnk
-            builtin=tacho_cnk.active(environment,data,title_id,root,game) if supported and own else {}
+            builtin=tacho_cnk.active(environment,data,title_id,root,game) if supported and own is True else {}
         except (OSError,ValueError,KeyError,ImportError) as error:  # the game starts without them
             log('Crash Nitro Kart / loadouts: '+str(error))
         try:  # the port's own content (scripts/builtin_content.py)
@@ -150,15 +188,9 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
         # The port's own content (scripts/builtin_content.py) is everyone's: a player's mod that replaces the same
         # files or archive entries is left out, not the content (it would conflict, and online the others would
         # not see what this player sees).
-        own_keys={k for n in content if n in names for k,_ in nx.claims(nx.package_folder(root,n))}
-        if own_keys:environment['BB_OWN_CONTENT']=','.join(n for n in content if n in names)  # racer_registry's base
-        for n in [n for n in names if n not in builtin] if own_keys else []:
-            clash=sorted(k for k,_ in nx.claims(nx.package_folder(root,n))
-                         if any(k==o or k.startswith(o+'::') or o.startswith(k+'::') for o in own_keys))
-            if clash:
-                names.remove(n)
-                log('OCTR mods: '+n+" is left out of this launch: it replaces the port's own content ("+
-                    ', '.join(clash[:3])+(', ...' if len(clash)>3 else '')+')')
+        own_content=[n for n in content if n in names]
+        if own_content:environment['BB_OWN_CONTENT']=','.join(own_content)  # racer_registry's base
+        if len(names)>1:names=settle(root,names,own_content,game,config,state,log)
         # The performance report's mods (scripts/perf_report.py): BB_MODS_ENABLED=0 below only
         # keeps loose mods out, so the packages in use are named here.
         if names:environment['BB_MOD_PACKAGES_USED']=','.join(names)
@@ -180,7 +212,9 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
         if file_count and engine_features(nx.engine(port),plan['engine']).get('file_overlays')!=1:
             raise ValueError('This engine lacks native mod file redirection. Update the engine and launcher together; no game-copy fallback is permitted.')
         prune_sessions(state/'sessions')
-        session=state/'sessions'/uuid.uuid4().hex;session.mkdir(parents=True)
+        # A short name: the engine's shader cache and the settings' own files go deeper still, and with 32 letters
+        # here a launcher in a folder of 160 lost all the port's content (Windows' 259 characters).
+        session=state/'sessions'/uuid.uuid4().hex[:8];session.mkdir(parents=True)
         user=session/'user';user.mkdir()
         # One save for the player, with or without mods: the session writes saves and trophies to
         # the player's own folder. The separate mod profile of earlier versions is merged once.

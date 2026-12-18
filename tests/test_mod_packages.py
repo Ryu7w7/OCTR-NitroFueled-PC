@@ -302,13 +302,26 @@ class PackageTests(unittest.TestCase):
         self.package('child',self.manifest('child')|{'requiresCapabilities':['dependencies'],'requires':[{'id':'base','version':'>=1.0.0'}]})
         self.enable('child')
         with self.assertRaisesRegex(ValueError,'dependency'):self.prepare()
-    def test_overlapping_file_mods_rejected(self):
-        for ident in ('one','two'):
+    def test_overlapping_file_mods_keep_the_first(self):
+        for ident,data in (('one',b'x'),('two',b'y')):
             m=self.manifest(ident)|{'requiresCapabilities':['game-files'],'operations':[
-                {'kind':'game_file','target':'new.txt','original_sha256':None,'patched_sha256':sha_bytes(b'x'),'payload':'payload.txt'}]}
-            self.package(ident,m,{'payload.txt':b'x'})
-        self.enable('one','two')
-        with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
+                {'kind':'game_file','target':'new.txt','original_sha256':None,'patched_sha256':sha_bytes(data),'payload':'payload.txt'}]}
+            self.package(ident,m,{'payload.txt':data})
+        self.enable('one','two');self.prepare()
+        self.assertEqual(self.read_game('new.txt'),b'x')
+        self.assertEqual(self.environment['BB_MOD_PACKAGES_USED'].split(',')[0],'one')
+        self.assertNotIn('two',self.environment['BB_MOD_PACKAGES_USED'].split(','))
+    def test_failed_preparation_leaves_nothing_behind(self):
+        # each failed launch used to leave about 1 GB in mod-state/extensions/overlays/building-*
+        self.package();self.enable('sample');overlays=self.port/'mod-state/extensions/overlays'
+        (overlays/'building-old/files').mkdir(parents=True);(overlays/'building-old/files/big').write_bytes(b'x')
+        with patch.object(composer,'publish_profile',side_effect=OSError('disk')):
+            with self.assertRaises(OSError):self.prepare()
+        self.assertEqual([p.name for p in overlays.iterdir()],[])
+        self.prepare();self.assertTrue(all(not p.name.startswith('building-') for p in overlays.iterdir()))
+    def test_a_new_install_has_no_mods_folder(self):
+        # the release's zip has no empty folders: the port's own content was left out until the Mods page was opened
+        self.mods.rmdir();self.prepare();self.assertTrue(self.mods.is_dir())
     def test_two_racer_mods_get_one_registration(self):
         # Each racer mod's update archive carries the whole registration; the session serves one
         # with both racers, in the higher archive (racer_registry.py; its own tests cover the merge).

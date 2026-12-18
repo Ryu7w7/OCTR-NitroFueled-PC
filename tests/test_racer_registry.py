@@ -265,6 +265,24 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(added, [('DriverGwen', 'b')])
         self.assertEqual(rr.driver_names(merged[rr.SYSTEM]), ['DriverCrash', 'DriverCoco', 'DriverGwen'])
 
+    def test_skins_two_mods_add_to_the_games_racers(self):
+        def with_skin(racer, skin):
+            return registration([(n, s + [skin]) if n == racer else (n, s) for n, s in GAME])
+        titan, beach = ('Coco Titan', 'Titan'), ('Coco Beach', 'Beach')
+        logs = []
+        merged, added = rr.merge(self.game, [('titan', with_skin('Coco', titan), []), ('beach', with_skin('Coco', beach), []),
+                                             ('again', with_skin('Coco', titan), []), ('gwen', self.gwen, [])], log=logs.append)
+        self.assertEqual(skins(merged, 'DriverCoco'), ['Coco', 'Coco Titan', 'Coco Beach'])   # each once
+        self.assertEqual(skins(merged, 'DriverCrash'), ['Crash'])
+        self.assertIn('Racer registration: Coco gets Skin_Coco_Titan (titan)', logs)
+        z = rr.File(merged[rr.SYSTEM])
+        roots = dict(z.roots()[2])
+        self.assertEqual(z.string_at(z.ref(roots['Skin_Coco_Beach'] + 0x68) + 0x10), 'DriverCoco_Outfit_Beach_skins')
+        self.assertIn(('Skin_Coco_Beach', FIELD, 'Coco Beach'), texts(merged, 'looseData/systemData_fr.lng'))
+        for blob in merged.values():
+            if blob[:4] == struct.pack('<I', MAGIC):
+                self.assertEqual(rr.File(blob).build(), blob)
+
 
 class PrepareTests(unittest.TestCase):
     def setUp(self):

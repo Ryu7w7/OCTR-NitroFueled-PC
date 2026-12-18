@@ -38,6 +38,9 @@ RANGE_TAKEN_TRIES = 8
 START_FAULT_CODE = 3  # a fault the game could not go on from (probe.c)
 START_FAULT_SECONDS = 45  # the title screen comes later than this
 START_FAULT_TRIES = 2
+# The longest folder the port works from: the engine and its GPU library open files up to 88 characters past it
+# (saves, their backups, the shader cache) and Windows stops at 259, unless the player turned long paths on.
+LONGEST_FOLDER = 170
 UNSUPPORTED_GPU_CODE = 24  # no Vulkan 1.3 or no sparse buffers: GPU, driver or loader (gpu/.../vk_platform.h)
 # Windows could not give the game its memory (RAM plus the page file): the game's "Runtime: cannot
 # commit ... (error 1455)" line, after which it stops a moment later on a fault (code 3). The
@@ -1094,14 +1097,32 @@ def remove_obsolete_files():
         say(f'Removed {removed} file(s) an older version left behind')
 
 
+def check_folder(folder):
+    """A folder too deep says so: it used to end in "check your internet connection" (the tracks' files are there,
+    Windows does not open them), or to start without the Grand Prix."""
+    size = len(os.path.abspath(folder))
+    if size <= LONGEST_FOLDER:
+        return
+    fail(f'This folder has too long a name for Windows: {size} characters, and SacredFire needs {LONGEST_FOLDER} or less.\n'
+         f'  {folder}\n'
+         'Move the whole launcher folder to a shorter one, such as C:\\OCTR, and start it from there. Your settings and '
+         'saves are inside it and move with it.\n'
+         f'La ruta de esta carpeta es demasiado larga para Windows: {size} letras, y SacredFire necesita {LONGEST_FOLDER} o menos.\n'
+         'Mueve la carpeta completa del launcher a una más corta, por ejemplo C:\\OCTR, y ábrelo desde ahí. Tus ajustes y '
+         'partidas van dentro de ella y se mueven con ella.')
+
+
 def launch(args, restarted=False):
     env = os.environ
+    for folder in (PORT, env.get('BB_DATA_DIR') or PORT):
+        check_folder(folder)
     env.setdefault('BB_WINDOW_ICON', str(PORT / 'launcher/io.github.sacredfire.Launcher.png'))
     # The game's title font for the room's members by team (the overlay's own font otherwise).
     env.setdefault('BB_TEAM_FONT', str(PORT / 'art/ctr-title.ttf'))
     remove_obsolete_files()
     data = Path(env.get('BB_DATA_DIR', PORT))
-    out = data / 'out'
+    from mod_components import deep_work
+    out = deep_work(data / 'out')
     out.mkdir(parents=True, exist_ok=True)
     layout = data_folder.split(PORT)
     if layout and data.resolve() == layout[1].resolve():
@@ -1203,6 +1224,8 @@ def launch(args, restarted=False):
         if (game / 'Image0' / 'eboot.bin').is_file():
             fail(f'{game} has the PS4 PKG Tool layout (Image0 and Sc0): prepare it in the launcher first.')
         fail(f'No eboot.bin in {game} (set BB_GAME_DIR to your {TITLE_ID} folder).')
+    from mod_components import deep_game, plain_path
+    game = deep_game(game)
     # The game check compares the executable image with the supported one (CTR NF 1.21).
     check = startup_call('game_check', subprocess.run, [sys.executable, '-X', 'utf8', str(PORT / 'scripts' / 'game_check.py'), str(game)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1585,7 +1608,7 @@ def launch(args, restarted=False):
         env.pop('BB_RESTART_COMMAND', None)
         command = [str(probe), str(boot / 'boot-linked.bin'), '--import-names', str(out / 'import_names.txt'),
                    '--content-profile', str(out / 'content.bin'), '--patches', str(out / 'patches.bin'),
-                   '--app0', str(game), '--user', str(user_dir),
+                   '--app0', str(plain_path(game)), '--user', str(user_dir),
                    '--timeout', env.get('BB_TIMEOUT', '0'), *isa_args, *args]
         progress_dir = Path(env.get('BB_PROGRESS_DIR') or user_dir)
         startup_call('online.cloud_sync', cloud_sync_game, env, config, progress_dir, title_id, False)

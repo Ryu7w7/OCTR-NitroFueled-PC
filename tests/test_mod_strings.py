@@ -83,16 +83,16 @@ class ComposeTests(unittest.TestCase):
         (self.game/'archives').mkdir();(self.game/'archives/update3.pak').write_bytes(pak(ORIGINAL))
         self.names_package('mario',{'Driver_A':{FIELD:'Mario'}})
         self.names_package('luigi',{'Driver_A':{FIELD:'Luigi'}})
-        self.enable(*self.scan()['entries'])
-        with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
+        self.enable(*self.scan()['entries']);self.prepare()   # one is left out, the game starts
+        self.assertEqual(names(self.entry())[('Driver_A',FIELD)],'Luigi')
     def test_whole_entry_edit_conflicts_with_texts(self):
         (self.game/'archives').mkdir();(self.game/'archives/update3.pak').write_bytes(pak(ORIGINAL))
         self.names_package('mario',{'Driver_A':{FIELD:'Mario'}})
         m=self.manifest('edit')|{'requiresCapabilities':['archive-assets'],'operations':[
             {'kind':'archive_asset','archive':'update3.pak','asset':'ui/example.igz','index':0,
              'payload':'payload.bin','original_sha256':sha_bytes(ORIGINAL),'patched_sha256':sha_bytes(b'edit')}]}
-        self.package('edit',m,{'payload.bin':b'edit'});self.enable(*self.scan()['entries'])
-        with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
+        self.package('edit',m,{'payload.bin':b'edit'});self.enable(*self.scan()['entries']);self.prepare()
+        self.assertEqual(self.entry(),b'edit')
 
 def lng_pak(blob,path='looseData/systemData_en.lng'):
     """An IGA v13 archive with one uncompressed entry."""
