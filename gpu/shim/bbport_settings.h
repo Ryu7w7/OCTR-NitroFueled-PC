@@ -289,7 +289,8 @@ struct Values {
         ultrawide = 0;
         if (ratio == Aspect16x9) return;
         const int w = aspect_w, h = aspect_h;
-        const bool tall = (w == 1920 && h == 1200) || (w == 1280 && h == 800) || (w == 2560 && h == 1600);
+        const bool tall = (w == 1920 && h == 1200) || (w == 1280 && h == 800) || (w == 2560 && h == 1600) ||
+                          (w == 2880 && h == 1800) || (w == 3840 && h == 2400);
         const bool wide = (w == 3440 && h == 1440) || (w == 2560 && h == 1080);
         const bool super = (w == 5120 && h == 1440) || (w == 3840 && h == 1080) ||
                            (w == 2560 && h == 720) || (w == 7680 && h == 2160);

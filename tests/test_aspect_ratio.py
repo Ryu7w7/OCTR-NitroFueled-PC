@@ -134,7 +134,7 @@ class Aspect16x10Tests(unittest.TestCase):
             self.assertIn('Aspect ratio: 16:10 at 1280x800', result.stderr)
 
     def test_selection(self):
-        for output in aspect_ratio.OUTPUTS['16x10']:
+        for output in ('1280x800', '1920x1200', '2560x1600', '2880x1800', '3840x2400'):
             self.assertEqual(aspect_ratio.selection({'aspect_ratio': '16x10',
                                                   'aspect_output': output, 'render_res': '720'}),
                              ('16x10', output, '720'))

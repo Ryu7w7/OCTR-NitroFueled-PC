@@ -327,9 +327,10 @@ existing package preparation in `run.py` on Windows and `run.sh` on Linux.
 ### Aspect ratio
 
 Display settings offer 16:9 (default), 16:10, 21:9 and 32:9. The in-game Graphics page offers the
-same choices after a restart. 16:10 supports 1280×800, 1920×1200 and 2560×1600 through its own
-display and camera preparation, with aligned HUD effects (including Adventure collectibles and
-the filling drift gauge) and corrected gauge proportions. The original menu layout is retained.
+same choices after a restart. For 16:10, choose 1280×800, 1920×1200 (default), 2560×1600,
+2880×1800 or 3840×2400. The 16:10 display and camera adjustments keep HUD effects aligned
+(including Adventure collectibles and the filling drift gauge), correct gauge proportions
+and retain the original menu layout.
 See [aspect ratio settings and 16:10 verification](docs/sacredfire/23-aspect-ratios.md).
 
 ### Widescreen layouts
