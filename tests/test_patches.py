@@ -282,6 +282,35 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(len(bytes.fromhex(patches.THEME_SIGNATURE.replace(' ', ''))), 14)
 
 
+class GrandPrixEndTests(unittest.TestCase):
+    """The Grand Prix's end, which the server announces, answered by the game's own function."""
+
+    def elf(self):
+        head, tail = (bytes.fromhex(s.replace('??', '00').replace(' ', '')) for s in patches.GP_END_SIGNATURES)
+        code = head + b'\x90' * (0xfb20b0 - 0xfb2001 - len(head)) + tail
+        return tiny_elf(b'\0' + code + b'\0' * 16, vaddr=0xfb2000)
+
+    def test_without_a_date_the_game_stays_as_it_is(self):
+        for value in ('', '0', 'soon', '-5', str(1 << 31)):
+            with patch.dict('os.environ', {'BB_GP_END': value}):
+                self.assertEqual(patches.gp_end_patches(), [])
+
+    def test_the_date_is_the_answer_for_the_gauge_only(self):
+        elf = self.elf()
+        with patch.dict('os.environ', {'BB_GP_END': '1801353600'}):      # 2027-01-31 00:00 UTC
+            writes = compile_external(patches.gp_end_patches(), eboot_segments(elf), elf)
+        (start, code), (end, nops) = writes
+        self.assertEqual((start, end), (0xfb2001, 0xfb20b0))
+        self.assertEqual(len(code), 18)                 # up to mov eax,esi, where the other kinds go on
+        self.assertEqual(code[:8], bytes.fromhex('4989fe83fe07750a'))
+        self.assertEqual(start + 8 + code[7], start + len(code))
+        self.assertEqual(int.from_bytes(code[9:13], 'little'), 1801353600)
+        leave = start + len(code) + int.from_bytes(code[14:18], 'little', signed=True)
+        self.assertEqual(leave, 0xfb20bd)               # add rsp,18h; the pops; ret
+        self.assertEqual(elf[elf.index(bytes.fromhex('4c89f04883c418')) + 3:][:4], bytes.fromhex('4883c418'))
+        self.assertEqual(nops, bytes.fromhex('0f1f40000f1f40006690'))
+
+
 class GamePatchTests(unittest.TestCase):
     def test_blur_keeps_camera_call_for_live_shader_switching(self):
         found = external_patches(ROOT / 'patches')

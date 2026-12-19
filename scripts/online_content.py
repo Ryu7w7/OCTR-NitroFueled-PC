@@ -129,8 +129,9 @@ def approved_track_file(relative, path):
     return h.hexdigest() == want
 
 
-# The patches scripts/patches.py writes itself (render_plan_patches, theme_patches, end_race_patches)
-PORT_PATCHES = ('render/', 'theme/', 'end_race/', 'mask/')
+# The patches scripts/patches.py writes itself (render_plan_patches, theme_patches, end_race_patches,
+# gp_end_patches)
+PORT_PATCHES = ('render/', 'theme/', 'end_race/', 'gp_end/', 'mask/')
 
 
 def patch_digest(meta, value=True):

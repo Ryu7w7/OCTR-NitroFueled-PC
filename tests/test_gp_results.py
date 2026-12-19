@@ -1,4 +1,4 @@
-"""The results screen goes on after the popup of the rewards reached (tools/gp_menu.py results): needs BB_TEST_GAME."""
+"""The Grand Prix menus taken back from the first season (tools/gp_menu.py): needs BB_TEST_GAME."""
 from paths import ROOT
 import os
 import sys
@@ -12,37 +12,95 @@ from racer_registry import File  # noqa: E402
 
 
 @unittest.skipUnless(os.environ.get('BB_TEST_GAME'), 'needs the game (BB_TEST_GAME)')
-class ResultsScreenTests(unittest.TestCase):
-    def script(self, name):
+class FirstSeasonMenuTests(unittest.TestCase):
+    def menu(self, name, path):
         archive = Archive(Path(os.environ['BB_TEST_GAME']) / 'archives' / name)
-        entry = next(f for f in archive.files if f['path'].replace('\\', '/').lower() == gp_menu.RESULTS.lower())
+        entry = next(f for f in archive.files if f['path'].replace('\\', '/').lower() == path.lower())
         return bytes(archive.extract(entry))
 
-    def function(self, f, node):
-        return f.handle(f.u32(node + 0x38))[0]
+    def both(self, path):
+        return self.menu('update2.pak', path), self.menu('update.pak', path)
 
-    def test_closing_the_popup_turns_the_controls_on_offline_only(self):
-        data = self.script('update2.pak')
-        was, f = File(data), File(gp_menu.results(data, self.script('update.pak')))
-        before = was.items(gp_menu.one(was, 'Octane_AAR_GrandPrixReport_Root__delegators'))
-        after = f.items(gp_menu.one(f, 'Octane_AAR_GrandPrixReport_Root__delegators'))
-        self.assertEqual(after[:-1], before)
-        delegator = after[-1]
-        self.assertEqual(f.handle(f.u32(delegator + 0x18))[0], 'CGuiEventProgressionRewardClosed')
-        listener = next(o for o, t in f.typed.items() if t == 'igGuiVscMessageEntryPointNode' and o >= len(was.data))
-        seen = f.ref(listener + 0x30)
-        self.assertEqual(self.function(f, seen), 'COctaneGrandPrixNodes::setNitroPointsRewardsViewed_VSC')
-        online = f.ref(seen + 0x28)
-        self.assertEqual(self.function(f, online), 'CNetworkNodes::isInNetworkGame2_VSC')
-        yes, no = f.items(f.ref(online + 0x30))
-        self.assertEqual(yes, 0)
-        self.assertEqual(self.function(f, no), 'CGuiNodes::enableControls_VSC')
-        self.assertEqual(f.ref(no + 0x28), 0)
+    def named(self, f):
+        names = [n for n, _ in f.roots()[2]]
+        self.assertEqual(len(names), len(set(names)))
+        return dict(f.roots()[2])
 
-    def test_not_twice(self):
-        first = self.script('update.pak')
+    def every_reference_is_an_object(self, f):
+        """no object refers to one that was replaced"""
+        objects = set(f.typed)
+        for o in objects:
+            for at in range(o + 0x10, o + f.size(o), 8):
+                if at in f.sites['ROFS'] and f.ref(at) in self.gone:
+                    self.fail(f'{f.typed[o]} at {o:#x} refers to a replaced object')
+
+    def test_report_has_the_behaviors_of_the_games_code(self):
+        data, first = self.both(gp_menu.REPORT)
+        now, was, f = File(data), File(first), File(gp_menu.report(data, first))
+        names, old = self.named(f), self.named(was)
+        self.assertEqual(set(names), set(old))
+        self.gone = {o for o, t in was.typed.items() if t in gp_menu.GREW}
+        self.assertEqual(len(f.typed), len(was.typed))
+        self.every_reference_is_an_object(f)
+        for kind, (at, before, size) in gp_menu.GREW.items():
+            mine, theirs, its = (next(o for o, t in z.typed.items() if t == kind) for z in (f, now, was))
+            self.assertEqual(f.size(mine), size)
+            self.assertEqual(now.size(theirs), size)
+            # the fields 1.21 also has are set as in its own report: those with a reference, by the object's name
+            for z, o, shift in ((now, theirs, 0), (was, its, size - before)):
+                for k in range(8, z.size(o), 8):
+                    if o + k not in z.sites['ROFS']:
+                        continue
+                    there = k + (shift if k >= at else 0)
+                    self.assertIn(mine + there, f.sites['ROFS'], f'{kind} +{k:#x}')
+                    name = {v: n for n, v in z.roots()[2]}.get(z.ref(o + k))
+                    if name:
+                        self.assertEqual(names[name], f.ref(mine + there), f'{kind} +{k:#x}')
+        for shown in ('Comp__GPNitroBar', 'Null_Asset_coin', 'Null_Asset_coin001', 'List_ChallengeCompleted'):
+            self.assertFalse(f.u32(names[shown] + gp_menu.FLAGS) & gp_menu.HIDDEN, shown)
+
+    def test_report_is_made_once(self):
+        data, first = self.both(gp_menu.REPORT)
         with self.assertRaises(ValueError):
-            gp_menu.results(first, first)
+            gp_menu.report(data, data)
+
+    def test_frame_has_the_countdown(self):
+        data, first = self.both(gp_menu.FRAME)
+        was, f = File(data), File(gp_menu.frame(data, first))
+        names = self.named(f)
+        tabs, timer, line = (names[n] for n in ('Comp__Octane_Tab_Bar', 'Text_timer', 'Sprite_Separator'))
+        self.assertEqual([f.ref(tabs + gp_menu.NEXT), f.ref(timer + gp_menu.NEXT)], [timer, line])
+        self.assertEqual([f.ref(line + gp_menu.PREVIOUS), f.ref(timer + gp_menu.PREVIOUS)], [timer, tabs])
+        self.assertEqual(f.ref(timer + 0x40), names['Root_placeable'])
+        self.assertEqual(f.items(f.ref(names['Root_placeable'] + gp_menu.CHILDREN)).count(timer), 1)
+        self.assertEqual(f.handle(f.u32(timer + 0x38)), ('timer', 'Octane_GrandPrix_Persistent'))
+        behavior, = f.items(f.ref(timer + 0xE8))
+        self.assertEqual(f.typed[behavior], 'igGuiVscBehavior')
+        self.assertEqual(f.handle(f.u64(behavior + 0x20) & 0x7FFFFFFF)[0], 'Octane_GrandPrix_Time')
+        self.assertEqual(f.u64(behavior + 0x48), 1)     # the season's time, not a group of challenges'
+        self.assertEqual(f.ref(behavior + 0x18), behavior + 0x28)
+        self.assertIn('Octane_GrandPrix_Time', f.depends[0::2])
+        self.assertLess(len(was.typed), len(f.typed))
+
+    def test_countdown_is_as_long_as_the_games_script_has_it(self):
+        """1.21's own countdown (a group of challenges') has the same fields: the same length and texts"""
+        def script(f):
+            o, = (o for o, t in f.typed.items() if t == 'igGuiVscBehavior' and
+                  f.handle(f.u64(o + 0x20) & 0x7FFFFFFF)[0] == gp_menu.TIMER_SCRIPT)
+            size = gp_menu.extent(f, o) - o
+            return size, {at - o: f.string_at(at) for tag, at in f.sites_in(o, size) if tag == 'RSTT'}
+        mine = script(File(gp_menu.frame(*self.both(gp_menu.FRAME))))
+        self.assertEqual(mine, script(File(self.menu('update2.pak', 'ui/Octane_GrandPrix_ChallengeList.igz'))))
+
+    def test_texts(self):
+        tables = [t.format('en') for t in gp_menu.FIRST_SEASON_TEXTS]
+        for table in tables:
+            self.assertIn(table.lower(), gp_menu.first_season_paths(['en']))
+        data, first = self.both(gp_menu.FRAME_TEXTS.format('en'))
+        f = File(data)
+        gp_menu.timer_text(f, File(first))
+        f = File(f.build())
+        self.assertIn('Time', f.string_at(gp_menu.text_site(f, gp_menu.TIMER)))
 
 
 if __name__ == '__main__':

@@ -874,6 +874,10 @@ def setup_online(env, config, data):
     if not env.get('BB_END_RACE_TIMEOUT') and isinstance(end_race, (int, float)) and 10 <= end_race <= 120:
         env['BB_END_RACE_TIMEOUT'] = str(end_race)
         say(f'Online race end countdown from the server: {end_race} s')
+    # When the Grand Prix ends (scripts/patches.py: the menus' countdown, and "is over" from then on).
+    gp_end = announced.get('gp_end')
+    if not env.get('BB_GP_END') and isinstance(gp_end, int) and not isinstance(gp_end, bool) and gp_end > 0:
+        env['BB_GP_END'] = str(gp_end)
     # The item-box rules (odds, cooldowns) the server's administrators chose, for every player
     # (scripts/item_rules.py); none: the game's own.
     items = announced.get('items')

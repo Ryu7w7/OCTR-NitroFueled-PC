@@ -233,6 +233,32 @@ def end_race_patches():
     return [(f'end_race/{seconds:g}',None,meta)]
 
 
+# The Grand Prix's end. 1.21 repeats its last one for ever: the end comes from the first gauge challenge's period (84
+# days, again and again), in 0xfb1ff0 (eboot.elf; kind 7 is the gauge's), which the menus' countdown, "is it on?" and
+# the "is over" screens ask. The RyuNET server has its own dates, so BB_GP_END (run.py: what it announces, unix time)
+# answers for kind 7, past or not; other kinds go on as before. The answer takes the room of the function's stack
+# check, which goes: mov r14,rdi; cmp esi,7; jne +10; mov eax,<end>; jmp <its return>.
+GP_END_SIGNATURES=('4c 8b 2d ?? ?? ?? ?? 49 89 fe 49 8b 45 00 48 89 45 d0 89 f0 89 75 c4 c1 e0 0f 49 8b 7e 38',
+                   '49 8b 45 00 48 3b 45 d0 75 17 4c 89 f0 48 83 c4 18 5b 41 5c 41 5d 41 5e 41 5f 5d c3 45 31 f6 eb df')
+
+
+def gp_end_patches():
+    """The built-in patch element for the Grand Prix's end (none when the server announces no date)."""
+    try:
+        end=int(os.environ.get('BB_GP_END') or 0)
+    except ValueError:
+        return []
+    if not 1_500_000_000<=end<1<<31:
+        return []
+    meta=ET.Element('Metadata',Name=f'Grand Prix end {end}',AppVer=APP_VERSION,AppElf='eboot.bin')
+    lines=ET.SubElement(meta,'PatchList')
+    answer='4989fe83fe07750ab8'+struct.pack('<I',end).hex()+'e9aa000000'
+    for address,value,signature in zip(('0x013b2001','0x013b20b0'),(answer,'0f1f4000'+'0f1f4000'+'6690'),
+                                       GP_END_SIGNATURES):
+        ET.SubElement(lines,'Line',Type='bytes',Address=address,Value=value,Signature=signature,SignatureOffset='0x0')
+    return [(f'gp_end/{end}',None,meta)]
+
+
 def read_settings(path):
     """bbport.ini as a dict (key=value lines; # comments)."""
     settings={}
@@ -698,7 +724,7 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches(),
+                            +theme_patches(settings)+end_race_patches()+gp_end_patches(),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

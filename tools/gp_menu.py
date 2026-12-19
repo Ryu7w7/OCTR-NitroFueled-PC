@@ -20,8 +20,14 @@ the tab's own name, in each language.
     pictures (NITRO_ICONS) show a Wumpa coin there. gp_season.py makes the rewards Nitro points;
   - the reward's text, "%d Nitro Points" (1.21: "%d Wumpa Coins"), in each language (SYSTEM_TEXTS, NITROS_TEXT).
 
-1.21 also cut what the results screen of a solo race did when the popup of the rewards reached was closed (RESULTS,
-in update2.pak): "continue" turned the controls off, showed the popup, and nothing turned them on again.
+The results screen (RESULTS, REPORT) is the first season's, "Grand Prix Report": the gauge with the points just won, the
+challenges completed, and the coins and Grand Prix points (trophies) of the position. 1.21's, the "Wumpa Coins Report",
+has the coins only; report() fits the first season's to 1.21's code. Its solo race goes on after the popup of the
+rewards reached (1.21 cut that: nothing turned the controls on again).
+
+1.21 also took the season's countdown out of the frame (frame(): Text_timer, whose script and texts are still there)
+and blanked the page's message between two seasons (OFF_SEASON, shown once the season is over). The game's dates come
+from the server: scripts/patches.py gp_end_patches.
 
 The Championship Leaderboard's page shows its reward (GrandPrixSystemData): the season's champion item, its name and
 picture (CHAMPION_PICTURE, 668x428) instead of the Champion Kart's. The event challenges' group shows EVENT_PICTURE.
@@ -65,7 +71,12 @@ NITRO_ICONS = ('ui/materialInstances/juice_Octane_GrandPrix_ChallengeList_materi
 NITRO_CAN = 'textures/GuiStandard_diffuse,textures@!ui!Octane!GPrix!octane_grandprix_boostcan_full_small`tga,101.igz'
 COIN = b'octane_ui_ico_wumpa_coin`tga'
 RESULTS = 'vsc/UI/Octane_AAR_GrandPrixReport/Octane_AAR_GrandPrixReport_Root.igz'
-FROM_FIRST_SEASON = (SCRIPT, GAUGE, PAGE, MAIN_MENU, RESULTS) + NITRO_ICONS + (NITRO_CAN,)   # also read from update.pak
+REPORT = 'ui/Octane_AAR_GrandPrixReport.igz'
+REPORT_MATERIALS = 'ui/materialInstances/juice_Octane_AAR_GrandPrixReport_materials.igz'
+REPORT_TEXTS = 'ui/Octane_AAR_GrandPrixReport_{}.lng'
+# the behaviors of the report that grew since the first season: {type: (where the new fields are, size then, size now)}
+GREW = {'CGuiBehaviorOctaneNavigationItem': (0x1B8, 0x208, 0x220),
+        'CGuiBehaviorOctaneRaceRankingSelectItem': (0xA0, 0xE0, 0xE8)}
 SCRIPT_FIELDS = 'Scripts_Graph_Octane_GrandPrix_Root'
 GAUGE_BEHAVIOR = 'GPNitroBar_asset_root_GuiBehaviorGrandPrixNitroBar'
 OLD_VIDEO, VIDEO = 'V230_Chick_Stew_JulyGP', 'CTRTV_OCTR_GP'   # archives/<VIDEO>.bk2
@@ -76,7 +87,16 @@ PLATFORM_TEXTS = 'strings/ps4PlatformStrings_{}.lng'
 FRAME_TEXTS = 'ui/Octane_GrandPrix_Persistent_{}.lng'
 SYSTEM_TEXTS = 'loosedata/GrandPrixSystemData_{}.lng'      # update.pak's too (first_season_paths)
 NITROS_TEXT = 'GrandPrixSystemData', 'CGrandPrixSystemData::_nitrosString'
+TIMER, TIMER_TEXT, TIMER_SCRIPT = 'Text_timer', 'timer', 'Octane_GrandPrix_Time'
+TIMER_BEFORE, TIMER_AFTER = 'Comp__Octane_Tab_Bar', 'Sprite_Separator'
+# 1.21's countdown script has three more pairs of fields at the end, a text (" ") and a number: (size then, size now)
+TIMER_GREW = 0x80, 0xB0
+CHILDREN, NEXT, PREVIOUS = 0x48, 0x50, 0x58            # a placeable's
+OFF_SEASON = 'ps4Strings', 'CGlobalPlatformStrings::_grandPrixOffSeasonMessage'
 TAB = 'Comp__Octane_Tab_Bar_GuiBehaviorOctaneTabBar_pagesList_0'
+FROM_FIRST_SEASON = (SCRIPT, GAUGE, PAGE, FRAME, MAIN_MENU, RESULTS, REPORT, REPORT_MATERIALS) + NITRO_ICONS + (
+    NITRO_CAN,)   # also read from update.pak
+FIRST_SEASON_TEXTS = SYSTEM_TEXTS, FRAME_TEXTS, PLATFORM_TEXTS, REPORT_TEXTS
 TITLES = {                     # text table: (object, field) of the menu's name
     FRAME_TEXTS: ('Text_BundleGroupText001', 'igGuiPlaceable::_displayText'),
     'ui/Octane_MainMenu_{}.lng': ('Comp__Menu_ButtonWithIcon006_GuiBehaviorOctaneNavigationItem',
@@ -104,6 +124,10 @@ def show(f, name, shown=True):
 def add_type(f, name, size):
     f.types.append(name)
     f.sizes.append(size)
+    write_types(f)
+
+
+def write_types(f):
     for tag, raw in (('TMET', write_strings(f.types)), ('MTSZ', struct.pack(f'<{len(f.sizes)}I', *f.sizes))):
         block = f.fixup(tag)
         raw += bytes(-(block[2] + len(raw)) % 4)
@@ -160,12 +184,10 @@ def extent(f, off):
     return min([s for s in f.starts if s > off], default=len(f.data))
 
 
-def script_fields(f, first):
-    """the page's script object with the first season's fields (another layout), in the old one's place"""
-    old = File(first)
-    source, target = one(old, SCRIPT_FIELDS), one(f, SCRIPT_FIELDS)
+def script_object(old, f, source, more=0):
+    """a copy in f of old's script behavior at source: its fields are in it, after its type's size (more: bytes added)"""
     size = extent(old, source) - source
-    new = f.append(bytes(old.data[source:source + size]))
+    new = f.append(bytes(old.data[source:source + size]) + bytes(more))
     f.set_u64(new, (old.u64(source) & ~0xFFFFFFFF) | f.types.index(old.typed[source]))
     f.add_site('RVTB', new)
     for tag, site in list(old.sites_in(source, size)):
@@ -187,12 +209,23 @@ def script_fields(f, first):
         else:
             raise ValueError(f'unexpected {tag} in the script object')
         f.add_site(tag, at)
+    return new
+
+
+def script_fields(f, first):
+    """the page's script object with the first season's fields (another layout), in the old one's place"""
+    old = File(first)
+    target = one(f, SCRIPT_FIELDS)
+    replace_object(f, target, script_object(old, f, one(old, SCRIPT_FIELDS)), extent(f, target))
+
+
+def replace_object(f, target, new, end):
+    """what refers to the object at target (up to end) refers to new"""
     for site in f.sites['ROFS']:
         if f.ref(site) == target:
             f.set_u64(site, (f.u64(site) & ~MASK) | new)
     # The old one is no longer an object: the game would make it with the page and never give it back, and its type
     # would stay registered in the menu's memory once a track takes it (the game stopped as the race started).
-    end = extent(f, target)
     for tag, site in list(f.sites_in(target, end - target)):
         f.sites[tag].remove(site)
     f.sites['RVTB'].remove(target)
@@ -421,36 +454,80 @@ def main_menu(data, first):
     return f.build()
 
 
-def results(data, first):
-    """1.21's results screen script with the first season's handler of the popup of rewards closed: the rewards are
-    seen, and the controls on again, so "continue" goes on this time. Not in an online race: its own clock ends the
-    screen there."""
-    f, old = File(data), File(first)
-    before = len(f.data), Counter(f.ref(at) for at in f.sites['ROFS'])
-    closed = 'MessageListener_On_Gui_Event_Progression_Reward_Closed_id_8m43g9bx'
-    seen, controls = 'Set_Nitro_Points_Rewards_Viewed_id_eyfcgisg', 'GUI_Controls_id_zg6rd31o'
-    if 'igGuiVscEventDelegator__id_6ne4goky' in {n for n, _o in f.roots()[2]} or \
-            f.handle(f.u32(one(f, 'Network_id_lp2y7cg4') + 0x38))[0] != 'CNetworkNodes::isInNetworkGame2_VSC':
-        raise ValueError('the results screen is not as in 1.21')
-    copier = ScriptCopier(old, f)
-    # a copy of 1.21's "in an online race?" node, which goes on only when it is not
-    ways = Copier(f, f)
-    ask = one(f, 'Network_id_lp2y7cg4')
-    ways.existing = {n: o for n, o in ways.existing.items() if o not in (ask, f.ref(ask + 0x30))}
-    _yes, no = f.items(f.ref(ask + 0x30))
-    ways.copies[no] = copier.object(one(old, controls))
-    # the first season's tests of its own fields are left out
-    copier.copies[one(old, 'Test_Bool_id_va5zj8d1')] = ways.object(ask)
-    copier.copies[one(old, 'Test_Bool_id_25coivmm')] = copier.object(one(old, seen))
-    delegator = copier.object(one(old, 'igGuiVscEventDelegator__id_6ne4goky'))
-    if one(old, closed) not in copier.copies:
-        raise ValueError('the results screen is not the first season\'s')
-    lst = one(f, 'Octane_AAR_GrandPrixReport_Root__delegators')
-    was, length = f.ref(lst + 0x20), f.u32(lst + 0xC) * 8
-    f.grow(lst, [delegator])
-    for tag, site in list(f.sites_in(was, length)):
-        f.sites[tag].remove(site)
-    references(f, *before)
+class MenuCopier(ScriptCopier):
+    """Copier for a menu's objects: handles outside the file too, and script behaviors"""
+
+    def object(self, off):
+        if off not in self.copies and self.source.typed[off] == 'igGuiVscBehavior':
+            self.copies[off] = self.script(off)
+        return super().object(off)
+
+    def script(self, off):
+        s, t = self.source, self.target
+        if not any(tag == 'RNEX' and s.handle(s.u32(at))[0] == TIMER_SCRIPT for tag, at in s.sites_in(off, 0x28)):
+            return script_object(s, t, off)
+        # as long as 1.21's script has it: short, the game read what came after it and stopped
+        was, now = TIMER_GREW
+        if extent(s, off) - off != was:
+            raise ValueError('the countdown is not as in the first season')
+        new = script_object(s, t, off, now - was)
+        for at in range(new + was, new + now, 0x10):
+            t.set_u64(at, t.string_index(' '))
+            t.add_site('RSTT', at)
+        return new
+
+    def fix(self, off, new, size, kind):
+        s, t = self.source, self.target
+        sites = s.sites['RHND']
+        outside = [x for x in sites if off <= x < off + size and not s.u32(x) & NAMED]
+        s.sites['RHND'] = [x for x in sites if x not in outside]
+        try:
+            super().fix(off, new, size, kind)
+        finally:
+            s.sites['RHND'] = sites
+        for site in outside:
+            t.set_u32(new + site - off, external(t, externals(s)[s.u32(site)]))
+            t.add_site('RHND', new + site - off)
+
+
+def timer(f, first):
+    """the season's countdown, in the first season's place: between the tabs and the line below them"""
+    old = File(first)
+    if f.ref(one(f, TIMER_AFTER) + PREVIOUS) != one(f, TIMER_BEFORE):
+        raise ValueError('the frame is not as in 1.21')
+    copier = MenuCopier(old, f)
+    new = copier.object(one(old, TIMER))
+    font = copier.object(one(old, TIMER_TEXT))
+    f.set_u64(one(f, TIMER_BEFORE) + NEXT, new)
+    f.set_u64(one(f, TIMER_AFTER) + PREVIOUS, new)
+    f.grow(f.ref(one(f, 'Root_placeable') + CHILDREN), [new])
+    f.grow(one(f, 'Octane_GrandPrix_Persistent_assets'), [font])
+    have = {n for n, _ in f.roots()[2]}
+    added = [(n, copier.copies[o]) for n, o in old.roots()[2] if o in copier.copies and n not in have]
+    root, names, _ = f.roots()
+    f.grow(root, [o for _, o in added])
+    f.grow(names, [n for n, _ in added], 16)
+    for name, address in zip(old.depends[0::2], old.depends[1::2]):
+        if name == TIMER_SCRIPT and name not in f.depends[0::2]:
+            f.depends += [name, address]
+
+
+def report(data, first):
+    """the first season's results screen, with its behaviors as large as 1.21's code has them (GREW)"""
+    now, f = File(data), File(first)
+    for kind, (at, was, size) in GREW.items():
+        found = [o for o, t in f.typed.items() if t == kind]
+        i = f.types.index(kind)
+        if len(found) != 1 or f.sizes[i] != was or now.sizes[now.types.index(kind)] != size:
+            raise ValueError(f'{kind}: not as in the first season and in 1.21')
+        old, more = found[0], size - was
+        new = f.append(bytes(f.data[old:old + at]) + bytes(more) + bytes(f.data[old + at:old + was]))
+        f.add_site('RVTB', new)
+        for tag, site in list(f.sites_in(old, was)):
+            f.add_site(tag, new + site - old + (more if site - old >= at else 0))
+        replace_object(f, old, new, old + was)
+        f.sizes[i] = size
+    write_types(f)
     return f.build()
 
 
@@ -624,8 +701,9 @@ def page(data, first):
     return f.build()
 
 
-def frame(data):
+def frame(data, first):
     f = File(data)
+    timer(f, first)
     show(f, 'Comp__Octane_Tab_Bar')
     show(f, 'Comp__WumpaCoinsCounter', False)
     return f.build()
@@ -633,7 +711,8 @@ def frame(data):
 
 def first_season_paths(languages):
     """the paths (lower case) read from update.pak"""
-    return {p.lower() for p in FROM_FIRST_SEASON} | {SYSTEM_TEXTS.format(lang).lower() for lang in languages}
+    return {p.lower() for p in FROM_FIRST_SEASON} | {
+        table.format(lang).lower() for table in FIRST_SEASON_TEXTS for lang in languages}
 
 
 def text_site(f, name, field=None):
@@ -642,6 +721,13 @@ def text_site(f, name, field=None):
         if f.handle(f.u32(o + 0x18))[0] == name and field in (None, f.handle(f.u32(o + 0x20))[0]):
             return next(o + k for k in range(8, f.size(o), 8) if o + k in strings)
     raise ValueError(f'{name}: no text')
+
+
+def timer_text(f, old):
+    """the countdown's sample text, in the frame's table of a language"""
+    texts = f.find('igLocalizedStringDataList')
+    source = next(o for o in old.items(old.find('igLocalizedStringDataList')) if old.handle(old.u32(o + 0x18))[0] == TIMER)
+    f.grow(texts, [Copier(old, f).object(source)])
 
 
 def entries(own, first, languages, season, log=print):
@@ -653,12 +739,13 @@ def entries(own, first, languages, season, log=print):
         return paths[path.lower()], own[paths[path.lower()]][2]
 
     out = {}
-    for path, change in ((PAGE, lambda d: page(d, first[PAGE.lower()])), (FRAME, frame), (FRAME_SCRIPT, frame_script),
+    for path, change in ((PAGE, lambda d: page(d, first[PAGE.lower()])), (FRAME_SCRIPT, frame_script),
+                         (FRAME, lambda d: frame(d, first[FRAME.lower()])),
+                         (REPORT, lambda d: report(d, first[REPORT.lower()])),
                          (GAUGE, lambda d: gauge(d, first[GAUGE.lower()])),
                          (SCRIPT, lambda d: script(first[SCRIPT.lower()], season['video_id'])),
                          (MAIN_MENU, lambda d: graphics_tab.OPTIONAL[MAIN_MENU.lower()](
                              main_menu(d, first[MAIN_MENU.lower()]))),
-                         (RESULTS, lambda d: results(d, first[RESULTS.lower()])),
                          (SYSTEM_DATA, lambda d: system_data(d, season['champion'])),
                          (REWARD_PICTURE, lambda d: with_picture(d, CHAMPION_PICTURE)),
                          (EVENT_PICTURE_FILE, lambda d: with_picture(d, EVENT_PICTURE))):
@@ -671,6 +758,8 @@ def entries(own, first, languages, season, log=print):
             raise ValueError(f'{path}: not the pictures of 1.21 and of the first season')
         out[logical] = can
     out[paths.get(NITRO_CAN.lower(), NITRO_CAN)] = first[NITRO_CAN.lower()]
+    for path in (RESULTS, REPORT_MATERIALS, *(REPORT_TEXTS.format(lang) for lang in languages)):
+        out[original(path)[0]] = first[path.lower()]
     for lang in languages:
         f = File(original(FRAME_TEXTS.format(lang))[1])
         title = f.string_at(text_site(f, TAB))
@@ -681,7 +770,11 @@ def entries(own, first, languages, season, log=print):
             if table == SYSTEM_TEXTS:
                 old = File(first[table.format(lang).lower()])
                 f.set_u64(text_site(f, *NITROS_TEXT), f.string_index(old.string_at(text_site(old, *NITROS_TEXT))))
+            if table == FRAME_TEXTS:
+                timer_text(f, File(first[table.format(lang).lower()]))
             if table == PLATFORM_TEXTS:
+                old = File(first[table.format(lang).lower()])
+                f.set_u64(text_site(f, *OFF_SEASON), f.string_index(old.string_at(text_site(old, *OFF_SEASON))))
                 blank = text_site(f, name, f'CGlobalPlatformStrings::{VIDEO_TEXT[1]}')
                 if f.string_at(blank).strip():
                     raise ValueError('the video button\'s text is in use')
