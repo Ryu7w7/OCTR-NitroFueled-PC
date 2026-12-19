@@ -606,12 +606,13 @@ static void save(void) {
         }
         /* a Time Trial personal best: faster than every recording of that track */
         const size_t len = strlen(e->d_name);
-        if (best > 0.0f && len > 4 && !strcmp(e->d_name + len - 4, ".crr")) {
+        if (best > 0.0f && len > 4 && !strcmp(e->d_name + len - 4, ".crr") && !runtime_ttrun_is_download(e->d_name)) {
             snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
             FILE *f = fopen(path, "rb");
             struct rr_header h;
             if (f && fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, RR_MAGIC, 8)) {
                 h.level[sizeof h.level - 1] = 0;
+                rr_level_now(h.level);
                 const float t = trial_time(&h);
                 if (t > 0.0f && t <= best && !strcmp(h.level, rr.header.level)) best = 0.0f;
             }
@@ -837,9 +838,12 @@ void *runtime_replay_cont_race_frame, *runtime_replay_cont_level_exit, *runtime_
      *runtime_replay_cont_item_respawn, *runtime_replay_cont_item_finish, *runtime_replay_cont_item_update,
      *runtime_replay_cont_item_crate, *runtime_replay_cont_item_wumpa, *runtime_replay_cont_hud_lap,
      *runtime_replay_cont_crate, *runtime_replay_cont_hero, *runtime_replay_cont_damage, *runtime_replay_cont_power_event,
-     *runtime_replay_stack_guard;
+     *runtime_replay_stack_guard, *runtime_replay_cont_sound,
+     *runtime_replay_cont_drive_in, *runtime_replay_skip_drive_in;
 int ABI runtime_replay_on(void), runtime_replay_crate(void), runtime_replay_hud_lap(unsigned char *, int);   /* the player */
 int ABI runtime_replay_hero(void *entities, int index, char **hero, void **outfit);
+int ABI runtime_replay_quiet_sound(void **sound);                  /* runtime_replay_play.c */
+void *runtime_replay_no_sound;             /* a handle to nothing */
 int ABI runtime_replay_take_damage(void *damage, int type);        /* runtime_replay_play.c */
 int ABI runtime_replay_power_event(void *controller, void *event);
 extern char *runtime_replay_hero_name;     /* runtime_replay_play.c: what changeHeroAndOutfit gets instead */
@@ -909,6 +913,19 @@ __asm__(".text\n"
         "lea runtime_replay_hero_name(%rip), %rax\n mov %rax, 56(%rbx)\n"
         "lea runtime_replay_hero_outfit(%rip), %rax\n mov %rax, 64(%rbx)\n"
         "1:\n" RR_RESTORE "push %rbp\n mov %rsp, %rbp\n push %r15\n jmp *runtime_replay_cont_hero(%rip)\n"
+        /* 0x28a6b0(out, audio manager, handle &sound, entity, params, volume) starts every sound. While a replay
+         * starts (handler 1: a countdown's) the saved rdx, at rbx + 56, becomes our empty handle: the game starts
+         * nothing and gives back no sound, as for one it does not have. */
+        ".globl runtime_replay_stub_sound\n runtime_replay_stub_sound:\n"
+        RR_SAVE "mov %rdx, %rdi\n call runtime_replay_quiet_sound\n test %eax, %eax\n jz 1f\n"
+        "lea runtime_replay_no_sound(%rip), %rax\n mov %rax, 56(%rbx)\n"
+        "1:\n" RR_RESTORE "push %rbp\n mov %rsp, %rbp\n push %r15\n jmp *runtime_replay_cont_sound(%rip)\n"
+        /* 0xe7c5a1, in the kart's drive-in of the character screen (every frame): rbx is the player's driver, and the
+         * game reads it without looking whether it is there. It is not while it still loads and the kart was loaded
+         * already (a second replay in a row): that frame goes on after the driver's part, as without a player. */
+        ".globl runtime_replay_stub_drive_in\n runtime_replay_stub_drive_in:\n"
+        "test %rbx, %rbx\n jz 1f\n mov 0x1a0(%rbx), %rsi\n jmp *runtime_replay_cont_drive_in(%rip)\n"
+        "1:\n" RR_SAVE "call runtime_replay_no_driver\n" RR_RESTORE "jmp *runtime_replay_skip_drive_in(%rip)\n"
         /* A rewind clears the items: their components stay on the karts' message lists. An old item with no
          * entity left (+0x18) ends or updates as nothing; what items do on a respawn, finish, crate or wumpa
          * is skipped in a replay (it would run on freed memory). */
@@ -937,7 +954,15 @@ extern void runtime_replay_stub_race_frame(void), runtime_replay_stub_level_exit
     runtime_replay_stub_hud_lap(void), runtime_replay_stub_item_cancel(void), runtime_replay_stub_item_update(void),
     runtime_replay_stub_item_respawn(void), runtime_replay_stub_item_finish(void), runtime_replay_stub_item_crate(void),
     runtime_replay_stub_item_wumpa(void), runtime_replay_stub_hero(void), runtime_replay_stub_damage(void),
-    runtime_replay_stub_power_event(void);
+    runtime_replay_stub_power_event(void), runtime_replay_stub_sound(void),
+    runtime_replay_stub_drive_in(void);
+
+void ABI runtime_replay_no_driver(void) {
+    static int told;
+    if (told++) return;
+    puts("Kart drive-in: the driver is still loading, its part waits");
+    fflush(stdout);
+}
 
 static int writable(void *address, size_t length) {
 #ifdef _WIN32
@@ -1032,6 +1057,21 @@ int rr_hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), 
     return hook_bytes(at, expected, stub, cont);
 }
 
+/* USA 0xe7c5a1, also looked for 0x10 lower (EU) */
+static int guard_drive_in(void) {
+    /* mov rsi, [rbx+0x1a0]; mov rdi, [r15+0x48]; call; (+0x10) mov rax, [r15+0x18] */
+    static const unsigned char READ[12] = {0x48, 0x8b, 0xb3, 0xa0, 0x01, 0, 0, 0x49, 0x8b, 0x7f, 0x48, 0xe8};
+    static const unsigned char AFTER[4] = {0x49, 0x8b, 0x47, 0x18};
+    for (size_t shift = 0; shift <= 0x10; shift += 0x10) {
+        unsigned char *at = G(0xe7c5a1 - shift), *t;
+        if (memcmp(at, READ, sizeof READ) || memcmp(at + 0x10, AFTER, sizeof AFTER)) continue;
+        runtime_replay_cont_drive_in = at + 7;
+        runtime_replay_skip_drive_in = at + 0x10;
+        return (t = trampoline(runtime_replay_stub_drive_in)) && rel32(at, 0xe9, t);
+    }
+    return 0;
+}
+
 int runtime_replay_start(unsigned char *base, size_t size) {
     const char *off = getenv("BB_REPLAY");
     if (off && *off == '0') return 0;
@@ -1100,6 +1140,13 @@ int runtime_replay_start(unsigned char *base, size_t size) {
     /* the player's kart: changeHeroAndOutfit (its callers, the map load among them, read the save's choice) */
     if (player && ai_t && !hook_entry(0xbd5b90, runtime_replay_stub_hero, &runtime_replay_cont_hero))
         printf("Native Replay: changeHeroAndOutfit not found: the player's kart keeps the viewer's driver\n");
+    /* the countdowns of a replay that starts (the menus' and the race's): not heard */
+    static const unsigned char SOUND_ENTRY[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,
+                                                  0x48, 0x83, 0xec, 0x38};
+    if (player && ai_t && (memcmp(G(0x28a6b0), SOUND_ENTRY, sizeof SOUND_ENTRY) ||
+                           !hook_bytes(0x28a6b0, PROLOGUE, runtime_replay_stub_sound, &runtime_replay_cont_sound)))
+        puts("Native Replay: the sound start is not the expected code: a replay's countdown is heard");
+    if (!guard_drive_in()) puts("Native Replay: the kart's drive-in is not the expected code: not guarded");
     /* the items: the recorded hits only, and the watched racer's item events to the HUD */
     static const unsigned char GUARD_LOAD[7] = {0x48, 0x8b, 0x05, 0xa0, 0x3f, 0x9d, 0x01};   /* mov rax, [0x2807098] */
     static const unsigned char EVENT_PROLOGUE[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};

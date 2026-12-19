@@ -29,6 +29,8 @@ int runtime_replay_list(RrListEntry *out, int max);
 int runtime_replay_play_file(const char *name);
 /* 1 when a replay can start now: none is playing and no race is on (use it from the menus). */
 int runtime_replay_can_start(void);
+/* The same from the Leaderboards screen: there the online lobby's behaviour runs in the main menu too, with no lobby. */
+int runtime_replay_can_start_from_leaderboards(void);
 /* Why the last runtime_replay_can_start said no (its log words), 0 when it said yes: the menu tells
  * the player what to do instead of only greying the button out. */
 const char *runtime_replay_blocked_reason(void);
@@ -71,6 +73,20 @@ int runtime_replay_view(RrView *out);
  * when it places on its board; at startup, the Time Trials recorded before (each file once). */
 void runtime_ttrun_saved(const char *path);
 void runtime_ttrun_backfill(void);
+/* The Leaderboards screen: watching a record's run and keeping it as the ghost of its track. */
+int runtime_ttrun_is_download(const char *file);
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds);
+int runtime_ttrun_watch(void);
+int runtime_ttrun_keep(void);
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn);
+int runtime_ttrun_ghost(const char *level, char *path, size_t size, char *name, size_t name_size);
+/* The Leaderboards screen's GUI project, whose button bar gets the two buttons (runtime_online_mode.c). */
+void runtime_online_mode_leaderboards(void *project);
+/* The kept ghost in Time Trial's "Ghost player" list (runtime_replay_play.c): its row added to a list the game has
+ * just filled, its row's name while the game fills the row in, and whether it is picked. */
+void runtime_replay_ghost_list(void *behavior, void *list);
+void runtime_replay_ghost_name(int on);
+void runtime_replay_ghost_pick(int on);
 
 #ifdef __cplusplus
 }

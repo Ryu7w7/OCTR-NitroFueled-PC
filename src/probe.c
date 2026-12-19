@@ -142,6 +142,23 @@ static long allocators_shift(void) {
     }
     return shift;
 }
+/* A list of graphics commands inside another one (opcode 0x2f, 0x13c55d8) that the game queued and whose buffer
+ * is gone: its size is still there, so the decoder reads its first command at address 0 (guest 0x13c54ef on
+ * igCommandStreamQueue, called from itself at 0x13c5638). Seen since v0.8.8 in the three engines, mostly on the
+ * way out of a race. That list is left out and the rest of the frame goes on: the address of the decoder's own
+ * end, which undoes its frame from rbp, or 0 when this is any other fault. USA 1.21, EU 0x10 earlier. */
+static uintptr_t skip_lost_command_list(uintptr_t rip, uintptr_t rbp, uintptr_t rax) {
+    static const unsigned char read_command[] = {0x8b,0x08,0xff,0xc9,0x83,0xf9,0x3b};
+    static const unsigned char done[] = {0x48,0x8b,0x05};
+    const long shift = image ? allocators_shift() : -1;
+    if (shift < 0 || rax >= 0x10000) return 0;
+    const unsigned char *base = image - shift;
+    if (rip != (uintptr_t)base + 0x13c54ef || memcmp(base + 0x13c54ef, read_command, sizeof read_command) ||
+        memcmp(base + 0x13c706e, done, sizeof done)) return 0;
+    uintptr_t caller;
+    memcpy(&caller, (const void *)(rbp + 8), sizeof caller);   /* its own stack frame */
+    return caller == (uintptr_t)base + 0x13c563d ? (uintptr_t)base + 0x13c706e : 0;
+}
 #ifdef _WIN32
 static void describe_address(char *out, size_t size, uintptr_t address) {
     HMODULE module=NULL;
@@ -520,6 +537,20 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
         }
+        const uintptr_t after_list = skip_lost_command_list(c->Rip, c->Rbp, c->Rax);
+        if (after_list) {
+            static int count;
+            if (!count++) {
+                uint64_t words[12] = {0}, stream = 0;
+                ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(c->Rbp - 0xd8), &stream, sizeof stream, NULL);
+                ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)stream, words, sizeof words, NULL);
+                fprintf(stderr, "Runtime: left out a list of graphics commands without its buffer (%p:", (void *)(uintptr_t)stream);
+                for (int i = 0; i < 12; ++i) fprintf(stderr, " %llx", (unsigned long long)words[i]);
+                fprintf(stderr, ")\n");
+            }
+            c->Rip = after_list;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if (image && c->Rip==(uintptr_t)image+0x40e5f9) {
             static int count=0;
             if (!count) fprintf(stderr,"Runtime: bypassed null vtable in task cleanup (rax=%p, rdi=%p, r14=%p)\n",(void *)c->Rax,(void *)c->Rdi,(void *)c->R14);
@@ -756,6 +787,16 @@ static void fault(int sig, siginfo_t *info, void *context) {
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t rip = (uintptr_t)g[REG_RIP];
     char line[512];
+    const uintptr_t after_list = sig == SIGSEGV ? skip_lost_command_list(rip, (uintptr_t)g[REG_RBP], (uintptr_t)g[REG_RAX]) : 0;
+    if (after_list) {
+        static int count;
+        if (!count++) {
+            const char said[] = "Runtime: left out a list of graphics commands without its buffer\n";
+            ssize_t written_ = write(2, said, sizeof said - 1); (void)written_;
+        }
+        g[REG_RIP] = (greg_t)after_list;
+        return;
+    }
     /* Host takeover can expose the same corrupt free already recovered on Windows. */
     const long shift = image ? allocators_shift() : -1;
     if (shift >= 0) {

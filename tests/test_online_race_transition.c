@@ -3,6 +3,8 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include "../src/runtime_online_mode.c"
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds) { (void)pid; (void)name; (void)seconds; }
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn) { (void)cross; (void)triangle; (void)turn; return 0; }
 
 static int public_match;
 int runtime_public_match_active(void) { return public_match; }

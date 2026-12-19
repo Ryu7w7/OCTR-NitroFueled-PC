@@ -11,6 +11,7 @@
 #include "bbport_graphics_tab.h"
 #include "bbport_settings.h"
 #include "common/types.h"
+#include "../../src/runtime_replay_list.h"
 
 #include <atomic>
 #include <cctype>
@@ -1035,6 +1036,247 @@ VscFn Detour(u8* stub, u64 offset, const u8* prologue, std::size_t size, const v
     WriteJump(image + offset, hook);
     return reinterpret_cast<VscFn>(stub);
 }
+
+// ---- The Leaderboards screen: which Time Trial record has the focus (src/runtime_ttrun.c) ----
+// The list's rows are CGuiBehaviorLeaderboardListItem (ui/Octane_Leaderboards.igz). Their event handler (0x9e11e0)
+// fills a row from its entry (event +0x20: +0x98 the time in s, +0xb1 set on a board of points) on the init event and
+// on the one that gives it another record (the list scrolled); the name is the entry's +0x88, and the row keeps the
+// player's ID at +0x100. Input events go on to the generic handler, which does nothing with Cross (8) nor Triangle (11)
+// here. The handler's third argument is the row's placeable, whose +0x20 is the screen's project.
+constexpr u64 LeaderboardItemEvent = 0x9e11e0;
+/// push rbp; mov rbp,rsp; push r15; push r14; push r12; push rbx; lea rax,[rip+...] (the init event's class).
+constexpr u8 LeaderboardItemCode[14] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x53,
+                                        0x48, 0x8d, 0x05};
+constexpr u64 LoseFocusMeta = 0x2a21ec8;
+constexpr u64 LeaderboardEntryMeta = 0x2abe2b8; ///< the row shows another entry
+constexpr u64 ProjectVtable = 0x2432288;        ///< igGuiProject
+u8* lb_image = nullptr;
+VscFn leaderboard_item_original = nullptr;
+struct LbRow {
+    u64 row;
+    float seconds;
+    char name[40];
+};
+std::vector<LbRow> lb_rows; // the game's interface thread only, as lb_focused
+u64 lb_focused = 0;
+
+bool LbIsA(void* event, u64 meta_global) {
+    using MetaFn = u64 PS4_SYSV_ABI (*)(void*);
+    const u64 target = *reinterpret_cast<u64*>(lb_image + meta_global);
+    u64 meta = reinterpret_cast<MetaFn>(**reinterpret_cast<u64**>(event))(event);
+    for (int depth = 0; target && meta && depth < 16; ++depth) {
+        if (meta == target) {
+            return true;
+        }
+        meta = *reinterpret_cast<u64*>(meta + 0x40);
+    }
+    return false;
+}
+
+void LbFocus(u64 row, void* placeable) {
+    const LbRow* shown = nullptr;
+    for (const LbRow& r : lb_rows) {
+        if (r.row == row) {
+            shown = &r;
+        }
+    }
+    lb_focused = row;
+    u64 pid = 0, project = 0, vtable = 0;
+    if (!shown || !SafeRead(reinterpret_cast<void*>(row + 0x100), &pid, 8)) {
+        pid = 0;
+    }
+    if (placeable && SafeRead(static_cast<u8*>(placeable) + 0x20, &project, 8) && project &&
+        SafeRead(reinterpret_cast<void*>(project), &vtable, 8) &&
+        vtable == reinterpret_cast<u64>(lb_image + ProjectVtable)) {
+        if (pid && shown->seconds > 0.0f) {
+            runtime_online_mode_leaderboards(reinterpret_cast<void*>(project));
+        }
+    } else {
+        project = 0;
+    }
+    static int logged = 0;
+    if (logged++ < 40) {
+        std::printf("Leaderboards: focus on %s (ID %llu, %.3f s)%s\n", shown ? shown->name : "-",
+                    static_cast<unsigned long long>(pid), shown ? shown->seconds : 0.0f,
+                    project ? "" : ", its screen not found");
+        std::fflush(stdout);
+    }
+    runtime_ttrun_focus(pid, shown ? shown->name : "", shown ? shown->seconds : 0.0f);
+}
+
+u64 PS4_SYSV_ABI LeaderboardItemHook(void* self, void* event, void* a2, void* a3, void* a4, void* a5) {
+    const u64 row = reinterpret_cast<u64>(self);
+    if (event && LbIsA(event, InputEventMeta)) {
+        const u32 type = *reinterpret_cast<u32*>(static_cast<u8*>(event) + 0x18);
+        static int logged = 0;
+        if (logged++ < 20) {
+            std::printf("Leaderboards: input %u on the %s row\n", type, row == lb_focused ? "focused" : "other");
+            std::fflush(stdout);
+        }
+        if (row == lb_focused && ((type == 8 && runtime_ttrun_watch()) || (type == 11 && runtime_ttrun_keep()))) {
+            return 0;
+        }
+        return leaderboard_item_original(self, event, a2, a3, a4, a5);
+    }
+    // What it is, before the game handles it (the event may not outlive that).
+    const bool filled = event && (LbIsA(event, InitEventMeta) || LbIsA(event, LeaderboardEntryMeta));
+    const bool gained = event && LbIsA(event, GainFocusMeta), lost = event && LbIsA(event, LoseFocusMeta);
+    float seconds = 0.0f;
+    u8 points = 1;
+    const u64 entry = filled ? *reinterpret_cast<u64*>(static_cast<u8*>(event) + 0x20) : 0;
+    if (!entry || !SafeRead(reinterpret_cast<void*>(entry + 0x98), &seconds, 4) ||
+        !SafeRead(reinterpret_cast<void*>(entry + 0xb1), &points, 1) || points) {
+        seconds = 0.0f;
+    }
+    LbRow shown{row, seconds, {}};
+    if (u64 text = 0; entry && SafeRead(reinterpret_cast<void*>(entry + 0x88), &text, 8) && text) {
+        for (std::size_t i = 0; i + 1 < sizeof shown.name; ++i) { // (the string may end right before an unmapped page)
+            if (!SafeRead(reinterpret_cast<void*>(text + i), &shown.name[i], 1) || !shown.name[i]) {
+                shown.name[i] = 0;
+                break;
+            }
+        }
+    }
+    const u64 result = leaderboard_item_original(self, event, a2, a3, a4, a5);
+    if (entry) {
+        const auto it = std::find_if(lb_rows.begin(), lb_rows.end(), [row](const LbRow& r) { return r.row == row; });
+        if (it != lb_rows.end()) {
+            *it = shown;
+        } else {
+            if (lb_rows.size() >= 64) {
+                lb_rows.erase(lb_rows.begin());
+            }
+            lb_rows.push_back(shown);
+        }
+        if (row == lb_focused) {
+            LbFocus(row, a2); // the focused row shows another record now
+        }
+    }
+    if (gained) {
+        LbFocus(row, a2);
+    } else if (lost && row == lb_focused) {
+        lb_focused = 0;
+        runtime_ttrun_focus(0, nullptr, 0.0f);
+    }
+    return result;
+}
+
+void InstallLeaderboardRows(u8* base, u64 size) {
+    for (const u64 shift : {u64(0), u64(0x10)}) {
+        const u64 at = LeaderboardItemEvent - shift;
+        if (at + 32 > size || std::memcmp(base + at, LeaderboardItemCode, sizeof LeaderboardItemCode)) {
+            continue;
+        }
+        s32 displacement;
+        std::memcpy(&displacement, base + at + 14, 4);
+        if (at + 18 + s64(displacement) != InitEventMeta) {
+            continue;
+        }
+        u8* stub = static_cast<u8*>(AllocateCode(64));
+        if (!stub) {
+            return;
+        }
+        // The moved prologue, the lea as an absolute load (it was RIP-relative), and back after it through r11: the
+        // game compares the event's class with what rax holds here (the first try went back through rax and no row
+        // was ever filled).
+        std::memcpy(stub, LeaderboardItemCode, 11);
+        stub[11] = 0x48;
+        stub[12] = 0xb8;
+        const u64 meta = reinterpret_cast<u64>(base + InitEventMeta), back = reinterpret_cast<u64>(base + at + 18);
+        std::memcpy(stub + 13, &meta, 8);
+        stub[21] = 0x49; // movabs r11, back; jmp r11
+        stub[22] = 0xbb;
+        std::memcpy(stub + 23, &back, 8);
+        stub[31] = 0x41;
+        stub[32] = 0xff;
+        stub[33] = 0xe3;
+        lb_image = base;
+        leaderboard_item_original = reinterpret_cast<VscFn>(stub);
+        WriteJump(base + at, reinterpret_cast<const void*>(&LeaderboardItemHook));
+#ifdef _WIN32
+        FlushInstructionCache(GetCurrentProcess(), stub, 64);
+        FlushInstructionCache(GetCurrentProcess(), base + at, 12);
+#endif
+        std::printf("Leaderboards: a Time Trial record can be watched and kept as a ghost (%s 1.21)\n", shift ? "EU" : "USA");
+        return;
+    }
+    std::printf("Leaderboards: unexpected row code, no replays there\n");
+}
+
+// ---- Time Trial's "Ghost player" list: the ghost kept from the Leaderboards (src/runtime_replay_play.c) ----
+// 0x9e23d0 (behaviour, pool, list) fills the list, only when it is empty; 0x9b3830 is the rows' event handler: the init
+// event's +0x20 is the row's item, and input 8 ticks the row (+0x4c). An item that is neither the player's own best
+// (+0xa0; the row's +0x4d) nor a challenge's (+0x98; the row's +0x50) is the kept one.
+constexpr u64 GhostListFill = 0x9e23d0, GhostRowEvent = 0x9b3830;
+/// push rbp; mov rbp,rsp; push r15,r14,r13,r12,rbx; sub rsp,0x78 / 0x98.
+constexpr u8 GhostListCode[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41,
+                                  0x55, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x78};
+constexpr u8 GhostRowCode[20] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55,
+                                 0x41, 0x54, 0x53, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00};
+VscFn ghost_list_original = nullptr, ghost_row_original = nullptr;
+
+u64 PS4_SYSV_ABI GhostListHook(void* self, void* pool, void* list, void* a3, void* a4, void* a5) {
+    const bool empty = list && *reinterpret_cast<s32*>(static_cast<u8*>(list) + 0xc) == 0;
+    const u64 result = ghost_list_original(self, pool, list, a3, a4, a5);
+    if (empty && *reinterpret_cast<s32*>(static_cast<u8*>(list) + 0xc) > 0) {
+        runtime_replay_ghost_list(self, list);
+    }
+    return result;
+}
+
+u64 PS4_SYSV_ABI GhostRowHook(void* self, void* event, void* a2, void* a3, void* a4, void* a5) {
+    const auto ours = [](const void* at, u64 own, u64 challenge) {
+        const u8* bytes = static_cast<const u8*>(at);
+        return !bytes[own] && !*reinterpret_cast<const u64*>(bytes + challenge);
+    };
+    const void* item = event && LbIsA(event, InitEventMeta) ? *reinterpret_cast<void**>(static_cast<u8*>(event) + 0x20)
+                                                            : nullptr;
+    const bool input = event && LbIsA(event, InputEventMeta) &&
+                       *reinterpret_cast<u32*>(static_cast<u8*>(event) + 0x18) == 8;
+    const bool named = item && ours(item, 0xa0, 0x98);
+    if (named) {
+        runtime_replay_ghost_name(1);
+    }
+    const u64 result = ghost_row_original(self, event, a2, a3, a4, a5);
+    if (named) {
+        runtime_replay_ghost_name(0);
+    }
+    if (input && ours(self, 0x4d, 0x50)) {
+        runtime_replay_ghost_pick(static_cast<u8*>(self)[0x4c]);
+    }
+    return result;
+}
+
+void InstallGhostRows(u8* base, u64 size) {
+    for (const u64 shift : {u64(0), u64(0x10)}) {
+        u8 *list = base + GhostListFill - shift, *row = base + GhostRowEvent - shift;
+        if (GhostListFill + 64 > size || std::memcmp(list, GhostListCode, sizeof GhostListCode) ||
+            std::memcmp(row, GhostRowCode, sizeof GhostRowCode)) {
+            continue;
+        }
+        u8* stubs = static_cast<u8*>(AllocateCode(128));
+        if (!stubs) {
+            return;
+        }
+        lb_image = base;
+        std::memcpy(stubs, GhostListCode, sizeof GhostListCode);
+        WriteJump(stubs + sizeof GhostListCode, list + sizeof GhostListCode);
+        std::memcpy(stubs + 64, GhostRowCode, sizeof GhostRowCode);
+        WriteJump(stubs + 64 + sizeof GhostRowCode, row + sizeof GhostRowCode);
+        ghost_list_original = reinterpret_cast<VscFn>(stubs);
+        ghost_row_original = reinterpret_cast<VscFn>(stubs + 64);
+        WriteJump(list, reinterpret_cast<const void*>(&GhostListHook));
+        WriteJump(row, reinterpret_cast<const void*>(&GhostRowHook));
+#ifdef _WIN32
+        FlushInstructionCache(GetCurrentProcess(), stubs, 128);
+        FlushInstructionCache(GetCurrentProcess(), list, 12);
+        FlushInstructionCache(GetCurrentProcess(), row, 12);
+#endif
+        std::printf("Leaderboards: a kept ghost is listed in Time Trial\n");
+        return;
+    }
+    std::printf("Leaderboards: unexpected ghost list code, a kept ghost is not listed\n");
+}
 } // namespace
 
 void RequestRefresh() { refresh_requested = true; }
@@ -1049,6 +1291,8 @@ void PollRefresh() {
 }
 
 void PatchImage(unsigned char* base, std::uint64_t size) {
+    InstallLeaderboardRows(base, size);
+    InstallGhostRows(base, size);
     if (!BbSettings::Get().graphics_tab) {
         // 29/11: silent before, and the port's archive (the new tracks' lists) was not served: no Neo Bowser City.
         runtime_port_archive_plain = 1;

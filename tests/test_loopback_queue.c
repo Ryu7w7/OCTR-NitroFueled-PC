@@ -5,8 +5,11 @@
  */
 #include "../src/runtime_online_mode.c"
 #include "../src/runtime_text.c"
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds) { (void)pid; (void)name; (void)seconds; }
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn) { (void)cross; (void)triangle; (void)turn; return 0; }
 void runtime_party_experiment_tick(void) {}
 int runtime_voice_speaking(const char *nick) { (void)nick; return 0; }
+int runtime_host_readable(const void *p, size_t n) { (void)n; return (uintptr_t)p >= 0x10000 && !((uintptr_t)p >> 47); }
 #include <errno.h>
 #include <sched.h>
 #include <stdatomic.h>
@@ -260,6 +263,46 @@ static void destroy_cases(unsigned char *image) {
     assert(!queue.count && !queue.head && !queue.tail);
 }
 
+/* Something writes over the queue or over a node (the crash of v0.9.6 on): every message still arrives, once and in
+ * order, the references end as they began and what is sent afterwards arrives too. */
+static void damage_cases(void) {
+    enum { HEAD, TAIL, COUNT, NEXT, MESSAGE, KINDS };
+    void *vtable[] = {NULL, message_destroy};
+    for (int kind = 0; kind < KINDS; ++kind) for (int taken = 0; taken < 2; ++taken) for (int sends = 0; sends < 2; ++sends) {
+        struct queue *self = calloc(1, sizeof *self);
+        unsigned char buffers[5][0x30] = {{0}};
+        struct message messages[5];
+        void *got[5] = {NULL};
+        unsigned char reliable = 0;
+        int n = 0;
+        for (int i = 0; i < 5; ++i) {
+            *(int *)(buffers[i] + 8) = 100;
+            messages[i] = (struct message){vtable, 100, 0, buffers[i]};
+        }
+        for (int i = 0; i < 3; ++i) { void *m = &messages[i]; assert(enqueue(self, &m)); }
+        if (taken) { assert(dequeue(self, &got[n], &reliable)); ++n; }
+        void **node = self->head;
+        const uintptr_t bad = 0x3f80000000000016;
+        if (kind == HEAD) memcpy(&self->head, &bad, 8);
+        if (kind == TAIL) memcpy(&self->tail, &bad, 8);
+        if (kind == COUNT) self->count = 0;
+        if (kind == NEXT) memcpy(&node[1], &bad, 8);
+        if (kind == MESSAGE) memcpy(&node[0], &bad, 8);
+        const int total = sends ? 5 : 3;
+        for (int i = 3; i < total; ++i) { void *m = &messages[i]; assert(enqueue(self, &m)); }
+        while (dequeue(self, &got[n], &reliable)) { assert(reliable == 1); ++n; }
+        assert(n == total && !self->count && !self->head && !self->tail);
+        for (int i = 0; i < total; ++i) assert(got[i] == &messages[i] && messages[i].refs == 101);
+        void *m = &messages[0];
+        assert(enqueue(self, &m) && self->count == 1);
+        assert(dequeue(self, &got[1], &reliable) && got[1] == &messages[0] && messages[1].refs == 100);
+        NativeEvent destructor = loopback_destroy;
+        destructor((void *)self);
+        for (int i = 0; i < LOOPBACK_QUEUES; ++i) assert(loopback_copies[i].self != (void *)self);
+        free(self);
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     struct rlimit no_core = {0, 0};
@@ -280,6 +323,7 @@ int main(int argc, char **argv) {
     run_case(1);
     stress();
     destroy_cases(image);
+    damage_cases();
     assert(!munmap(image, 0x2b00000));
     puts("Native crash reproduced; patched concurrent FIFO, reference ownership and destruction pass.");
 }

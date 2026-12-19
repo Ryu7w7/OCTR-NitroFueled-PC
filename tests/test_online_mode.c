@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds) { (void)pid; (void)name; (void)seconds; }
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn) { (void)cross; (void)triangle; (void)turn; return 0; }
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>

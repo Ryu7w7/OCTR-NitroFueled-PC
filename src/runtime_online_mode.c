@@ -1320,6 +1320,15 @@ static int refresh_cup_title(unsigned char *row, const char *title, int depth) {
 
 static void synchronize_finish_time(unsigned char *racer);
 static void name_color_project(unsigned char *project);
+/* The Leaderboards screen's project, from its focused row (gpu/shim/bbport_graphics_tab.cpp). */
+static void *leaderboards_project;
+void runtime_online_mode_leaderboards(void *project) {
+    if (!project || handle_object(&leaderboards_project) == project) return;
+    assign_handle((unsigned char *)&leaderboards_project, NULL);
+    make_handle(&leaderboards_project, project);
+}
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds);
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn);
 static void ABI cup_project_event(void *self, void *event) {
     if (private_cup_race_active &&
         (self==handle_object(&cup_finish_project) || self==handle_object(&cup_ranking_project))) {
@@ -1337,7 +1346,7 @@ static void ABI cup_project_event(void *self, void *event) {
         ranked_score_finished = 1;
     if (self == handle_object(&lobby_members_project) || self == handle_object(&hof_project) ||
         self == handle_object(&ranked_score_project) || self == handle_object(&matchmaking_project) ||
-        self == handle_object(&lobby_timer_project)) {
+        self == handle_object(&lobby_timer_project) || self == handle_object(&leaderboards_project)) {
         void *kind = event_type(event);
         const char *name = kind ? pointer_at(kind, 0x10) : NULL;
         if (name && !strcmp(name, "igGuiEventProjectUnload")) {
@@ -1350,6 +1359,10 @@ static void ABI cup_project_event(void *self, void *event) {
                 ranked_score_phase = ranked_score_finished = 0;
             }
             /* Release before the domain removes the scripts backing these projects. */
+            if (self == handle_object(&leaderboards_project)) {
+                assign_handle((unsigned char *)&leaderboards_project, NULL);
+                runtime_ttrun_focus(0, NULL, 0.0f);
+            }
             if (self == handle_object(&lobby_members_project)) {
                 hidden_lobby_members_root = NULL;
                 assign_handle((unsigned char *)&lobby_members_project, NULL);
@@ -3674,6 +3687,7 @@ static void lobby_kart_guard(void) {
     }
 }
 
+static void leaderboards_legend(void);
 void runtime_online_mode_note_frame(void) {
     TIMED("lobby karts", lobby_kart_guard());
     TIMED("ranked intro", ranked_intro_skip());
@@ -3687,6 +3701,7 @@ void runtime_online_mode_note_frame(void) {
     TIMED("online startup", startup_update());
     TIMED("online reset", apply_pending_online_reset());
     TIMED("ranked score", refresh_ranked_score());
+    if (leaderboards_project) leaderboards_legend();
     if (hof_project) {
         unsigned char *project = handle_object(&hof_project);
         if (runtime_hof_active() && project) {
@@ -5897,28 +5912,164 @@ static NativeEvent native_loopback_destroy, native_loopback_delete;
 static pthread_mutex_t loopback_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Native enqueue caches the tail across allocation; dequeue can free it meanwhile. */
+
+/* The queue of the messages this game sends itself (a host is also a player): +0x38 head, +0x40 tail, +0x48
+ * count; a node of 0x18 bytes: message, next, previous. Since v0.9.6 about a quarter of the crashes read a head
+ * that is not an address (0x19f7e4, online, in the menus): something writes over the queue or a node of it.
+ * Every change goes through the four functions below, so a copy kept here says what the queue must hold. When
+ * the game's differs, the messages are given from the copy, in order, and the damage is logged: the crash does
+ * not happen and the log shows what was written and where. Not the fix of what writes it. */
+enum { LOOPBACK_QUEUES = 8, LOOPBACK_TRACKED = 256 };
+typedef struct {
+    unsigned char *self;
+    void *nodes[LOOPBACK_TRACKED], *messages[LOOPBACK_TRACKED], *kinds[LOOPBACK_TRACKED];
+    unsigned first, count;       /* what the game's list holds */
+    unsigned rescued;            /* the first ones, taken out of a damaged list: given from here */
+    int untracked;               /* more than fit: not checked until the game's list is empty */
+} LoopbackCopy;
+static LoopbackCopy loopback_copies[LOOPBACK_QUEUES];
+static int loopback_damages;
+
+int runtime_host_readable(const void *p, size_t n);   /* runtime_hero_guard.c */
+
+static LoopbackCopy *loopback_copy(unsigned char *self, int create) {
+    LoopbackCopy *unused = NULL;
+    for (int i = 0; i < LOOPBACK_QUEUES; ++i) {
+        if (loopback_copies[i].self == self) return &loopback_copies[i];
+        if (!loopback_copies[i].self && !unused) unused = &loopback_copies[i];
+    }
+    if (!create || !unused) return NULL;
+    memset(unused, 0, sizeof *unused);
+    unused->self = self;
+    unsigned count;
+    memcpy(&count, self + 0x48, sizeof count);
+    unused->untracked = count != 0;
+    return unused;
+}
+
+static void loopback_words(const char *what, const unsigned char *from, size_t length) {
+    fprintf(stderr, "  %s %p:", what, (const void *)from);
+    if (!from || ((uintptr_t)from & 7) || !runtime_host_readable(from, length)) { fputs(" not readable\n", stderr); return; }
+    for (size_t i = 0; i < length; i += 8) {
+        unsigned long long word;
+        memcpy(&word, from + i, sizeof word);
+        fprintf(stderr, " %llx", word);
+    }
+    fputc('\n', stderr);
+}
+
+/* 1 when the game's list is what the copy says (only its ends are looked at: the next message to give). */
+static int loopback_intact(const LoopbackCopy *q) {
+    void *head = pointer_at(q->self, 0x38), *tail = pointer_at(q->self, 0x40);
+    unsigned count;
+    memcpy(&count, q->self + 0x48, sizeof count);
+    const unsigned expected = q->count - q->rescued;
+    if (count != expected) return 0;
+    if (!expected) return !head && !tail;
+    const unsigned first = (q->first + q->rescued) % LOOPBACK_TRACKED;
+    const unsigned last = (q->first + q->count - 1) % LOOPBACK_TRACKED;
+    if (head != q->nodes[first] || tail != q->nodes[last]) return 0;
+    return pointer_at(head, 0) == q->messages[first] &&
+        pointer_at(head, 8) == (expected > 1 ? q->nodes[(first + 1) % LOOPBACK_TRACKED] : NULL);
+}
+
+/* The game's list starts again empty; its messages wait in the copy, each with the reference its node held. The
+ * nodes are left alone: who wrote over them may still use them. */
+static void loopback_rescue(LoopbackCopy *q, const char *when) {
+    if (loopback_damages++ < 4) {
+        const unsigned first = (q->first + q->rescued) % LOOPBACK_TRACKED;
+        fprintf(stderr, "Loopback queue: damaged (%s), %u messages kept; expected head %p, tail %p\n", when,
+                q->count - q->rescued, q->count > q->rescued ? q->nodes[first] : NULL,
+                q->count > q->rescued ? q->nodes[(q->first + q->count - 1) % LOOPBACK_TRACKED] : NULL);
+        loopback_words("queue", q->self, 0x50);
+        loopback_words("before the queue", q->self - 0x60, 0x60);
+        if (q->count > q->rescued) {
+            loopback_words("first node", q->nodes[first], 0x18);
+            loopback_words("before the node", (unsigned char *)q->nodes[first] - 0x60, 0x60);
+        }
+        fflush(stderr);
+    }
+    q->rescued = q->count;
+    memset(q->self + 0x38, 0, 0x14);
+}
+
+/* A rescued message given as the native receive does: the node's reference passes to the caller. */
+static int loopback_give(LoopbackCopy *q, void **out, unsigned char *reliable) {
+    while (q->rescued) {
+        void *message = q->messages[q->first], *kind = q->kinds[q->first];
+        q->first = (q->first + 1) % LOOPBACK_TRACKED;
+        --q->rescued;
+        --q->count;
+        int references;
+        memcpy(&references, (unsigned char *)message + 8, sizeof references);
+        if (pointer_at(message, 0) != kind || references <= 0) continue;   /* given back already: not a message now */
+        unsigned char *old = *out;
+        if (old && __atomic_sub_fetch((int *)(void *)(old + 8), 1, __ATOMIC_SEQ_CST) == 0)
+            ((NativeEvent)pointer_at(pointer_at(old, 0), 8))(old);
+        *out = message;
+        *reliable = 1;
+        return 1;
+    }
+    return 0;
+}
+
 static unsigned char ABI loopback_send(void *self, void *message) {
     pthread_mutex_lock(&loopback_mutex);
+    LoopbackCopy *q = loopback_copy(self, 1);
+    if (q && !q->untracked && !loopback_intact(q)) loopback_rescue(q, "sending");
     unsigned char result = native_loopback_send(self, message);
+    if (q && !q->untracked && result) {
+        if (q->count < LOOPBACK_TRACKED) {
+            const unsigned at = (q->first + q->count++) % LOOPBACK_TRACKED;
+            q->nodes[at] = pointer_at(self, 0x40);
+            q->messages[at] = pointer_at(message, 0);
+            q->kinds[at] = pointer_at(q->messages[at], 0);
+        } else if (!q->rescued) {
+            q->untracked = 1;
+        }
+    }
     pthread_mutex_unlock(&loopback_mutex);
     return result;
 }
 
 static unsigned char ABI loopback_receive(void *self, void *message, void *reliable) {
     pthread_mutex_lock(&loopback_mutex);
+    LoopbackCopy *q = loopback_copy(self, 0);
+    if (q && !q->untracked && !loopback_intact(q)) loopback_rescue(q, "receiving");
+    if (q && q->rescued && loopback_give(q, message, reliable)) {
+        pthread_mutex_unlock(&loopback_mutex);
+        return 1;
+    }
     unsigned char result = native_loopback_receive(self, message, reliable);
+    if (q && q->untracked) {
+        unsigned count;
+        memcpy(&count, (unsigned char *)self + 0x48, sizeof count);
+        if (!count) memset(q, 0, sizeof *q);
+    } else if (q && result && q->count) {
+        q->first = (q->first + 1) % LOOPBACK_TRACKED;
+        --q->count;
+    }
     pthread_mutex_unlock(&loopback_mutex);
     return result;
 }
 
+static void loopback_forget(unsigned char *self) {
+    LoopbackCopy *q = loopback_copy(self, 0);
+    if (!q) return;
+    if (!q->untracked && !loopback_intact(q)) loopback_rescue(q, "closing");
+    memset(q, 0, sizeof *q);
+}
+
 static void ABI loopback_destroy(unsigned char *self) {
     pthread_mutex_lock(&loopback_mutex);
+    loopback_forget(self);
     native_loopback_destroy(self);
     pthread_mutex_unlock(&loopback_mutex);
 }
 
 static void ABI loopback_delete(unsigned char *self) {
     pthread_mutex_lock(&loopback_mutex);
+    loopback_forget(self);
     native_loopback_delete(self);
     pthread_mutex_unlock(&loopback_mutex);
 }
@@ -6901,6 +7052,39 @@ void runtime_online_mode_hof_legend(void *project) {
                           "To Parameters" : "To Leaderboard");
     add_legend(project, list_button, &label, 1);
     if (label) drop_string(*string_pool, label - 16);
+}
+
+/* The Leaderboards' own button bar: Cross (1) and Triangle (4) for the focused record, as runtime_ttrun.c says. The
+ * screen itself uses Circle (2) and Square (3). The bar belongs to the project: it goes with the screen. */
+static void leaderboards_legend(void) {
+    static void *shown_on;      /* (only compared) */
+    static unsigned shown_turn;
+    static char shown[2][64];
+    void *project = handle_object(&leaderboards_project);
+    if (!project || !add_legend) { shown_on = NULL; return; }
+    if (project != shown_on) shown_on = project, shown[0][0] = shown[1][0] = 0;
+    const char *text[2] = {"", ""};
+    unsigned turn = 0;
+    const int on = runtime_ttrun_legend(&text[0], &text[1], &turn);
+    /* (a new focus: the screen may have set its bar up again) */
+    if (!strcmp(text[0], shown[0]) && !strcmp(text[1], shown[1]) && (!on || turn == shown_turn)) return;
+    unsigned char *remove = gui_manager && *gui_manager ? pointer_at(*gui_manager, 0xf0) : NULL;
+    if (!remove) return;
+    ProjectEvent dispatch = (ProjectEvent)pointer_at(pointer_at(project, 0), 0xb0);
+    static const int buttons[2] = {1, 4};
+    for (int i = 0; i < 2; i++) {
+        if (shown[i][0] || text[i][0]) {
+            memcpy(remove + 0x18, &buttons[i], 4);
+            dispatch(project, remove);
+        }
+        if (text[i][0]) {
+            char *label = intern_string(*string_pool, runtime_text(text[i]));
+            add_legend(project, buttons[i], &label, 1);
+            if (label) drop_string(*string_pool, label - 16);
+        }
+        snprintf(shown[i], sizeof shown[i], "%s", text[i]);
+    }
+    shown_turn = turn;
 }
 
 static void refresh_team_legend(unsigned char *self) {

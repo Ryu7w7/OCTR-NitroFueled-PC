@@ -6,6 +6,20 @@
 
 extern "C" {
 int runtime_graphics_tab_ready = 0;
+int runtime_port_archive_plain = 0;
+unsigned long long tt_pid = 0;
+float tt_seconds = 0;
+int tt_watched = 0, tt_has_run = 1;
+std::string tt_name;
+void runtime_ttrun_focus(unsigned long long pid, const char* name, float seconds) { tt_pid = pid; tt_seconds = seconds; tt_name = name ? name : ""; }
+int runtime_ttrun_watch(void) { return tt_has_run && ++tt_watched; }
+int tt_kept = 0, gh_listed = 0, gh_named = 0, gh_names = 0, gh_picked = -1;
+void* tt_screen = nullptr;
+int runtime_ttrun_keep(void) { return tt_has_run && ++tt_kept; }
+void runtime_online_mode_leaderboards(void* project) { tt_screen = project; }
+void runtime_replay_ghost_list(void*, void*) { ++gh_listed; }
+void runtime_replay_ghost_name(int on) { gh_named = on; gh_names += on; }
+void runtime_replay_ghost_pick(int on) { gh_picked = on; }
 void runtime_restart() {}
 extern "C" const char* runtime_text(const char* english) { return english; }
 }
@@ -114,7 +128,7 @@ static void controls_test() {
     *reinterpret_cast<u32*>(list_item+0x18) = 0xf;
     ShowRow(rows[7], false); assert(list_item[0x18] == 7);
     ShowRow(rows[7], true); assert(list_item[0x18] == 15);
-    std::vector<u8> memory(0x2a21dc0);
+    std::vector<u8> memory(0x2bf0000); // (the Tacho options are read at 0x2beeffd)
     image = memory.data();
     *reinterpret_cast<u64*>(image+InputEventMeta) = 123;
     void* vtable[] = {reinterpret_cast<void*>(event_type)};
@@ -200,9 +214,137 @@ static void controls_test() {
     assert(*reinterpret_cast<u32*>(scroll+0xc) == 0);
 }
 
+// The Leaderboards' row hook on code that runs: the moved start of the handler must leave the init event's class in rax
+// (the game reads it there), and the focus, the records and Cross must reach runtime_ttrun.c.
+static u64 PS4_SYSV_ABI row_event_type(void* event) { return *reinterpret_cast<u64*>(static_cast<u8*>(event) + 0x28); }
+static void leaderboard_test(u64 shift) {
+    using namespace BbGraphicsTab;
+    constexpr std::size_t Size = 0x2ac0000;
+    u8* code = static_cast<u8*>(AllocateCode(Size));
+    assert(code);
+    u8* at = code + LeaderboardItemEvent - shift;
+    std::memcpy(at, LeaderboardItemCode, sizeof LeaderboardItemCode);
+    const s32 displacement = s32(InitEventMeta) - s32(LeaderboardItemEvent - shift + 18);
+    std::memcpy(at + 14, &displacement, 4);
+    // mov rax,[rax]; pop rbx; pop r12; pop r14; pop r15; pop rbp; ret
+    std::memcpy(at + 18, "\x48\x8b\x00\x5b\x41\x5c\x41\x5e\x41\x5f\x5d\xc3", 12);
+    alignas(8) u8 metas[5][0x48] = {}; // init, gain focus, lose focus, another entry, input
+    const u64 globals[] = {InitEventMeta, GainFocusMeta, LoseFocusMeta, LeaderboardEntryMeta, InputEventMeta};
+    for (int i = 0; i < 5; ++i) *reinterpret_cast<u64*>(code + globals[i]) = reinterpret_cast<u64>(metas[i]);
+    InstallLeaderboardRows(code, Size);
+    assert(at[0] == 0x48 && at[1] == 0xb8 && at[10] == 0xff && at[11] == 0xe0);
+    const auto handler = reinterpret_cast<VscFn>(at);
+    void* vtable[] = {reinterpret_cast<void*>(row_event_type)};
+    char names[2][16] = {"Ryu7w7", "venvs"};
+    alignas(8) u8 rows_[2][0x108] = {}, entry[0xb8] = {}, placeable[0x40] = {}, project[0x60] = {};
+    *reinterpret_cast<u64*>(placeable + 0x20) = reinterpret_cast<u64>(project);
+    *reinterpret_cast<u64*>(project) = reinterpret_cast<u64>(code + ProjectVtable);
+    const auto send = [&](int kind, int row, u64 at20 = 0, u32 at18 = 0) {
+        alignas(8) u8 event[0x30] = {};
+        *reinterpret_cast<void***>(event) = vtable;
+        *reinterpret_cast<u32*>(event + 0x18) = at18;
+        *reinterpret_cast<u64*>(event + 0x20) = at20;
+        *reinterpret_cast<u64*>(event + 0x28) = reinterpret_cast<u64>(metas[kind]);
+        return handler(rows_[row], event, placeable, nullptr, nullptr, nullptr);
+    };
+    for (int i = 0; i < 2; ++i) {
+        *reinterpret_cast<u64*>(entry + 0x88) = reinterpret_cast<u64>(names[i]);
+        *reinterpret_cast<u64*>(rows_[i] + 0x100) = 100 + i;
+        *reinterpret_cast<float*>(entry + 0x98) = 96.5f + i;
+        assert(send(0, i, reinterpret_cast<u64>(entry)) == reinterpret_cast<u64>(metas[0])); // rax kept
+    }
+    assert(!tt_pid);
+    send(1, 0);
+    assert(tt_pid == 100 && tt_seconds == 96.5f && tt_name == "Ryu7w7" && tt_screen == project);
+    assert(send(4, 0, 0, 8) == 0 && tt_watched == 1);                                  // Cross: the run
+    assert(send(4, 0, 0, 11) == 0 && tt_kept == 1);                                     // Triangle: the ghost
+    assert(send(4, 1, 0, 8) == reinterpret_cast<u64>(metas[0]) && tt_watched == 1);   // a row without the focus
+    assert(send(4, 0, 0, 1) == reinterpret_cast<u64>(metas[0]) && tt_watched == 1);   // down: the game's
+    tt_has_run = 0;
+    assert(send(4, 0, 0, 8) == reinterpret_cast<u64>(metas[0]));                       // no run: the game's
+    tt_has_run = 1;
+    *reinterpret_cast<u64*>(rows_[0] + 0x100) = 7;
+    *reinterpret_cast<float*>(entry + 0x98) = 120.25f;
+    send(3, 0, reinterpret_cast<u64>(entry));                                          // the list scrolled under the focus
+    assert(tt_pid == 7 && tt_seconds == 120.25f);
+    entry[0xb1] = 1;
+    send(3, 0, reinterpret_cast<u64>(entry));                                          // a board of points
+    assert(tt_seconds == 0.0f);
+    send(1, 1);
+    send(2, 0);                                                                        // the row left before: the new one stays
+    assert(tt_pid == 101 && tt_seconds == 97.5f && tt_name == "venvs");
+    send(2, 1);
+    assert(!tt_pid);
+    tt_watched = tt_kept = 0;
+    tt_screen = nullptr;
+    lb_rows.clear();
+    std::puts("Leaderboards rows tests passed");
+}
+
+// Time Trial's ghost list: the two detours on code that runs, and which item and row are the kept ghost's.
+static void ghost_list_test(u64 shift) {
+    using namespace BbGraphicsTab;
+    constexpr std::size_t Size = 0x2ac0000;
+    u8* code = static_cast<u8*>(AllocateCode(Size));
+    assert(code);
+    u8 *list_code = code + GhostListFill - shift, *row_code = code + GhostRowEvent - shift;
+    std::memcpy(list_code, GhostListCode, sizeof GhostListCode);
+    // mov dword [rdx+0xc], 2; add rsp,0x78; pops; ret: a list it fills
+    std::memcpy(list_code + 17, "\xc7\x42\x0c\x02\x00\x00\x00\x48\x83\xc4\x78\x5b\x41\x5c\x41\x5d\x41\x5e\x41\x5f\x5d\xc3", 22);
+    std::memcpy(row_code, GhostRowCode, sizeof GhostRowCode);
+    // xor byte [rdi+0x4c],1; add rsp,0x98; pops; ret: a row ticked
+    std::memcpy(row_code + 20, "\x80\x77\x4c\x01\x48\x81\xc4\x98\x00\x00\x00\x5b\x41\x5c\x41\x5d\x41\x5e\x41\x5f\x5d\xc3", 22);
+    alignas(8) u8 metas[2][0x48] = {};
+    *reinterpret_cast<u64*>(code + InitEventMeta) = reinterpret_cast<u64>(metas[0]);
+    *reinterpret_cast<u64*>(code + InputEventMeta) = reinterpret_cast<u64>(metas[1]);
+    InstallGhostRows(code, Size);
+    alignas(8) u8 list[0x28] = {}, self[0x60] = {}, item[0xa8] = {};
+    const auto fill = reinterpret_cast<VscFn>(list_code), handler = reinterpret_cast<VscFn>(row_code);
+    gh_listed = gh_names = 0, gh_picked = -1;
+    fill(self, nullptr, list, nullptr, nullptr, nullptr);
+    assert(gh_listed == 1);
+    fill(self, nullptr, list, nullptr, nullptr, nullptr);   // full already: the game leaves it as it is
+    assert(gh_listed == 1);
+    void* vtable[] = {reinterpret_cast<void*>(row_event_type)};
+    const auto send = [&](int kind, u32 type) {
+        alignas(8) u8 event[0x30] = {};
+        *reinterpret_cast<void***>(event) = vtable;
+        *reinterpret_cast<u32*>(event + 0x18) = type;
+        *reinterpret_cast<u64*>(event + 0x20) = kind ? 0 : reinterpret_cast<u64>(item);
+        *reinterpret_cast<u64*>(event + 0x28) = reinterpret_cast<u64>(metas[kind]);
+        handler(self, event, nullptr, nullptr, nullptr, nullptr);
+    };
+    send(0, 0);
+    assert(gh_names == 1 && !gh_named);                     // the name is the player's only meanwhile
+    item[0xa0] = 1;
+    send(0, 0);
+    item[0xa0] = 0, item[0x98] = 1;
+    send(0, 0);
+    assert(gh_names == 1);                                  // the player's own best, a challenge's: the game's
+    self[0x4c] = 0;
+    send(1, 5);
+    assert(gh_picked == -1);
+    self[0x4c] = 0;
+    send(1, 8);
+    assert(gh_picked == 1);
+    send(1, 8);
+    assert(gh_picked == 0);
+    gh_picked = -1, self[0x4d] = 1;
+    send(1, 8);
+    self[0x4d] = 0, self[0x50] = 1;
+    send(1, 8);
+    assert(gh_picked == -1);
+    std::puts("Ghost list tests passed");
+}
+
 int main(int argc, char** argv) {
     controls_test();
+    ghost_list_test(0);
+    ghost_list_test(0x10);
+    leaderboard_test(0);
+    leaderboard_test(0x10);
     using namespace BbGraphicsTab;
+    image = nullptr; // (the images of the tests above are gone)
     auto& settings = BbSettings::Get();
     // controls_test changed other rows: start from their saved values.
     settings.startup_render_res = settings.render_res;

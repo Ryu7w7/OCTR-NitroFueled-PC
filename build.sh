@@ -170,6 +170,8 @@ if [[ ${1:-} == --test ]]; then
     out/party-server-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_room_mode.c -o out/room-mode-test
     out/room-mode-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_ttrun_view.c -o out/ttrun-view-test
+    rm -rf out/ttrun-view && mkdir out/ttrun-view && out/ttrun-view-test out/ttrun-view
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_chat.c -o out/chat-test
     out/chat-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_name_colors.c -o out/name-colors-test
