@@ -792,7 +792,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
         {
             std::scoped_lock submit_lock{Scheduler::submit_mutex};
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
-            acquired = swapchain.AcquireNextImage();
+            acquired = swapchain.IsPresentable() && swapchain.AcquireNextImage();
         }
         if (!acquired) {
             // User resizes the window too fast and GPU can't keep up. Skip this frame.

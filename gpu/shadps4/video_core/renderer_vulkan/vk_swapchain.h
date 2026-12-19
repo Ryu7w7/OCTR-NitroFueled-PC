@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <mutex>
 #include <vector>
 #include "common/types.h"
@@ -109,8 +110,17 @@ private:
     /// Selects the best available present mode
     void FindPresentMode();
 
-    /// Sets the surface properties according to device capabilities
-    void SetSurfaceProperties();
+    /// Sets the surface properties according to device capabilities; false when they cannot be read
+    bool SetSurfaceProperties();
+
+    /// SacredFire: the window's surface made again after it was lost (its swapchain goes first)
+    void RecreateSurface();
+
+    /// SacredFire: no swapchain until the next Recreate
+    void DropSwapchain();
+
+    /// SacredFire: something the next frame tries again, or the end when the device is lost
+    void Failed(const char* what, vk::Result result);
 
     /// Destroys current swapchain resources
     void Destroy();
@@ -140,7 +150,11 @@ private:
     u32 height = 0;
     u32 image_count = 0;
     u32 image_index = 0;
-    u32 frame_index = 0;
+    u32 frame_index = 0;   ///< the semaphore to acquire with
+    u32 acquire_slots = 0; ///< how many of them
+    u32 failures = 0;      ///< SacredFire: since the last swapchain made
+    bool surface_lost = false;
+    std::chrono::steady_clock::time_point next_suboptimal{};
     bool needs_recreation = true;
     bool zero_extent = false; ///< bbport: the surface was 0x0 (minimised) at the last Create
     bool needs_hdr = false;    // The game requested HDR swapchain

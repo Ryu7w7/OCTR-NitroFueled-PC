@@ -94,16 +94,37 @@ __attribute__((sysv_abi)) bool SkipCopy(std::uint64_t, const std::uint32_t*, con
     std::exit(UnsupportedExitCode);
 }
 
-void MakeTarget() {
+/// The game ends as Vulkan's does (code 23) when the GPU is gone, whichever call says it first.
+void StopIfLost(HRESULT result) {
+    const HRESULT reason = device->GetDeviceRemovedReason();
+    if (SUCCEEDED(reason) && result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET &&
+        result != DXGI_ERROR_DEVICE_HUNG && result != DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+        return;
+    }
+    std::fprintf(stderr, "STOP: Direct3D 11: the GPU was lost (0x%08lx, reason 0x%08lx)\n", (unsigned long)result,
+                 (unsigned long)reason);
+    std::fflush(stderr);
+    std::exit(23);
+}
+
+/// False when the window has no picture to draw on now: that frame is not shown, the next one tries again.
+bool MakeTarget() {
     ComPtr<ID3D11Texture2D> back_buffer;
     HRESULT result = swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer));
-    if (FAILED(result)) {
-        Stop("the swap chain's picture", result);
+    if (SUCCEEDED(result)) {
+        result = device->CreateRenderTargetView(back_buffer.Get(), nullptr, &target);
     }
-    result = device->CreateRenderTargetView(back_buffer.Get(), nullptr, &target);
-    if (FAILED(result)) {
-        Stop("the render target", result);
+    if (SUCCEEDED(result)) {
+        return true;
     }
+    StopIfLost(result);
+    target.Reset();
+    static int failures = 0;
+    if (failures++ % 600 == 0) {
+        std::fprintf(stderr, "D3D11: no picture to draw on (0x%08lx); trying again\n", (unsigned long)result);
+        std::fflush(stderr);
+    }
+    return false;
 }
 
 /// The swap chain follows the window, as the Vulkan swapchain does. A minimized window keeps it.
@@ -120,11 +141,18 @@ void FollowWindow() {
     context->OMSetRenderTargets(0, nullptr, nullptr);
     context->Flush();
     const HRESULT result = swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, swap_flags);
-    if (FAILED(result)) {
-        Stop("resizing the swap chain", result);
+    if (FAILED(result)) { // the old pictures stay, stretched to the window; tried again with the next frame
+        StopIfLost(result);
+        static int failures = 0;
+        if (failures++ % 600 == 0) {
+            std::fprintf(stderr, "D3D11: resizing the swap chain to %ux%u failed (0x%08lx); trying again\n", w, h,
+                         (unsigned long)result);
+            std::fflush(stderr);
+        }
+    } else {
+        width = w;
+        height = h;
     }
-    width = w;
-    height = h;
     MakeTarget();
 }
 
@@ -231,7 +259,9 @@ void Start(void* window) {
     swap_chain->GetDesc1(&description);
     width = description.Width;
     height = description.Height;
-    MakeTarget();
+    if (!MakeTarget()) {
+        Stop("the swap chain's picture", E_FAIL);
+    }
 
     BbOverlay::InitD3d11(device.Get(), context.Get());
     BbMem::Install(); // no Rasterizer: as the native Vulkan renderer alone
@@ -276,6 +306,9 @@ void Present(std::uint64_t address, std::uint32_t snapshot) {
     }
     std::unique_lock lock{GfxMutex()};
     FollowWindow();
+    if (!target && !MakeTarget()) {
+        return;
+    }
     ID3D11RenderTargetView* const view = target.Get();
     if (shaders) {
         GfxPresent(last_address, view, last_snapshot);
@@ -316,11 +349,8 @@ void Present(std::uint64_t address, std::uint32_t snapshot) {
     const auto present_start = std::chrono::steady_clock::now();
     const HRESULT result = swap_chain->Present(present_mode == 2 ? 1 : 0, present_mode == 0 ? present_flags : 0);
     GfxNotePresent(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_start).count());
-    if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
-        std::fprintf(stderr, "STOP: Direct3D 11: the GPU was lost (0x%08lx, reason 0x%08lx)\n", (unsigned long)result,
-                     (unsigned long)device->GetDeviceRemovedReason());
-        std::fflush(stderr);
-        std::exit(23); // as Vulkan's device lost
+    if (FAILED(result)) {
+        StopIfLost(result); // anything else: that picture was not shown
     }
     if (++presents % 600 == 0) {
         std::printf("D3D11: %llu pictures presented\n", (unsigned long long)presents);
