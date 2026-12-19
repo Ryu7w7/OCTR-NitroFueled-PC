@@ -32,6 +32,15 @@ if [[ -z ${BB_ALLOW_DIRTY:-} ]]; then
     fi
 fi
 root=$PWD
+# The symbol names of the game's imports, shipped as in the Windows package (make_portable.py).
+"${PYTHON:-python3}" - <<'EOF'
+import sys
+from pathlib import Path
+sys.path.insert(0, 'tools')
+import gen_import_names
+if not gen_import_names.aerolib_names(Path('out/aerolib.inl')):
+    sys.exit('out/aerolib.inl could not be fetched; the package needs it')
+EOF
 # The libraries' store paths (RUNPATH entries and their closures come along).
 {
     echo '['

@@ -12,6 +12,7 @@ one command each, as run.sh runs separate programs.
   finish    the session's result; after a normal exit its saves go back to the mod profile.
 """
 import argparse
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -49,7 +50,9 @@ def overlays(a):
     from mod_overlays import for_launch
     archives = os.environ.get('BB_ARCHIVE_PATCHES', '')
     builtins = {archive_patch.read(p)[1]: Path(p) for p in archives.split('|') if p}
-    composed = for_launch(Path(a.game), Path(a.out) / 'mod-overlays', os.environ['BB_MOD_ARCHIVE_PLAN'], builtins)
+    # run.sh reads this step's output as the list: what the preparation says goes to the other stream
+    with contextlib.redirect_stdout(sys.stderr):
+        composed = for_launch(Path(a.game), Path(a.out) / 'mod-overlays', os.environ['BB_MOD_ARCHIVE_PLAN'], builtins)
     print('|'.join(str(p) for p in composed.values()))
     return 0
 

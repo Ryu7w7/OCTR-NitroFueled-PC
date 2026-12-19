@@ -113,6 +113,10 @@ fi
 v=${version#v}; export BB_OCTR_VERSION=${v%%-*}
 # This PC's anonymous fingerprint (a ban covers the PC, not only the nickname), as run.py.
 BB_MACHINE_ID=$("$PYTHON" scripts/machine_id.py 2>/dev/null || true); export BB_MACHINE_ID
+# The port's new tracks come from the server, not in the download (scripts/track_content.py, as in
+# run.py): what is missing or changed, before anything reads the content folder.
+# They are part of the game: without all of them, whole, it does not start (track_content.py says why).
+startup_python scripts/track_content.py --sync --settings "$BB_CONFIG" || exit 1
 # Mod packages (the launcher's Mods page: .pak, .zip and folders in the data folder's mods/,
 # switched in patches.json), as run.py: scripts/mod_packages.py prepares a separate mod session
 # (its own bbport.ini, saves and patches, the mods' files redirected by the engine, never a game
@@ -139,10 +143,6 @@ if [[ -z ${BB_MOD_SESSION:-} ]]; then
     if [[ -n ${BB_MOD_SESSION:-} ]]; then mod_session_owner=1; fi
 fi
 original_game=$game
-# The port's new tracks come from the server, not in the download (scripts/track_content.py, as in
-# run.py): what is missing or changed, before anything reads the content folder.
-# They are part of the game: without all of them, whole, it does not start (track_content.py says why).
-startup_python scripts/track_content.py --sync --settings "$BB_CONFIG" || exit 1
 # A drive without links (exFAT/FAT32, a Steam Deck's SD card): mods.py writes the file map's settings to
 # $map_env instead of making a view, as run.py does (scripts/mods.py file_map_view).
 map_env="$out/mods-map.env"
@@ -217,7 +217,10 @@ if [[ $game != "$(realpath "$original_game")" ]]; then
 fi
 boot=$(startup_python scripts/boot_cache.py "$game" --out "$out") || exit 1
 # SacredFire: symbol names for this eboot's host-side imports (shadPS4's aerolib list, fetched once).
-startup_python tools/gen_import_names.py --out "$out" --boot-dir "$boot"
+# The package ships the list, as on Windows: no download at the first start.
+aerolib=()
+if [[ -f tools/aerolib.inl ]]; then aerolib=(--aerolib tools/aerolib.inl); fi
+startup_python tools/gen_import_names.py --out "$out" --boot-dir "$boot" "${aerolib[@]}"
 # Optional DLC from the writable data directory (also used by the launcher).
 startup_python scripts/content_profile.py "$game" --out "$out" --sku "${BB_CONTENT_SKU:-full}" \
     --dlc-dir "${BB_DLC_DIR:-$data/dlc}"
@@ -585,30 +588,85 @@ if [[ ${BB_ISA_REWRITE:-} != 0 ]]; then
     fi
 fi
 probe_args=("$boot/boot-linked.bin" --import-names "$out/import_names.txt" --content-profile "$out/content.bin" "${patch_args[@]}" --app0 "$game" --user "${BB_USER_DIR:-$data/user}" --timeout "${BB_TIMEOUT:-0}" "${isa_args[@]}" "$@")
-if [[ -n ${mod_game:-} || $mod_session_owner == 1 ]]; then
-    "$probe" "${probe_args[@]}" &
-    mod_pid=$!
-    trap 'kill -TERM "$mod_pid" 2>/dev/null || true' TERM INT
-    mod_status=0
-    wait "$mod_pid" || mod_status=$?
-    # An interrupted wait must finish the child before removing its mounted view.
-    if kill -0 "$mod_pid" 2>/dev/null; then wait "$mod_pid" || mod_status=$?; fi
-    if [[ $mod_session_owner == 1 ]]; then
-        startup_python scripts/mod_launch.py finish --session "$BB_MOD_SESSION" --state "$BB_MOD_STATE" --code "$mod_status" ||
-            echo "Mods: the session's saves could not be copied back; they are kept in $BB_MOD_SESSION" >&2
-    fi
-    exit "$mod_status"
-fi
-# The game's output reaches the launcher through scripts/perf_report.py (each line passed on as it
-# comes), which keeps the anonymous performance report's data; the report is made when the game
+# The account's trophies on the server, before and after the game, and its save after it (run.py
+# cloud_sync_game). The progress is the player's own folder, also in a mod session.
+progress_dir=${BB_PROGRESS_DIR:-${BB_USER_DIR:-$data/user}}
+cloud_sync() {
+    [[ ${BB_ONLINE:-0} == 1 ]] || return 0
+    startup_python scripts/cloud_launch.py "$1" --config "$BB_CONFIG" --progress "$progress_dir" --title "$title_id" || true
+}
+cloud_sync before
+
+# The game. Its output reaches the launcher through scripts/perf_report.py (each line passed on as
+# it comes), which keeps the anonymous performance report's data; the report is made when the game
 # ends (and sent only with bbport.ini perf_reports=1, asked once by the launcher). BB_PERF_LOG=0:
-# the game is started as before.
-if [[ ${BB_PERF_LOG:-1} == 0 ]]; then exec "$probe" "${probe_args[@]}"; fi
-perf_state=$(mktemp "$out/perf-state.XXXXXX")
-set +e
-"$probe" "${probe_args[@]}" 2>&1 | "$PYTHON" -u scripts/perf_report.py --tee "$perf_state"
-status=${PIPESTATUS[0]}
-set -e
-"$PYTHON" scripts/perf_report.py --finish "$perf_state" --code "$status" --config "$BB_CONFIG" \
-    --data "$data" --octr "${version:-}" --edition "$title_id" || true
-exit "$status"
+# no report. The game stays this script's child, so stopping the launch stops it first and then
+# removes its view and finishes its mod session.
+game_pid= game_status=0 stopped=0
+trap 'stopped=1; if [[ -n $game_pid ]]; then kill -TERM "$game_pid" 2>/dev/null || true; fi' TERM INT
+run_game() {
+    local perf_state= lines= tee_pid= i
+    game_status=0
+    if [[ ${BB_PERF_LOG:-1} != 0 ]]; then
+        perf_state=$(mktemp "$out/perf-state.XXXXXX")
+        lines=$perf_state.pipe
+        mkfifo "$lines" 2>/dev/null || lines=   # a drive without pipes (exFAT): the game without the report
+    fi
+    if [[ -n $lines ]]; then
+        "$PYTHON" -u scripts/perf_report.py --tee "$perf_state" < "$lines" &
+        tee_pid=$!
+        "$probe" "${probe_args[@]}" > "$lines" 2>&1 &
+    else
+        "$probe" "${probe_args[@]}" &
+    fi
+    game_pid=$!
+    wait "$game_pid" || game_status=$?
+    # An interrupted wait must finish the child before removing its mounted view.
+    while kill -0 "$game_pid" 2>/dev/null; do game_status=0; wait "$game_pid" || game_status=$?; done
+    game_pid=
+    if [[ -n $tee_pid ]]; then
+        for (( i = 0; i < 50; ++i )); do   # the last lines (as run.py: at most 5 s)
+            kill -0 "$tee_pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill "$tee_pid" 2>/dev/null || true
+        wait "$tee_pid" 2>/dev/null || true
+        "$PYTHON" scripts/perf_report.py --finish "$perf_state" --code "$game_status" --config "$BB_CONFIG" \
+            --data "$data" --octr "${version:-}" --edition "$title_id" || true
+    fi
+    if [[ -n $perf_state ]]; then rm -f "$perf_state" "$perf_state.pipe"; fi
+}
+# Started again when it stopped on a fault while starting (races: the next start goes on) or when the
+# PS4 address range was taken (runtime_memory.c, 25), as run.py: the same limits.
+start_tries=0 range_tries=0
+while true; do
+    started=$SECONDS
+    run_game
+    if [[ $stopped == 1 ]]; then break; fi
+    if [[ $game_status == 25 ]] && (( range_tries < 8 )); then
+        range_tries=$(( range_tries + 1 ))
+        echo "--- SacredFire launch (the memory the game needs was taken: try $(( range_tries + 1 )) of 9)"
+        continue
+    fi
+    # 139 and 134: SIGSEGV and SIGABRT (probe.c's fault lines say where)
+    if [[ $game_status == 139 || $game_status == 134 ]] && (( SECONDS - started < 45 && start_tries < 2 )); then
+        start_tries=$(( start_tries + 1 ))
+        echo "--- SacredFire launch (the game stopped while starting: try $(( start_tries + 1 )) of 3)"
+        continue
+    fi
+    break
+done
+if [[ $game_status != 75 ]]; then   # 75: the in-game "Apply and restart" (scripts/launch_lock.py starts it again)
+    echo "--- the game ended with code $game_status"
+    if [[ $game_status == 24 ]]; then
+        echo '--- This GPU or its driver lacks what the game needs from Vulkan (version 1.3 and sparse buffers; the' \
+             'STOP line above says which). Update the graphics driver; if it is already the latest, the GPU is too' \
+             'old for this system.'
+    fi
+fi
+if [[ $mod_session_owner == 1 ]]; then
+    startup_python scripts/mod_launch.py finish --session "$BB_MOD_SESSION" --state "$BB_MOD_STATE" --code "$game_status" ||
+        echo "Mods: the session's saves could not be copied back; they are kept in $BB_MOD_SESSION" >&2
+fi
+if [[ $game_status != 75 && $stopped == 0 ]]; then cloud_sync after; fi
+exit "$game_status"

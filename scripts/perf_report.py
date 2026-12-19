@@ -449,7 +449,7 @@ def finish(state_path, code, config, data, octr, edition, say=print):
         'online': os.environ.get('BB_ONLINE') == '1',
         'settings': settings_of(config),
         'exit': {'code': code, 'meaning': exit_meaning(code)},
-        'mods': mods_in_use(data),
+        'mods': mods_in_use(data, os.environ),
     })
     if not report.get('overall') and not report.get('fault'):
         return

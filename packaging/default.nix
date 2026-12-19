@@ -13,7 +13,7 @@ let
   # Only what the package needs (the tree also holds builds, profiles and captures).
   wanted = [
     "run.sh" "run.py" "out" "out/sacredfire" "out/bb-gpu-capabilities" "out/gpu" "out/gpu/libbbgpu.so"
-    "out/launcher" "out/launcher/sacredfire-launcher" "out/VERSION" "tools" "tools/gen_import_names.py" "tools/make_online_key_patch.py"
+    "out/launcher" "out/launcher/sacredfire-launcher" "out/VERSION" "tools" "tools/gen_import_names.py" "tools/make_online_key_patch.py" "out/aerolib.inl"
     # the native Vulkan engine's shaders are built on the player's PC (scripts/native_shaders.py)
     "tools/shaders" "tools/shaders/build_spirv.py" "third_party" "packaging" "packaging/windows"
     "out/eosbridge" "out/eosbridge/ryunet-bridge" "out/eosbridge/libEOSSDK-Linux-Shipping.so"
@@ -122,8 +122,10 @@ pkgs.stdenv.mkDerivation {
     cp -r packaging/windows/steamgrid $d/art/steamgrid
     # The shader recipe (shaders/README.md): prepared for the player's GPU at the first start.
     if [ -d shaders ]; then cp -r shaders $d/; fi
-    # run.sh generates the eboot's import names with it (shadPS4's aerolib list, fetched once).
+    # run.sh generates the eboot's import names with it (shadPS4's aerolib list, out/aerolib.inl, which
+    # appimage.sh fetches once).
     install -Dm755 tools/gen_import_names.py $d/tools/gen_import_names.py
+    install -Dm644 out/aerolib.inl $d/tools/aerolib.inl
     # run.sh runs scripts/online_key_local.py (a non-production server's auth key), which imports it.
     install -Dm644 tools/make_online_key_patch.py $d/tools/make_online_key_patch.py
     # The native Vulkan engine's shader build: its translator and driver script (DXC: BB_DXC below).
