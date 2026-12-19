@@ -276,7 +276,7 @@ static void type_name_copy(ReadCache *c, const char *name, char *out, size_t n) 
     out[i] = 0;
 }
 static int interesting_type(const char *name) {
-    return strstr(name, "TurboPad") || strstr(name, "KartBoost") || strstr(name, "NeoBowser");
+    return strstr(name, "TurboPad") || strstr(name, "KartBoost") || strstr(name, "NeoBowser") || strstr(name, "NeoCortexCity");
 }
 
 /* The registered types now, sorted by address (NULL when the list is not usable). */

@@ -6,6 +6,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define RR_MAGIC "CTRRPLAY"
 #define RR_VERSION 5
@@ -27,6 +29,23 @@ struct rr_racer {
 };
 _Static_assert(sizeof(struct rr_racer) == 116, "racer layout");
 enum { RR_EMPTY, RR_LOCAL, RR_REMOTE, RR_AI };
+
+/* A track of the port that changed its level's name (Neo City, 19/12/2026): the recordings and ghosts made with the other
+ * name play on the one this launch has (BB_CONTENT_FILES). Same length both. 1: level was changed. */
+static inline int rr_level_now(char *level) {
+    static const char *const NAMES[2] = {"t929_neo_bowser_city", "t929_neo_cortex_city"};
+    const char *files = getenv("BB_CONTENT_FILES");
+    for (int i = 0; files && i < 2; i++) {
+        const char *other = NAMES[!i];
+        char archive[64] = "archives/";
+        const size_t n = strlen(other);
+        if (!strstr(level, NAMES[i]) || strstr(files, NAMES[i]) || !strstr(files, strcat(strcat(archive, other), ".pak=")))
+            continue;
+        for (char *at = level; (at = strstr(at, NAMES[i])); at += n) memcpy(at, other, n);
+        return 1;
+    }
+    return 0;
+}
 
 struct rr_header {
     char magic[8];

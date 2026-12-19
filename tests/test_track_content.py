@@ -156,6 +156,21 @@ class MirrorTests(unittest.TestCase):
             self.assertEqual(changed, ['neo_bowser_city'])
             self.assertFalse(any('next source' in s for s in said), said)
 
+    def test_the_old_folder_of_a_renamed_track_goes(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            source, web = self.published(root)
+            (web / 'manifest.json').write_text(json.dumps(tc.manifest_of(source)), encoding='utf-8')
+            settings = Path(root) / 'bbport.ini'
+            settings.write_text(f'content_url={self.serve(web)}\n', encoding='utf-8')
+            out, renames = Path(root) / 'got', {'old_name': 'neo_bowser_city', 'neo_bowser_city': 'not_listed'}
+            for name in ('old_name', 'by_hand'):
+                (out / 'tracks' / name).mkdir(parents=True)
+                (out / 'tracks' / name / 'track.json').write_text('{}', encoding='utf-8')
+            with patch.object(tc, 'RENAMED', renames):
+                tc.sync(settings, out, log=lambda s: None)
+            self.assertEqual(sorted(p.name for p in (out / 'tracks').iterdir()), ['by_hand', 'neo_bowser_city'])
+
     def test_a_dead_or_damaged_mirror_falls_back_to_the_server(self):
         with tempfile.TemporaryDirectory() as root:
             _, bad_web = self.published(Path(root) / 'b', damaged=True)
@@ -308,6 +323,20 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(tc.zone(found[0][1]), 't929_neo_bowser_city')
             self.assertEqual([p.as_posix() for p, _s in tc.level_archives(root)],
                              ['archives/t929_neo_bowser_city.pak'])
+
+    def test_a_renamed_track_is_used_once(self):
+        with tempfile.TemporaryDirectory() as root:
+            new = package(root)
+            m = json.loads((new / 'track.json').read_text(encoding='utf-8'))
+            renamed = Path(root) / 'tracks' / 'neo_cortex_city'
+            shutil.copytree(new, renamed)
+            m['id'] = 'neo_cortex_city'
+            (renamed / 'track.json').write_text(json.dumps(m), encoding='utf-8')
+            ids = lambda: [m['id'] for _f, m in tc.packages(root)]
+            self.assertEqual(ids(), ['neo_cortex_city'])
+            for listed in ('neo_bowser_city', 'neo_cortex_city'):
+                (Path(root) / tc.MANIFEST_COPY).write_text(json.dumps({'tracks': [{'id': listed}]}), encoding='utf-8')
+                self.assertEqual(ids(), [listed])
 
     def test_broken_packages_are_skipped(self):
         for changes in ({'level': 'crash_cove'}, {'id': '../x'}, {'archives': ['archives/missing.pak']},

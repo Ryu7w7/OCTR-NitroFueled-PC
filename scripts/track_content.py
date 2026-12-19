@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 from pathlib import Path
@@ -59,6 +60,8 @@ LISTS = {GUI: ('CGuiOctaneLevelData', 'CGuiOctaneAreaLevelList'),
          SELECT: ('CGuiOctaneLevelSelectData', 'CGuiOctaneLevelSelectDataList')}
 PREFIX = 'temporary/octane/data/ps4/output/'
 ID = re.compile(r'[a-z0-9_]{1,40}\Z')
+# Tracks whose package changed its id (19/12): {the old one: the new one}. Only one of the two is used.
+RENAMED = {'neo_bowser_city': 'neo_cortex_city'}
 
 
 def content_root():
@@ -79,6 +82,16 @@ def packages(root=None):
             found.append((folder, manifest))
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f'Content: a package skipped ({error})')
+    ids = {m['id'] for _folder, m in found}
+    for old, new in RENAMED.items():
+        if {old, new} <= ids:
+            # both folders here (the update, or a server that still has the old one): the one its list names
+            try:
+                listed = {t.get('id') for t in json.loads((tracks.parent / MANIFEST_COPY).read_text(encoding='utf-8'))['tracks']}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                listed = set()
+            drop = new if old in listed and new not in listed else old
+            found = [(folder, m) for folder, m in found if m['id'] != drop]
     return found
 
 
@@ -274,7 +287,7 @@ def add_chunks(base, pairs):
     """The global package with (kind, path) pairs added at its end, those it already has skipped."""
     g, chunk, have = chunk_pairs(base)
     known = {p.lower() for _k, p in have}
-    new = [(k, p.lower()) for k, p in pairs if p.lower() not in known]
+    new = list({p.lower(): (k, p.lower()) for k, p in pairs if p.lower() not in known}.values())   # each one once
     if not new:
         return base
     count, items = g.u32(chunk + 0x28), g.u64(chunk + 0x38)
@@ -600,7 +613,10 @@ def zone_info_path(m):
 # zone of the game uses (65..76 and 130..133: their boards are empty on the servers).
 STATISTICS = {
     't929_neo_bowser_city': (65, 66, 130),
+    't929_neo_cortex_city': (65, 66, 130),     # the same track, its level renamed (RENAMED)
     't927_bakuxmas': (67, 68, 131),
+    't901_matsurimap': (69, 70, 132),
+    't906_custom_map': (71, 72, 133),
 }
 STATISTIC_ID = 0xc
 
@@ -690,7 +706,8 @@ def own_texts_and_files(game, m, reg, folder=None, pictures=True):
 # level, and something kept using the freed ones (crash at guest 0x1504095, an object reference into
 # freed memory, after many Neo races: TachoGHC, 25/11). With them hidden the game's own stay.
 HIDDEN_FILES = {
-    't929_neo_bowser_city': ('shaders/standard.igz', 'loosedata/presets/cutscenepresets.igz'),
+    zone_name: ('shaders/standard.igz', 'loosedata/presets/cutscenepresets.igz')
+    for zone_name in ('t929_neo_bowser_city', 't929_neo_cortex_city')
 }
 INDEX = 0x38
 WIDE_RULE = 2   # game_wide_files: 2 = only the archives every level reads (GLOBAL_ARCHIVE), 01/12
@@ -1271,6 +1288,12 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
             components.progress(log, None)
     if changed:
         log('Content: update ready')
+    if fetched and not problems:
+        # the folder a renamed track had before: its new one is whole, so the old one only takes space
+        here = {tid for tid, _files, _folder, _state in work}
+        for old, new in RENAMED.items():
+            if new in here and old not in here and (root / 'tracks' / old / 'track.json').is_file():
+                shutil.rmtree(root / 'tracks' / old, ignore_errors=True)
     if problems:
         raise RequiredContent(f'{sum(problems)} file(s) missing or damaged')
     return changed
