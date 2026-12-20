@@ -231,6 +231,21 @@ class PackageTests(unittest.TestCase):
             (sessions/name).mkdir();save_json(sessions/name/'result.json',{'exit_code':0})
         self.assertEqual(adapter.prune_sessions(sessions,keep=3),[sessions/'d'])
         self.assertTrue((sessions/'e').exists() and (sessions/'f').exists())
+    def test_old_unpacked_packages_are_pruned_at_the_launch(self):
+        cache=self.root/'port/mod-state/packages'
+        first=self.package();self.enable('sample');self.prepare()
+        old,=[p.name for p in cache.iterdir()]
+        first.unlink();newer=self.manifest();newer['version']='1.0.1';self.package(manifest=newer);(cache/'notes').mkdir()
+        self.scan()                                     # the Mods page: a game may be running
+        self.assertTrue((cache/old).exists())
+        self.prepare()
+        kept={p.name for p in cache.iterdir()}
+        self.assertEqual((len(kept),old in kept,'notes' in kept),(2,False,True))
+        # an older copy that is still in the mods folder is not unpacked again each time; a damaged package stops it
+        self.package(filename='older.zip');self.prepare()
+        self.assertEqual({p.name for p in cache.iterdir()}-kept,{old})
+        (self.mods/'older.zip').unlink();(self.mods/'bad.zip').write_bytes(b'not a zip');self.prepare()
+        self.assertTrue((cache/old).exists())
     def test_offline_package_cannot_start_online(self):
         self.package();self.enable('sample');self.ini.write_text(self.ini.read_text().replace('online=0','online=1'))
         with self.assertRaisesRegex(ValueError,'offline-only'):self.prepare()

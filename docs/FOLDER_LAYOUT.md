@@ -35,9 +35,13 @@ them in `app\fsr4_shaders\`.
 - Mods go in `data\mods\`, which an update never touches.
 - Patch files (shadPS4 XML) go in `data\patches\`. A file with the name of one the port ships replaces it, and an
   update leaves it as it is.
-- The port's own content (Grand Prix, Miku, Pack Tacho's racer) is a package in `data\content\packs\`. A mod that
-  replaces the same files is left out of the launch, so the port's content and a mod never mix by accident. A track
-  mod's track lists (in an update archive the mod adds) are merged with the port's tracks.
+- The port's own content (Grand Prix, Miku, Pack Tacho's racer) is a package in `data\content\packs\`. Where a mod
+  changes the same file, the port's is used and the mod keeps the rest. A track mod's track lists (in an update archive
+  the mod adds) are merged with the port's tracks.
+- Two mods that change the same file: the one higher in the Mods page has it (arrows on each card) and the other loses
+  only that file. A whole `.pak` is compared with the game's, so only the entries it really changes count. The archives
+  of one outfit go together, a mod with executable patches is used whole or not at all, and an add-on (`requires`) goes
+  over the mod it needs. The Mods page and the launch log say what each mod lost.
 
 ## How a folder from 0.9.9 or earlier becomes this (scripts/data_folder.py)
 

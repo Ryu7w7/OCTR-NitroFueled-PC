@@ -134,6 +134,43 @@ class OnlineContentTests(unittest.TestCase):
             reasons, looked = oc.mod_reasons(game, game, fm, None, None)
             self.assertTrue(reasons and 'cannot be read' in reasons[0] and looked == 1, reasons)
 
+    def test_the_tracks_previews_are_not_mods_on_a_drive_without_links(self):
+        """FAT32/exFAT: the official tracks come through the file map (run.py, mods.file_map_view), their preview videos
+        too, which are not archives (19/12: players without mods were kept out of Ranked)"""
+        import archive_patch
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / 'game').mkdir()
+            (d / 'out').mkdir()
+            video = d / 'octane_ui_race_select_neo_bowser_city.bk2'
+            body = b'BIKi' + bytes(60)
+            a, b = b'archives/octane_ui_race_select_neo_bowser_city.bk2', str(video).encode()
+            fm = d / 'files.map'
+            fm.write_bytes(b'BBFILE01' + struct.pack('<I', 1) + struct.pack('<II', len(a), len(b)) + a + b)
+            video.write_bytes(body + b'OCTRENC1' + b'\0' * 32 + struct.pack('<Q', len(body)))
+            self.assertTrue(archive_patch.encrypted(video))
+            self.assertEqual(oc.mod_reasons(d / 'game', None, fm, None, d / 'out'), ([], 1))
+            video.write_bytes(body)                                          # not the port's: a mod's video
+            self.assertTrue(oc.mod_reasons(d / 'game', None, fm, None, d / 'out')[0])
+
+    @unittest.skipUnless(os.name == 'nt', "Windows' extended paths")
+    def test_the_ports_own_files_in_a_deep_folder_are_not_mods(self):
+        """The out folder in one form of its path and the file map's sources in the other (19/12)"""
+        from mod_components import long_path, plain_path
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d).resolve()
+            menu = d / 'out/online-mode/vsc/ui/menu.igz'
+            menu.parent.mkdir(parents=True)
+            menu.write_bytes(b'the port menu')
+            (d / 'game').mkdir()
+            for source, out in ((plain_path, long_path), (long_path, plain_path), (plain_path, plain_path)):
+                a, b = b'vsc/ui/menu.igz', str(source(menu)).encode()
+                fm = d / 'files.map'
+                fm.write_bytes(b'BBFILE01' + struct.pack('<I', 1) + struct.pack('<II', len(a), len(b)) + a + b)
+                self.assertEqual(oc.mod_reasons(d / 'game', None, fm, None, out(d / 'out')), ([], 0))
+                self.assertEqual(oc.mod_sources(fm, None, out(d / 'out')), [])
+                self.assertTrue(oc.mod_reasons(d / 'game', None, fm, None, d / 'other')[1])
+
     def test_file_map_round_trip(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / 'map.bin'

@@ -17,6 +17,7 @@ launch (scripts/mod_packages.py); racer mods in other update archives are merged
 SPDX-License-Identifier: GPL-2.0-or-later
 """
 import os
+import re
 from pathlib import Path
 
 import components
@@ -64,6 +65,20 @@ def ids(data=None):
     return set(_ids.values())
 
 
+def drop_older(path, log=print):
+    """Deletes the downloads of this edition's other versions, beside the one in use (each is 400 MB)"""
+    edition = re.fullmatch(r'(octr-content-[a-z]+-)[0-9.]+\.zip', path.name)
+    if not edition:
+        return
+    for old in path.parent.glob(edition[1] + '*.zip'):
+        if old.name != path.name and re.fullmatch(re.escape(edition[1]) + r'[0-9.]+\.zip', old.name):
+            try:
+                old.unlink()
+                log(f'Built-in content: {old.name} deleted (an older version)')
+            except OSError as error:
+                log(f'Built-in content: {old.name} stays for now ({error})')
+
+
 def active(env, data, title_id, log=print):
     """{id: package zip} of this launch. A package that cannot be downloaded whole stops the launch
     (components.MissingComponent): the game does not start without the port's content."""
@@ -78,4 +93,5 @@ def active(env, data, title_id, log=print):
     except (OSError, ValueError) as error:
         log(f'Built-in content: {error}')
         raise components.MissingComponent(name) from error
+    drop_older(path, log)
     return {_ids[name]: path}

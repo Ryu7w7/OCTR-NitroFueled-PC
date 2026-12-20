@@ -315,6 +315,8 @@ legacy `patches/` folder is still read. See the
 - Multiple versions of a stable mod ID appear once, using the newest validated version; older
   inputs remain available for rollback. Different content claiming the same selected version is
   reported as a conflict.
+- When two enabled mods change the same file, the one higher in the list is used for that file
+  (the arrows change the order) and the rest of the other mod still loads.
 - Mods do not need an engine-version or hash allowlist. Older manifests with those fields still
   load; the fields are no longer a launch gate. Engine features are negotiated automatically,
   while game executable hashes, resource checksums, XML signatures, conflicts and online

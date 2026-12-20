@@ -4,9 +4,14 @@ import atexit,json,os,shutil,sys,uuid,subprocess
 from functools import lru_cache
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from mod_components import copy_tree,save_json,save_digests,apply_shader,under
-from mod_library import scan,PREFIX
+from mod_library import scan,prune_packages,PREFIX
 from mod_session import launch_lock,adopt_mod_profile
 ACTIVE=None
+
+class PatchOverlap(ValueError):
+    """Two patches of the executable write the same bytes: `owners`, their keys"""
+    def __init__(self,first,second):
+        super().__init__('Overlapping executable patches: '+first+' / '+second);self.owners=(first,second)
 
 @lru_cache(maxsize=8)
 def engine_features(executable,digest):
@@ -40,7 +45,7 @@ def preflight(profile,config,selection,extra_dirs=(),title_id='CUSA13795',app_ve
             raise ValueError('Incomplete executable patch: '+key)
         for offset,data in writes:
             for old,raw,owner in claims:
-                if offset<old+len(raw) and old<offset+len(data):raise ValueError('Overlapping executable patches: '+owner+' / '+key)
+                if offset<old+len(raw) and old<offset+len(data):raise PatchOverlap(owner,key)
             claims.append((offset,data,key))
     print('OCTR mods:',len(claims),'verified non-overlapping executable writes',flush=True)
     return len(claims)
@@ -80,52 +85,148 @@ def finish(code):
 
 def prepare(port,data,environment,game,config,prepare_only=False,log=print):
     """The launch's mods. The port's own packages (scripts/tacho_cnk.py) are on by default: one that does not go with
-    the player's mods, patches or game files is left out, it never stops the launch."""
-    before=dict(environment)
-    # First without the optional ones (Crash Nitro Kart, loadouts): one of them that fails used to take the
-    # Grand Prix and the port's racers with it.
-    for own,left in ((True,"Crash Nitro Kart and the loadouts"),('content',"the port's own packages"),(False,'')):
-        try:return _prepare(port,data,environment,game,config,prepare_only,log,own)
-        except (OSError,ValueError,RuntimeError,LookupError) as error:
-            if not OWN_PACKAGES:raise
-            log('OCTR mods: '+left+' are left out of this launch ('+str(error)+')')
+    the player's mods, patches or game files is left out, it never stops the launch. Nor do two mods whose code
+    patches overlap: one of them is left out."""
+    before=dict(environment);left=set()
+    def restore():
         for key in [k for k in environment if k not in before]:del environment[key]
         environment.update(before)
+    # First without the optional ones (Crash Nitro Kart, loadouts): one of them that fails used to take the
+    # Grand Prix and the port's racers with it.
+    for own,gone in ((True,"Crash Nitro Kart and the loadouts"),('content',"the port's own packages"),(False,'')):
+        while True:
+            try:return _prepare(port,data,environment,game,config,prepare_only,log,own,left)
+            except PatchOverlap as error:
+                out=loser(error.owners)
+                if out is None or out in left:reason=error
+                else:
+                    left.add(out);restore()
+                    log('OCTR mods: '+out+' is left out of this launch: '+str(error));continue
+                if not OWN_PACKAGES:raise
+            except (OSError,ValueError,RuntimeError,LookupError) as error:
+                if not OWN_PACKAGES:raise
+                reason=error
+            log('OCTR mods: '+gone+' are left out of this launch ('+str(reason)+')');restore();break
 
-def settle(root,names,content,game,config,state,log):
-    """The names that can go together (mod_content.clashes). What cannot leaves out one mod, never the launch: the
-    port's content (everyone online has it) stays, then the player's mods, then the port's optional packages; of two
-    of the player's, the first by name."""
-    import mod_content as nx,mod_options,tacho_cnk
-    rank=lambda n:0 if n in content else 2 if n in OWN_PACKAGES else 1
-    names=sorted(names,key=lambda s:(s.casefold(),s))
-    while True:
-        try:settings=nx.launch_settings(root,names,config)
-        except ValueError:return names   # prepare() says which settings the mods disagree on
-        options=mod_options.load(state/'options.json')
-        moves=nx.update_moves(root,names,game,settings,options,content)
-        found=nx.clashes(root,names,game,settings,options,moves)
-        if not found:return names
-        _,first,second=found[0];out=second if rank(second)>=rank(first) else first
-        stays=first if out==second else second
-        files=sorted({k for k,a,b in found if {a,b}=={first,second}})
-        shown=', '.join(files[:3])+(', ...' if len(files)>3 else '')
-        if out==tacho_cnk.CNK_ID and options.get(out,{}).get('track-order'):
-            # only its track list is in the way of a track mod: the rest of it stays
-            mod_options.save(state/'options.json',out,nx.metadata(nx.package_folder(root,out)),dict(options[out],**{'track-order':False}))
-            log("OCTR mods: Crash Nitro Kart's track order is off in this launch: "+stays+' changes the same list ('+shown+')')
-            continue
+PATCH_OWNER='OCTR-Mod-Content.xml/'
+def loser(owners):
+    """Of two executable patches' keys, the package to leave out: the one lower in the list (RANKED, the last launch's
+    packages, the first wins; a patch of the port or of the player's list is above them all). None: no package."""
+    names=[key.removeprefix(PATCH_OWNER).split(': ')[0] if key.startswith(PATCH_OWNER) else None for key in owners]
+    ours=[n for n in names if n in RANKED]
+    return max(ours,key=RANKED.index) if ours else None
+RANKED=[]
+
+def in_order(names,content,prefer=()):
+    """The packages, the one that wins a file first: the port's content (everyone online has it), the player's mods in
+    the order the player gave them (Mods page; by name without one) and the port's optional packages"""
+    prefer=list(prefer);rank=lambda n:0 if n in content else 2 if n in OWN_PACKAGES else 1
+    return sorted(names,key=lambda n:(rank(n),prefer.index(n) if n in prefer else len(prefer),n.casefold(),n))
+
+def settle(root,names,content,game,config,state,log,prefer=()):
+    """What can go together, (names, fix, notes). Two mods that change the same file: the first in the list (in_order)
+    has it, and the other one loses that file only, not the rest of it. Whole archives are taken apart for it
+    (scripts/mod_merge.py). A mod that changes the executable is left out whole, as its code counts on all its files;
+    so is one that is left with nothing. A mod that needs another one goes over it. The port's packages are never
+    taken apart. fix: mod_content.placed. notes: [(mod, kind, other, files)], for the Mods page."""
+    import mod_content as nx,mod_options,tacho_cnk,mod_merge,mod_format as fmt
+    names=in_order(names,content,prefer);notes=[]
+    info={n:nx.metadata(nx.package_folder(root,n)) for n in names}
+    needs=lambda a,b:any(r['id']==b for r in info[a].get('requires',[]))
+    title=lambda n:info[n].get('name') or nx.zip_entries(root).get(n,{}).get('name') or n
+    def drop(out,kind,other,why,files=()):
         gone=[out]
         for n in names:   # and the mods that need it
-            if any(r['id'] in gone for r in nx.metadata(nx.package_folder(root,n)).get('requires',[])):gone.append(n)
-        names=[n for n in names if n not in gone]
-        why="it replaces the port's own content (" if stays in content else 'it changes the same files as '+stays+' ('
-        log('OCTR mods: '+out+' is left out of this launch: '+why+shown+')')
-        for n in gone[1:]:log('OCTR mods: '+n+' is left out of this launch: it needs '+out)
+            if any(needs(n,g) for g in gone) and n not in gone:gone.append(n)
+        log('OCTR mods: '+out+' is left out of this launch: '+why);notes.append((out,kind,other,list(files)))
+        for n in gone[1:]:
+            log('OCTR mods: '+n+' is left out of this launch: it needs '+out);notes.append((n,'needs',out,[]))
+        names[:]=[n for n in names if n not in gone]
+    # Mods that cannot be on at the same time, whatever their files: the lower one goes out.
+    for n in list(names):
+        if n not in names:continue
+        above=names[:names.index(n)]
+        other=next((o for o in above if o in info[n].get('conflicts',[]) or n in info[o].get('conflicts',[])),None)
+        if other:drop(n,'out',other,'its author or that of '+other+' says they do not go together');continue
+        try:nx.launch_settings(root,[n],config)
+        except ValueError:continue   # alone neither: prepare() says why
+        try:nx.launch_settings(root,above+[n],config)
+        except ValueError as error:drop(n,'out',above[-1],str(error))
+    settings=nx.launch_settings(root,names,config) if names else {}
+    options=mod_options.load(state/'options.json')
+    flat=lambda n:fmt.resolve(info[n],settings,options.get(n))[1] if 'schemaVersion' in info[n] else {}
+    for n in list(names):
+        if n not in names:continue
+        mine=flat(n)
+        for other in names[:names.index(n)]:
+            theirs=flat(other)
+            key=next((k for f in ('settings','environment') for k,v in mine.get(f,{}).items() if theirs.get(f,{}).get(k,v)!=v),None)
+            if key:drop(n,'out',other,other+' sets another value of '+key);break
+    store=state/'extensions/split';fix={'split':{},'skip':{}};whole=set()
+    def divide(n,target):
+        """Takes a mod's whole archive apart; False when it is not one, or it cannot be"""
+        if n in OWN_PACKAGES or '::' in target or (n,target) in whole or not target.startswith('archives/') or mod_merge.family(target):return False
+        whole.add((n,target))
+        item=next((i for i in nx.placed(root,n,settings,options,moves,fix) if i[0]==target),None)
+        if item is None:return False
+        op,folder=item[2],item[3]
+        if op is not None and op['kind']!='game_file':return False
+        try:done=mod_merge.split(game,target,nx.under(folder,op['payload'] if op else target),store,log) if op or (folder/target).is_file() else \
+            mod_merge.split(game,target,next(s for p,s in nx.mods.mod_files(folder) if p.as_posix().casefold()==target),store,log)
+        except (OSError,ValueError,IndexError,AssertionError,StopIteration) as error:
+            log('OCTR mods: '+target+' of '+n+' stays whole ('+str(error)+')');return False
+        if done is None:return False
+        fix['split'].setdefault(n,{})[target]=str(done);return True
+    while True:
+        moves=nx.update_moves(root,names,game,settings,options,content)
+        found=nx.clashes(root,names,game,settings,options,moves,fix)
+        if not found:break
+        _,first,second=found[0];pair=[k for k,a,b in found if {a,b}=={first,second}]
+        out=first if needs(second,first) else second
+        other=first if out==second else second
+        files=sorted(set(pair));shown=', '.join(files[:3])+(', ...' if len(files)>3 else '')
+        if out==tacho_cnk.CNK_ID and options.get(out,{}).get('track-order'):
+            # only its track list is in the way of a track mod: the rest of it stays
+            options[out]=dict(options[out],**{'track-order':False})
+            mod_options.save(state/'options.json',out,info[out],options[out])
+            log("OCTR mods: Crash Nitro Kart's track order is off in this launch: "+other+' changes the same list ('+shown+')')
+            continue
+        why="it replaces the port's own content (" if other in content else 'it changes the same files as '+other+' ('
+        mine=flat(out)
+        if needs(other,out) and (out in OWN_PACKAGES or mine.get('patches')):   # an add-on of a mod that must stay whole
+            out,other=other,out;mine=flat(out);why='it changes the same files as '+other+' ('
+        if out in OWN_PACKAGES or mine.get('patches') or any(op['kind'].startswith('shader_') for op in mine.get('operations',[])):
+            drop(out,'out',other,why+shown+')',files);continue
+        divided=False
+        for target in {k.split('::')[0] for k in pair}:
+            for n in (out,other):divided|=divide(n,target)
+        if divided:continue
+        taken=set(pair)
+        for target in pair:   # the whole outfit goes with the mod that has one of its archives
+            group=mod_merge.family(target)
+            if group:taken|={i[0] for i in nx.placed(root,out,settings,options,moves,fix) if mod_merge.family(i[0])==group}
+        fix['skip'][out]=sorted({*fix['skip'].get(out,()),*taken})
+        left=nx.placed(root,out,settings,options,moves,fix)
+        if not left:
+            fix['skip'].pop(out);fix['split'].pop(out,None);drop(out,'out',other,why+shown+')',files);continue
+        log('OCTR mods: '+other+' has priority over '+out+' in '+str(len(taken))+' file(s) ('+shown+'); the rest of '+out+' is used')
+        notes.append((out,'files',other,sorted(taken)))
+    fix={k:{n:v for n,v in d.items() if n in names} for k,d in fix.items()}
+    mod_merge.prune(store,[p for d in fix['split'].values() for p in d.values()])
+    return names,fix,[(out,kind,title(other),files) for out,kind,other,files in notes]
+
+def save_notes(state,notes):
+    """mod-state/conflicts.txt, a line per mod that lost something in the last launch (the launcher's Mods page):
+    mod, "files", "out" or "needs", the name of the other one, how many files, the first of them"""
+    clean=lambda s:' '.join(str(s).split())
+    text=''.join('\t'.join((out,kind,clean(other),str(len(files)),', '.join(files[:12])))+'\n' for out,kind,other,files in notes)
+    target=state/'conflicts.txt'
+    if not text:target.unlink(missing_ok=True);return
+    state.mkdir(parents=True,exist_ok=True);target.write_text(text,encoding='utf-8')
 
 OWN_PACKAGES=[]
 
-def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
+def _prepare(port,data,environment,game,config,prepare_only,log,own=True,without=()):
     global ACTIVE
     OWN_PACKAGES.clear()
     from patches import external_patches,external_selection,read_settings
@@ -190,7 +291,13 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
         # not see what this player sees).
         own_content=[n for n in content if n in names]
         if own_content:environment['BB_OWN_CONTENT']=','.join(own_content)  # racer_registry's base
-        if len(names)>1:names=settle(root,names,own_content,game,config,state,log)
+        overlapped=[(n,'out','',[]) for n in names if n in without]   # prepare(): their code patches
+        names=[n for n in names if n not in without];fix=None;notes=[]
+        names=[n for n in names if not any(r['id'] in without for r in nx.metadata(nx.package_folder(root,n)).get('requires',[]))]
+        if len(names)>1:
+            prefer=json.loads(selection.read_text(encoding='utf-8')).get('mod_order',[]) if selection.exists() else []
+            names,fix,notes=settle(root,names,own_content,game,config,state,log,prefer if isinstance(prefer,list) else [])
+        RANKED[:]=names;save_notes(state,overlapped+notes)
         # The performance report's mods (scripts/perf_report.py): BB_MODS_ENABLED=0 below only
         # keeps loose mods out, so the packages in use are named here.
         if names:environment['BB_MOD_PACKAGES_USED']=','.join(names)
@@ -204,14 +311,16 @@ def _prepare(port,data,environment,game,config,prepare_only,log,own=True):
         if catalog['entries'] or catalog['messages']:environment['BB_MODS_ENABLED']='0'  # own validated selection
         if not names:lock.__exit__(None,None,None);return Path(game),str(config)
         shutil.copy2(config,state/'bbport.ini')
-        prefs=state/'selection.json';save_json(prefs,{'disabled':[n for n in catalog['entries'] if n not in names]})
-        plan=nx.prepare(port,state,game,root,prefs,state/'bbport.ini',environment,log=log)
+        prefs=state/'selection.json';save_json(prefs,{'order':names,'disabled':[n for n in catalog['entries'] if n not in names]})
+        plan=nx.prepare(port,state,game,root,prefs,state/'bbport.ini',environment,log=log,fix=fix)
         save_digests()
         import struct
         file_count,=struct.unpack_from('<I',plan['file_map'].read_bytes(),8)
         if file_count and engine_features(nx.engine(port),plan['engine']).get('file_overlays')!=1:
             raise ValueError('This engine lacks native mod file redirection. Update the engine and launcher together; no game-copy fallback is permitted.')
         prune_sessions(state/'sessions')
+        # (in a try without the port's packages these would be taken for old ones)
+        if own is True:prune_packages(root,catalog,log)
         # A short name: the engine's shader cache and the settings' own files go deeper still, and with 32 letters
         # here a launcher in a folder of 160 lost all the port's content (Windows' 259 characters).
         session=state/'sessions'/uuid.uuid4().hex[:8];session.mkdir(parents=True)

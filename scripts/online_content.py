@@ -422,6 +422,13 @@ def read_file_map(path):
     return out
 
 
+def inside(path, folder):
+    """Whether a file is in a folder. A folder deep in the disk is written in Windows' extended form (\\\\?\\C:\\...) in some
+    places and in the usual one in others: the launcher's own menus passed for a mod's in one (19/12)."""
+    from mod_components import plain_path
+    return plain_path(Path(path).resolve()).is_relative_to(plain_path(Path(folder).resolve()))
+
+
 def own_package(path):
     """The folder of the port's own content package (scripts/builtin_content.py) a file of a launch comes from,
     None for any other: the launcher unpacks a package into mod-state/packages/<its SHA-256>/<id>/, and that
@@ -544,16 +551,15 @@ def mod_reasons(game_dir, view_dir, file_map, archive_plan, own_dir=None):
             else:
                 reasons.append(f'a mod changes the game folder file {relative}')
     # mod packages (scripts/mod_content.py): whole files redirected, entries replaced in archives
-    own = Path(own_dir).resolve() if own_dir else None
     for relative, source in (read_file_map(file_map) if file_map and Path(file_map).is_file() else []):
-        if own and Path(source).resolve().is_relative_to(own):
+        if own_dir and inside(source, own_dir):
             continue                            # made by the port itself
         if source in own_sources:
             continue                            # the port's own content, as released
         looked += 1
         if relative.lower().startswith('archives/') and relative.lower().endswith('.pak'):
             reasons += archive_reasons(source, game, f'mod archive {Path(relative).name}')
-        else:
+        elif not approved_track_file(relative, source):     # the official tracks' preview videos (a drive without links)
             reasons += [f'mod file {relative}: {r}' for r in entry_reasons(relative, Path(source).read_bytes(), game)]
     if archive_plan and Path(archive_plan).is_file():
         from mod_components import payload_bytes
@@ -611,9 +617,9 @@ def stamp(view, lists, sources=()):
 def mod_sources(file_map, archive_plan, own_dir):
     """The files of mods a launch uses where they are (mod_reasons): the file map's and the archive plan's, but not
     those the port makes in its out folder"""
-    own, found = Path(own_dir).resolve(), set()
+    found = set()
     for _relative, source in (read_file_map(file_map) if file_map and Path(file_map).is_file() else []):
-        if not Path(source).resolve().is_relative_to(own):
+        if not inside(source, own_dir):
             found.add(source)
     if archive_plan and Path(archive_plan).is_file():
         for record in json.loads(Path(archive_plan).read_text(encoding='utf-8')):
