@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -58,6 +59,7 @@ import track_content  # noqa: E402
 import speed_mode  # noqa: E402
 import tacho_cnk  # noqa: E402
 import item_rules  # noqa: E402
+import cup_stars  # noqa: E402
 import online_mode  # noqa: E402
 import perf_report  # noqa: E402
 import native_shaders  # noqa: E402
@@ -1411,6 +1413,12 @@ def launch(args, restarted=False):
                 builtins = {archive_patch.read(p)[1]: Path(p) for p in archives.split('|') if p} if archives else {}
                 composed = for_launch(game, out / 'mod-overlays', env['BB_MOD_ARCHIVE_PLAN'], builtins)
                 archives = '|'.join(str(p) for p in composed.values())
+            # Cup stars for Very Hard, Extreme and Nightmare (scripts/cup_stars.py, src/runtime_cup_stars.c):
+            # three hidden stars in the cup list's file, over the layout's and the mods' copy of it.
+            try:
+                archives = startup_call('cup_stars.with_stars', cup_stars.with_stars, game, out, archives or '', log=say)
+            except (OSError, ValueError, KeyError, IndexError, struct.error) as error:
+                say(f'Cup stars: {error}; the extra difficulties have none')
             # Item-box rules (scripts/item_rules.py): the server's, which setup_online saved, last:
             # over every systemData.igz copy the game loads, a mod's included.
             env.pop('BB_ITEM_RULES_ID', None)
