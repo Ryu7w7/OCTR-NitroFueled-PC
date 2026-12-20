@@ -41,5 +41,5 @@ std::uint32_t Snapshot(std::uint64_t address);
 
 /// One picture on screen: the VideoOut buffer at `address` (its `snapshot`, when taken), 0 the
 /// last one again. On the swap thread (VideoOutDriver::RunPresenter).
-void Present(std::uint64_t address, std::uint32_t snapshot = 0);
+void Present(std::uint64_t address, std::uint32_t snapshot = 0, std::uint64_t present_id = 0);
 } // namespace BbD3d11

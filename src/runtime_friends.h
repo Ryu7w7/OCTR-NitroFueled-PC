@@ -75,7 +75,20 @@ enum {
     /* about joining a room (runtime_party_room.h), name its host: refused as kicked from it, refused as closed
      * (no invitation), refused as full; and this player kicked by that host */
     RF_EVENT_ROOM_KICKED = 7, RF_EVENT_ROOM_CLOSED = 8, RF_EVENT_ROOM_FULL = 9, RF_EVENT_KICKED_OUT = 10,
+    RF_EVENT_DM = 11,
 };
+#define RF_DM_TEXT 641
+#define RF_DM_LINES 64
+typedef struct { char peer[RF_NAME], text[RF_DM_TEXT]; int mine, unread; long long at, id; } RfDmLine;
+typedef struct {
+    int count, unread, status, pending, result;
+    unsigned serial, completed;
+    char peer[RF_NAME];
+    RfDmLine lines[RF_DM_LINES];
+} RfDmView;
+void runtime_dm_view(RfDmView *out);
+void runtime_dm_read(const char *peer);
+int runtime_dm_send(const char *peer, const char *text);
 /* The next notice to show, 0 when none. */
 int runtime_friends_take_event(char name[RF_NAME]);
 /* A notice from elsewhere in the runtime (the RF_EVENT_ROOM_* ones): any thread. */

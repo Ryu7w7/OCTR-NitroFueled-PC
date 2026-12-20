@@ -163,6 +163,7 @@ int runtime_public_ranked_short(void);
 int runtime_public_ranked_min_players(void); /* players a Ranked room needs, as the server said (0 until then: unknown) */
 int runtime_public_ranked_clock(int64_t *since_ms, int *players); /* 1: the server's Ranked countdown clock is fresh; since_ms -1 = short of players */
 int runtime_online_mode_room_players(void);   /* players in the online room (the game's list) */
+int runtime_online_mode_ranked_exit_locked(void);  /* manual lobby Back only */
 int runtime_online_mode_ranked_waiting(void);  /* a Ranked room short of players: countdown held, "WAITING 2/3" shown */
 int runtime_private_match_active(void);
 int runtime_online_party_active(void);
@@ -181,6 +182,11 @@ int runtime_public_itemless_ranked_request_take(void);   /* Mode Select: the req
 void runtime_public_itemless_select(int enabled);
 void runtime_public_itemless_shown(int itemless);
 int runtime_ranked_active(void);
+uint64_t runtime_ranked_vote_seed(void);
+/* Borrowed on the lobby UI thread for a single frame only. */
+unsigned char *runtime_public_vote_lobby(uint64_t room, uint64_t seed);
+/* Display-only snapshot of retained Ranked seats. Never use for readiness or binding. */
+int runtime_public_vote_members(uint64_t *ids, uint64_t *host);
 int runtime_ranked_selected(void);
 /* -1 checking, 0 closed/unavailable, 1 open; fresh rechecks before entry. */
 int runtime_ranked_status(int fresh);
@@ -199,6 +205,13 @@ int runtime_ranked_session(uint64_t *room, int *mode);
  * last required lap as this game recorded it, 0 unknown; self: the local player; laps/stamps: the laps
  * this game recorded for them (the local player's own go to the server as its self-report). */
 void runtime_online_mode_racer_left(uint64_t pid);
+/* Game thread, outside matchmaking locks, after the live peer's kart ownership is verified. */
+int runtime_online_mode_racer_rejoined(uint64_t pid, void *racer);
+/* Ranked split exchange. Only the game thread handles native racer objects. */
+int runtime_public_lap_submit(uint64_t room, uint64_t seed, const int *ticks, int count);
+void runtime_online_lap_sync(uint64_t room, uint64_t seed, uint64_t pid, const int *ticks, int count);
+int runtime_online_hold_crossing(unsigned char *racer, int lap, int network_event);
+int runtime_elimination_confirm_remote(unsigned char *racer);
 int runtime_online_mode_departed_kart(void *entity);
 struct runtime_ranked_racer { char name[32]; int finished; int pos; int time; int self; int laps; int stamps[7]; int dc; };
 /* The finish order of the race just ended, 0 none (runtime_online_mode.c). */
@@ -261,6 +274,8 @@ void runtime_elimination_hud_lap(unsigned char *hud); /* 0xe63f20 (runtime_repla
 int runtime_elimination_blocks_item(void *controller); /* 0xf0b070 (runtime_replay.c): 1 = refuse */
 int runtime_profile_item_guard_start(unsigned char *image, size_t size); /* runtime_profile_guard.c */
 int runtime_save_inventory_start(unsigned char *image, size_t size); /* runtime_save_inventory.c */
+int runtime_ranked_speed_start(unsigned char *image, size_t size); /* runtime_ranked_speed.c */
+void runtime_ranked_speed_set(int on); /* leftover boost speed goes away: Ranked races only */
 int runtime_save_inventory_merge(void); /* the save's items take the server's in, not replaced by them */
 int runtime_hidden_object_trace_start(unsigned char *image, size_t size); /* runtime_hidden_object.c: season event log */
 void runtime_race_options_stop_boost(void *boost, void (ABI *stop)(void *));

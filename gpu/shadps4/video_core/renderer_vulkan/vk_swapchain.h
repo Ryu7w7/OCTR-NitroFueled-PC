@@ -33,7 +33,7 @@ public:
     bool AcquireNextImage();
 
     /// Presents the current image and move to the next one
-    bool Present();
+    bool Present(u64 present_id = 0);
 
     vk::SurfaceKHR GetSurface() const {
         return surface;
@@ -145,6 +145,10 @@ private:
     std::vector<vk::Image> images;
     std::vector<vk::ImageView> images_view;
     std::vector<vk::Semaphore> image_acquired;
+    /// SacredFire: the picture of each place of image_acquired has come (from bbport's swapchain, by
+    /// deadinside28): a semaphore is not handed to the driver again before.
+    std::vector<vk::Fence> acquire_fences;
+    std::vector<u8> acquire_pending;
     std::vector<vk::Semaphore> present_ready;
     u32 width = 0;
     u32 height = 0;

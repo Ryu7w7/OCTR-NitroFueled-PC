@@ -409,7 +409,25 @@ int runtime_elimination_holds_race(void *self) {
 
 static void ABI lap_started(void *self, unsigned char *racer, int lap) {
     if (self) rules = self;
+    /* The incoming lap message increments currentLap and appends its
+     * timestamp before this call. The local checkpoint path is distinct. */
+    const uintptr_t from = (uintptr_t)__builtin_return_address(0);
+    const int remote = game_image && (from == (uintptr_t)(game_image + 0xf9f545) ||
+                                    from == (uintptr_t)(game_image + 0xf9f535));
+    if (runtime_online_hold_crossing(racer, lap, remote)) return;
     native_lap_started(self, racer, lap);
+}
+
+/* Resolve the current world's rules on the game thread. A held finish must
+ * never capture a pointer into a previous world, or restart a finished race. */
+int runtime_elimination_confirm_remote(unsigned char *racer) {
+    if (!game_image || !native_reached_finish || !racer || racer[0x8c] || racer[0xb0] ||
+        elimination_race() || !runtime_replay_race_active()) return 0;
+    void *world=rr_world(), *meta=ptr(game_image,0x2ae2bd0);
+    unsigned char *active=world && meta ? rr_find_component(world,meta) : NULL;
+    if (!active || active[0x25]) return 0;
+    native_reached_finish(active,racer);
+    return 1;
 }
 
 static void new_race(void);

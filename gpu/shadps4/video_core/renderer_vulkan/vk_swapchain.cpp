@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <limits>
+#include "bbport_low_latency.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -18,6 +19,12 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
     .format = vk::Format::eA2B10G10R10UnormPack32,
     .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
 };
+
+namespace {
+u64 Handle(vk::SwapchainKHR swapchain) {
+    return reinterpret_cast<u64>(static_cast<VkSwapchainKHR>(swapchain));
+}
+} // namespace
 
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
@@ -80,7 +87,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    const vk::SwapchainLatencyCreateInfoNV latency_info{.latencyModeEnable = true};
     const vk::SwapchainCreateInfoKHR swapchain_info = {
+        .pNext = instance.HasLowLatency() ? &latency_info : nullptr,
         .surface = surface,
         .minImageCount = image_count,
         .imageFormat = format.format,
@@ -101,6 +110,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
     if (old_swapchain) { // retired by the new one, made or not
+        BbLatency::SwapchainDestroying(Handle(old_swapchain));
         instance.GetDevice().destroySwapchainKHR(old_swapchain);
     }
     if (swapchain_result != vk::Result::eSuccess) {
@@ -109,6 +119,7 @@ void Swapchain::Create(u32 width_, u32 height_) {
     }
     swapchain = chain;
     failures = 0;
+    BbLatency::SwapchainCreated(Handle(swapchain));
 
     SetupImages();
     RefreshSemaphores();
@@ -168,8 +179,24 @@ bool Swapchain::AcquireNextImage() {
     // SacredFire: not without end. A compositor that takes no pictures from a hidden window would
     // stop the game here.
     static constexpr u64 AcquireTimeout = 1'000'000'000;
-    const vk::Result result = instance.GetDevice().acquireNextImageKHR(
-        swapchain, AcquireTimeout, image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    const vk::Device device = instance.GetDevice();
+    const vk::Fence fence = acquire_fences[frame_index];
+    if (acquire_pending[frame_index]) {
+        vk::Result waited = device.waitForFences(fence, true, AcquireTimeout);
+        if (waited == vk::Result::eSuccess) {
+            waited = device.resetFences(fence);
+        }
+        if (waited != vk::Result::eSuccess) {
+            Failed("waiting for a picture", waited);
+            return false;
+        }
+        acquire_pending[frame_index] = 0;
+    }
+    const vk::Result result = device.acquireNextImageKHR(
+        swapchain, AcquireTimeout, image_acquired[frame_index], fence, &image_index);
+    if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
+        acquire_pending[frame_index] = 1;
+    }
 
     switch (result) {
     case vk::Result::eSuccess:
@@ -184,8 +211,10 @@ bool Swapchain::AcquireNextImage() {
     }
 }
 
-bool Swapchain::Present() {
+bool Swapchain::Present(u64 present_id) {
+    const vk::PresentIdKHR id_info{.swapchainCount = 1, .pPresentIds = &present_id};
     const vk::PresentInfoKHR present_info = {
+        .pNext = present_id && instance.HasLowLatency() ? &id_info : nullptr,
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
         .swapchainCount = 1,
@@ -339,6 +368,7 @@ void Swapchain::Destroy() {
     images_view.clear();
 
     if (swapchain) {
+        BbLatency::SwapchainDestroying(Handle(swapchain));
         device.destroySwapchainKHR(swapchain);
     }
 
@@ -348,8 +378,13 @@ void Swapchain::Destroy() {
     for (const auto& sem : present_ready) {
         device.destroySemaphore(sem);
     }
+    for (const auto& fence : acquire_fences) {
+        device.destroyFence(fence);
+    }
 
     image_acquired.clear();
+    acquire_fences.clear();
+    acquire_pending.clear();
     present_ready.clear();
 }
 
@@ -369,6 +404,14 @@ void Swapchain::RefreshSemaphores() {
                    "Failed to create image acquired semaphore: {}",
                    vk::to_string(semaphore_result));
         semaphore = sem;
+    }
+    acquire_fences.resize(acquire_slots);
+    acquire_pending.assign(acquire_slots, 0);
+    for (vk::Fence& fence : acquire_fences) {
+        auto [fence_result, made] = device.createFence({});
+        ASSERT_MSG(fence_result == vk::Result::eSuccess, "Failed to create acquire fence: {}",
+                   vk::to_string(fence_result));
+        fence = made;
     }
     for (vk::Semaphore& semaphore : present_ready) {
         auto [semaphore_result, sem] = device.createSemaphore({});

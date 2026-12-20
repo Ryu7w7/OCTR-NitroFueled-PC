@@ -15,6 +15,10 @@ static void ABI rejoin_players_mock(void *manager) {
     }
 }
 void runtime_online_mode_racer_left(uint64_t pid) { (void)pid; }
+int runtime_online_mode_racer_rejoined(uint64_t pid,void *racer) { (void)pid; (void)racer; return 0; }
+void runtime_online_lap_sync(uint64_t room,uint64_t seed,uint64_t pid,const int *ticks,int count) {
+    (void)room; (void)seed; (void)pid; (void)ticks; (void)count;
+}
 #undef runtime_party_server_matchmaking_leave
 #include "../src/runtime_text.c"
 #include <assert.h>
@@ -29,6 +33,7 @@ void runtime_online_mode_show_placeable(void *placeable, int shown) { (void)plac
 int runtime_room_mode_following(void) { return party_guest; }
 static int frozen_race;
 int runtime_room_mode_race_frozen(void) { return frozen_race; }
+int runtime_online_mode_ranked_exit_locked(void) { return 0; }
 int runtime_online_mode_race_running(void) { return frozen_race; }
 void runtime_ranked_queue_tick(void) {}
 int runtime_ranked_queue_state(void) { return 0; }

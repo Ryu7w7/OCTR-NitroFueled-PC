@@ -138,7 +138,7 @@ def ensure_shaders(root,state,game,user,plan,environment,status,prepare_only=Fal
     # Linux: BB_PREBUILT keeps run.sh on the package's engine (else it would build one); the
     # screen and controller choices let it be played on a Steam Deck in game mode.
     # BB_PROGRESS_DIR: the agreement accepted here goes to the player's own save.
-    kept=('BB_LANGUAGE','BB_ONLINE_NAME','BB_USER_NAME','BB_PROGRESS_DIR')+(() if os.name=='nt' else ('BB_PREBUILT','BB_FULLSCREEN','BB_DISPLAY','BB_GAMEPAD'))
+    kept=('BB_LANGUAGE','BB_MENU_LANGUAGE','OCTR_ORIGINAL_LC_ALL','BB_ONLINE_NAME','BB_USER_NAME','BB_PROGRESS_DIR')+(() if os.name=='nt' else ('BB_PREBUILT','BB_FULLSCREEN','BB_DISPLAY','BB_GAMEPAD'))
     for key in kept:
         if key in environment:env[key]=environment[key]
     env.update(BB_MOD_PACKAGES_SKIP='1',BB_GAME_DIR=str(baseline['game']),BB_USER_DIR=str(setup_user),BB_DATA_DIR=str(data),

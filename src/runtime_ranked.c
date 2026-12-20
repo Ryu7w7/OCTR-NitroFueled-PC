@@ -42,9 +42,11 @@
 #include <windows.h>
 #endif
 
-/* The server waits for every racer's report (or RYUNET_RANKED_WINDOW_S, 12 s) before it scores the race:
- * 8 posts 3 s apart outlast that window. */
+/* Keep the total post budget bounded even if the server immediately returns
+ * every pending request. The normal pending schedule spans 13.9 s, longer
+ * than the default 12 s consensus window. */
 #define RANKED_RETRIES 8
+#define RANKED_FINISH_POLLS 3   /* Inside the same eight posts, after scoring. */
 #define RANKED_TIER_MEMBERS 16
 #ifndef RANKED_RETRY_MS            /* the test runs the sender with 0 */
 #define RANKED_RETRY_MS 3000
@@ -615,11 +617,12 @@ void runtime_ranked_race_end(void) {
         out->track[i] = (char)(isalnum((unsigned char)level[i]) ? tolower((unsigned char)level[i]) : '_');
     out->track[sizeof out->track - 1] = 0;
 
+    /* Once launched the sender may already have freed out. */
+    fprintf(stderr, "Ranked: starting sender (room %llu mode %d track %s, up to %d posts)\n",
+            (unsigned long long)room, mode, out->track, RANKED_RETRIES);
     pthread_t thread;
     if (pthread_create(&thread, NULL, ranked_sender, out) == 0) {
         pthread_detach(thread);
-        fprintf(stderr, "Ranked: report handed to its sender (room %llu mode %d track %s, up to %d posts)\n",
-                (unsigned long long)room, mode, out->track, RANKED_RETRIES);
         return;
     }
     fprintf(stderr, "Ranked: sender thread failed to start (%d)\n", errno);
@@ -681,6 +684,42 @@ static int result_string(const char *reply, const char *key, char *value, size_t
     return *p == '"';
 }
 
+/* Bounded display metadata from the response to this race's immutable
+ * report. No values here are ever submitted as independent observations. */
+static int finish_number(const char **cursor, uint64_t limit, uint64_t *value) {
+    const char *p = *cursor;
+    if (*p < '1' || *p > '9') return 0;
+    uint64_t n = 0;
+    do {
+        unsigned d = (unsigned)(*p++ - '0');
+        if (n > (limit - d) / 10) return 0;
+        n = n * 10 + d;
+    } while (*p >= '0' && *p <= '9');
+    *cursor = p;
+    *value = n;
+    return 1;
+}
+
+static int read_display_finishes(const char *reply, struct runtime_ranked_result *result) {
+    char text[259];
+    result->finish_count = 0;
+    if (!result_string(reply, "finish_ticks", text, sizeof text) || strncmp(text, "v1;", 3)) return 0;
+    const char *p = text + 3;
+    int count = 0;
+    for (;;) {
+        uint64_t pid, ticks;
+        if (count >= 8 || !finish_number(&p, UINT64_MAX, &pid) || *p++ != '=' ||
+            !finish_number(&p, INT_MAX, &ticks)) return 0;
+        for (int i = 0; i < count; ++i) if (result->finishes[i].pid == pid) return 0;
+        result->finishes[count].pid = pid;
+        result->finishes[count++].ticks = (int)ticks;
+        if (!*p) break;
+        if (*p++ != ';') return 0;
+    }
+    result->finish_count = count;
+    return count;
+}
+
 void runtime_ranked_race_begin(void) {
     pthread_mutex_lock(&lock);
     ++result_generation;
@@ -691,13 +730,28 @@ void runtime_ranked_race_begin(void) {
 int runtime_ranked_result_copy(struct runtime_ranked_result *out) {
     uint64_t room = 0;
     int mode = 0;
+    memset(out, 0, sizeof *out);
     if (!runtime_ranked_session(&room, &mode)) return 0;
     pthread_mutex_lock(&lock);
-    *out = race_result;
+    if (race_result.room == room && race_result.mode == mode && race_result.generation == result_generation)
+        *out = race_result;
     if (!out->ready) out->mode = mode;
     const int ready = out->ready && out->room == room && out->mode == mode;
     pthread_mutex_unlock(&lock);
     return ready;
+}
+
+/* A pending answer can carry corroborated finish times before the score.
+ * Get back to the server's held request promptly, so it can wake us as
+ * soon as the score lands. Unreachable servers keep the slower backoff. */
+static int ranked_retry_delay_ms(int tries, int pending, int finish_polls) {
+    if (finish_polls) return 1000;
+    if (pending) {
+        if (tries == 1) return 300;
+        if (tries == 2) return 600;
+        if (tries == 3) return 1000;
+    }
+    return 3000;
 }
 
 /* The sender: owns the outbox, posts it with its retry budget, reads the
@@ -713,10 +767,12 @@ void *ranked_sender(void *arg) {
     }
     snprintf(target, sizeof target, "/ryunet/ranked-result?name=%s", me);
 
-    for (int tries = 1; tries <= RANKED_RETRIES; ++tries) {
+    /* Serialize once. A retry must never submit new observations derived from
+     * display metadata or the next race. */
+    char body[2048];
+    {
         /* v2 (docs/RANKED_ENDRACE_DESYNC_FIX.md): every racer's finish stamp as this game saw it, and the
          * local player's own result ("self"), which no other game can drop. An older server reads the order. */
-        char body[2048];
         size_t used = (size_t)snprintf(body, sizeof body,
             "{\"v\":2,\"room\":%llu,\"mode\":%d,\"track\":\"%s\",\"order\":[",
             (unsigned long long)out->room, out->mode, out->track);
@@ -738,18 +794,36 @@ void *ranked_sender(void *arg) {
                 used += (size_t)snprintf(body + used, sizeof body - used, "%s%d", i ? "," : "", self->stamps[i]);
             if (used < sizeof body) used += (size_t)snprintf(body + used, sizeof body - used, "]}");
         }
-        if (used < sizeof body) snprintf(body + used, sizeof body - used, "}");
-        if (tries == 1) fprintf(stderr, "[Ranked TX] %s\n", body);
-
+        if (used >= sizeof body - 1) {
+            free(out);
+            return NULL;
+        }
+        body[used] = '}';
+        body[used + 1] = 0;
+    }
+    fprintf(stderr, "[Ranked TX] %s\n", body);
+    const uint64_t report_start = monotonic_ms();
+    const size_t body_size = strlen(body);
+    int finish_polls = 0;
+    for (int tries = 1; tries <= RANKED_RETRIES; ++tries) {
+        if (tries > 1) {
+            pthread_mutex_lock(&lock);
+            const int current = out->generation == result_generation;
+            pthread_mutex_unlock(&lock);
+            if (!current) break;
+        }
         char *reply = NULL;
         size_t reply_size = 0;
-        const int status = runtime_ryunet_transfer("POST", target, body, strlen(body), &reply, &reply_size, 16384);
+        const int status = runtime_ryunet_transfer("POST", target, body, body_size, &reply, &reply_size, 16384);
         fprintf(stderr, "Ranked: POST -> %d %.160s\n", status, reply ? reply : "(no reply)");
         char state[16] = "", tier[40] = "", previous[40] = "";
         struct runtime_ranked_result result = {.room = out->room,
             .generation = out->generation, .mode = out->mode};
-        int resolved = status == 200 && reply &&
-            result_string(reply, "status", state, sizeof state) && !strcmp(state, "resolved") &&
+        int response_mode = out->mode;
+        const int known_status = status == 200 && reply && result_string(reply, "status", state, sizeof state) &&
+            (!runtime_json_field(reply, "mode") ||
+             (result_integer(reply, "mode", &response_mode) && response_mode == out->mode));
+        int resolved = known_status && !strcmp(state, "resolved") &&
             result_integer(reply, "delta", &result.delta);
         if (resolved) {
             if (runtime_json_field(reply, "ranked"))
@@ -759,9 +833,6 @@ void *ranked_sender(void *arg) {
                 resolved = resolved && result_boolean(reply, "ranked_before", &result.ranked_before);
             if (runtime_json_field(reply, "delta_applied"))
                 resolved = resolved && result_integer(reply, "delta_applied", &result.delta);
-            int response_mode = out->mode;
-            if (runtime_json_field(reply, "mode"))
-                resolved = resolved && result_integer(reply, "mode", &response_mode) && response_mode == out->mode;
             result_integer(reply, "placements", &result.placements);
             if (result.ranked) {
                 resolved = resolved && result_integer(reply, "mmr", &result.mmr) && result.mmr >= 0 &&
@@ -776,28 +847,55 @@ void *ranked_sender(void *arg) {
                 resolved = resolved && result.tier_before > 0;
             }
         }
-        if (resolved) {
-            result.ready = 1;
+        const int terminal = resolved || (known_status && !strcmp(state, "void"));
+        const int valid = terminal || (known_status && !strcmp(state, "pending"));
+        int more = 0;
+        const int late = terminal && result_boolean(reply, "finish_pending", &more) && more;
+        if (valid) {
+            read_display_finishes(reply, &result);
+            result.ready = resolved;
             pthread_mutex_lock(&lock);
-            if (out->generation == result_generation) {
-                race_result = result;
+            const int current = out->generation == result_generation;
+            const int changed = current && result.finish_count != race_result.finish_count;
+            const int first_score = current && resolved && !race_result.ready;
+            if (current) {
+                /* A late conflicting witness can revoke even the last stamp.
+                 * Replace the complete evidence set, never a resolved score. */
+                if (race_result.ready) {
+                    race_result.finish_count = result.finish_count;
+                    memcpy(race_result.finishes, result.finishes, sizeof result.finishes);
+                } else race_result = result;
             }
             pthread_mutex_unlock(&lock);
+            if (first_score)
+                fprintf(stderr, "Ranked score: room %llu applied %+d MMR after %llu ms (%d posts)\n",
+                        (unsigned long long)out->room, result.delta,
+                        (unsigned long long)(monotonic_ms() - report_start), tries);
+            if (changed)
+                fprintf(stderr, "Ranked results: room %llu corroborated %d finish time(s) for display (%s)\n",
+                        (unsigned long long)out->room, result.finish_count, state);
+            if (!current) { free(reply); break; }
         }
         free(reply);
-        if (resolved) break;
+        if (terminal && !late) break;
         if (status != 0 && status != 200) {
             fprintf(stderr, "Ranked: the server answered %d — not retrying\n", status);
-            break;                       /* refused or void: an answer, not a reason to retry */
+            break;
         }
         if (tries < RANKED_RETRIES) {
+            /* A migrated round may be scored before all reports arrive.
+             * Only the server can open this window. A timeout or stale
+             * pending response cannot reset its budget. */
+            if ((late || finish_polls) && ++finish_polls > RANKED_FINISH_POLLS) break;
+            const int target_ms = ranked_retry_delay_ms(tries, valid && !terminal, finish_polls);
+            const int delay_ms = target_ms < RANKED_RETRY_MS ? target_ms : RANKED_RETRY_MS;
             /* nanosleep takes a DURATION: the realtime clock's timestamp would
              * sleep for forty-nine years (the original worker did exactly that). */
             struct timespec wait = {
-                .tv_sec = RANKED_RETRY_MS / 1000,
-                .tv_nsec = (RANKED_RETRY_MS % 1000) * 1000000L,
+                .tv_sec = delay_ms / 1000,
+                .tv_nsec = (delay_ms % 1000) * 1000000L,
             };
-            nanosleep(&wait, NULL);      /* the host has not reported yet */
+            nanosleep(&wait, NULL);
         }
     }
     free(out);

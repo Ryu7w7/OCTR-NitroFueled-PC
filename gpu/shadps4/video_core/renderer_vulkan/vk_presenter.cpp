@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_low_latency.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
@@ -234,6 +235,8 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     fsr_pass.Create(device, instance.GetAllocator(), num_images);
     pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
     BbOverlay::Init(instance, swapchain.GetSurfaceFormat().format, num_images);
+    BbLatency::InitVulkan(instance);
+    draw_scheduler.renders_frames = true;
 
 }
 
@@ -659,7 +662,7 @@ Frame* Presenter::PrepareNativeFrame(const Libraries::VideoOut::BufferAttributeG
     BbStats::frame_number.fetch_add(1, std::memory_order_relaxed);
     frame->ready_semaphore = scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = scheduler.CurrentTick();
-    SubmitInfo info{};
+    SubmitInfo info{.present_id = BbLatency::PreparingFrame()};
     scheduler.Flush(info);
     return frame;
 }
@@ -936,6 +939,8 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     info.AddWait(frame->ready_semaphore, frame->ready_tick);
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
+    const u64 present_id = is_reusing_frame ? 0 : frame->present_id;
+    info.present_id = present_id;
     scheduler.Flush(info);
     present_stats.submit_ns.fetch_add(NsSince(section), std::memory_order_relaxed);
 
@@ -943,7 +948,9 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
     {
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
         section = std::chrono::steady_clock::now();
-        const bool presented = swapchain.Present();
+        BbLatency::PresentStart(present_id);
+        const bool presented = swapchain.Present(present_id);
+        BbLatency::PresentEnd(present_id);
         present_stats.present_ns.fetch_add(NsSince(section), std::memory_order_relaxed);
         if (!presented && window.GetWidth() != 0 && window.GetHeight() != 0) {
             swapchain.Recreate(window.GetWidth(), window.GetHeight());
@@ -1003,6 +1010,7 @@ Frame* Presenter::GetRenderFrame() {
         RecreateFrame(frame, expected_frame_width, expected_frame_height);
     }
 
+    frame->present_id = 0; // the flip that shows it says which one it is
     return frame;
 }
 

@@ -92,6 +92,7 @@ __attribute__((weak)) void bbgpu_notify(const char *, const char *, const char *
 static uint64_t last_departure_room, last_departure_version, last_departure_pid;
 static uint64_t room_alive_after;
 static uint64_t left_room_pending; /* Survives lobby teardown until the actual leave. */
+static volatile int room_left_reported; /* reset on join, dedups the two leave hooks */
 static uint64_t race_host_room, race_host_pid, pending_host_room, host_attempt_until, host_retry_after;
 static uint64_t prepromoted_room;
 static int local_race_quitting;
@@ -109,7 +110,8 @@ static uint64_t (ABI *native_peer_leave_original)(void *);
 static unsigned char *party_trace_image;
 static void (ABI *native_join_match_host)(void *, uint64_t, const char *, const char *);
 static unsigned char *race_join_state_call;
-static void *race_join_old_connection;
+static void *race_join_old_connection, *race_join_old_peer;
+static int race_join_drained;
 static uint64_t race_join_room, race_join_until, race_lobby_host_pid;
 /* A guest joining the promoted host during a race (updated): the lobby, its host and document, to ask again.
  * The game gives a join about 5 s; a guest that reaches the new host only through the server's tunnel needs
@@ -119,7 +121,8 @@ static uint64_t race_join_room, race_join_until, race_lobby_host_pid;
 static void *race_join_self;
 static char *race_join_host, *race_join_doc;
 static uint64_t race_join_retry_at;
-static int race_join_blocked, race_join_attempts;
+static int race_join_blocked, race_join_attempts, race_join_wait_idle;
+static uint64_t race_join_serial;
 /* text up to n bytes (or its end), its own copy */
 static char *copy_text(const char *s, unsigned n) {
     if (!s) return NULL;
@@ -132,10 +135,46 @@ static uint64_t race_handoff_departed_pid;
 static int handoff_host_lost;   /* the race connection is held after a host loss; the next bind is a handoff */
 static uint64_t handoff_sync_until;
 static int handoff_sync_role;
+/* Old-connection drop notifications can trail the new connection's add. */
+static uint64_t handoff_verify_until, handoff_verify_next;
+/* Guest-to-guest proof after migration. Under mode_lock. The HTTP worker
+ * only hands off PIDs. It never touches the native race or its connection. */
+static struct GuestBinding {
+    uint64_t room, host, serial, until;
+    void *connection;
+    uint64_t peers[8], received;
+    int count;
+} guest_binding;
+static uint64_t guest_binding_serial;
+/* Ranked crossings outlive a change of host, but never a different ballot.
+ * mode_lock protects both directions. No native objects cross to the HTTP thread. */
+struct LapRace {
+    uint64_t room, seed, host, generation;
+    int limit;
+};
+struct LapRow {
+    uint64_t pid;
+    int ticks[5], count;
+};
+static struct LapRace local_lap_race;
+static struct LapRow local_laps;
+static struct LapBatch {
+    struct LapRace race;
+    uint64_t sent;
+    struct LapRow rows[8];
+    int count;
+} pending_laps;
+/* The race held during a host loss and since when (HO.give_up_ms); handoff_given_up until the next race. */
+static void *handoff_held_race;
+static uint64_t handoff_held_since;
+static int handoff_given_up;
+
 static int confirmed_itemless, confirmed_ranked;
 static uint64_t request_nonce, registration_nonce, confirmed_room;
 static unsigned char *room_owner;
 static uint64_t matchmaking_room;
+/* Only the search that actually admitted this guest can be reused. */
+static uint64_t lobby_join_search;
 static unsigned char *matchmaking_owner;
 static int matchmaking_search, matchmaking_created;
 static int waiting_for_opponent, awaiting_public_peer, prepare_requeue_host;
@@ -150,6 +189,87 @@ static struct PendingLobbyCreate {
     unsigned host_len, backend_len;
     char docs[];
 } *pending_lobby_create, *pending_lobby_join;
+
+/* A same-room CreateLobby can reach a guest while its old peer connection is
+ * still live. Keep the authenticated room documents, never a native object
+ * from the previous transport. All fields are guarded by mode_lock. */
+static struct LobbyPromotion {
+    struct PendingLobbyCreate *create;
+    uint64_t room, host, until, retry_at, limit;
+    int detached, registered;
+} lobby_promotion;
+static uint64_t promoted_room, promoted_guard_until;
+/* Only set by a confirmed Ranked vote recovery document. Cleared by the
+ * release roster, a new room or a real exit. Access under mode_lock. */
+static uint64_t vote_recovery_room;
+static uint64_t vote_guard_until;
+static uint64_t vote_back_until, vote_listener_hint, vote_listener_until;
+/* The gameplay socket and the authenticated matchmaking seat are independent.
+ * A native close can precede the replacement listener notice by a round trip.
+ * Only a live heartbeat for this ballot can extend a transfer past 35s. */
+enum { VOTE_TRANSFER_MAX_MS=300000, VOTE_RENEW_MS=35000 };
+static uint64_t vote_transport_until, vote_paused_at, vote_paused_host;
+static int vote_restore_screen;
+static uint64_t vote_restore_after;
+static int vote_locked_pick; /* 1..3, zero until native selection is final */
+static int vote_recovered, vote_raced;
+static int64_t vote_elapsed=-1;
+static uint64_t vote_epoch;
+/* Slot is a UI hint. A late entrant may have drawn a different third
+ * choice, so also carry the original host's committed internal track ID. */
+static struct VoteResult { char name[256]; int mode; } vote_result, vote_observed;
+static int vote_observed_pick;
+static struct VoteChoice { uint64_t pid; int slot; } vote_local, vote_choices[8];
+static uint64_t vote_member_ids[8];
+static void forget_ballot_locked(void) {
+    ++vote_epoch;
+    vote_listener_hint=vote_listener_until=vote_back_until=0;
+    vote_transport_until=vote_paused_at=vote_paused_host=vote_restore_after=0;
+    vote_restore_screen=0;
+    vote_locked_pick=vote_recovered=vote_raced=0;
+    vote_elapsed=-1;
+    vote_result=vote_observed=(struct VoteResult){0};
+    vote_observed_pick=0;
+    vote_local=(struct VoteChoice){0};
+    memset(vote_choices,0,sizeof vote_choices);
+    memset(vote_member_ids,0,sizeof vote_member_ids);
+}
+static void clear_lobby_promotion_locked(void) {
+    free(lobby_promotion.create);
+    lobby_promotion=(struct LobbyPromotion){0};
+    promoted_room=promoted_guard_until=0;
+}
+
+/* A surviving guest already owns the matchmaking lobby. Only its peer
+ * connection needs replacing. Never reuse the in-race retry or binding state. */
+static struct LobbyGuest {
+    void *owner, *previous, *previous_peer;
+    uint64_t room, host, version, until, retry_at, idle_retry_at;
+    int attempts, fallback, drained, detached, registered;
+    int prepare_attempts;
+    uint64_t prepare_retry_at, limit;
+    int recovering, bound, awaiting_roster, awaiting_election;
+    uint64_t roster_deadline;
+    uint64_t stable_until, back_until, retry_screen_at;
+    int menu_returned, held_leave;
+    struct PendingLobbyCreate *ready;
+} lobby_guest;
+static int guest_holding_locked(uint64_t room);
+static int guest_recovery_locked(uint64_t room) {
+    return room && confirmed_ranked && confirmed_room==room && lobby_guest.recovering &&
+        lobby_guest.room==room && guest_holding_locked(room);
+}
+static int step_lobby_guest(uint64_t now);
+static int step_lobby_promotion(uint64_t now);
+static void restore_vote_screen(void);
+static int transfer_locked(uint64_t room,uint64_t now);
+static int outstanding_transfer_locked(uint64_t room,uint64_t now);
+static int held_members_locked(uint64_t room,uint64_t now,uint64_t *ids,uint64_t *host);
+
+static void clear_lobby_guest_locked(void) {
+    free(lobby_guest.ready);
+    lobby_guest=(struct LobbyGuest){0};
+}
 
 int runtime_public_waiting_for_opponent(void) {
     int count = __atomic_load_n(&waiting_for_opponent, __ATOMIC_ACQUIRE);
@@ -192,7 +312,9 @@ static void return_to_party_menu(void);
  * screen still notifies the remaining player. Cleared only on a real reset. */
 static int match_found;
 static void send_confirmed_departure(uint64_t departing_room);
-static void notify_room_left(void); /* defined with the native hooks below */
+static void notify_room_left_via(const char *via);
+static void notify_room_left(void);
+int runtime_public_vote_guest_hold(void);
 
 typedef void *(ABI *Search)(void **, void *, const char *, unsigned, void *);
 typedef void *(ABI *Register)(void **, void *, const char *, unsigned);
@@ -280,14 +402,43 @@ int runtime_public_itemless_available(void) {
     return 0;
 }
 
+/* mode_lock held. The guarded native call and its saved join data have the same lifetime. */
+static void clear_race_join_locked(void) {
+    if (race_join_room && race_join_state_call)
+        memcpy(race_join_state_call,"\xe8\x85\xe8\xff\xff",5);
+    race_join_room = race_join_until = race_join_retry_at = 0;
+    race_join_attempts = race_join_blocked = race_join_wait_idle = 0;
+    race_join_old_connection = race_join_old_peer = race_join_self = NULL;
+    race_join_drained=0;
+    free(race_join_host);
+    free(race_join_doc);
+    race_join_host = race_join_doc = NULL;
+}
+
 static void reset_locked(void) {
+    vote_recovery_room=0;
+    forget_ballot_locked();
+    clear_lobby_promotion_locked();
+    clear_race_join_locked();
+    handoff_held_race = NULL;
+    handoff_held_since = 0;
+    handoff_given_up = 0;
+    __atomic_store_n(&race_lobby_host_pid,0,__ATOMIC_RELEASE);
+    host_retry_after = 0;
+    clear_lobby_guest_locked();
+    lobby_join_search=0;
     __atomic_add_fetch(&session_generation, 1, __ATOMIC_SEQ_CST);
     pending_host_room = 0;
     host_attempt_until = 0;
     race_handoff_departed_pid = 0;
-    handoff_host_lost = 0;
+    __atomic_store_n(&handoff_host_lost,0,__ATOMIC_RELEASE);
     handoff_sync_until = 0;
     handoff_sync_role = 0;
+    handoff_verify_until=handoff_verify_next=0;
+    guest_binding=(struct GuestBinding){0};
+    local_lap_race=(struct LapRace){0};
+    local_laps=(struct LapRow){0};
+    pending_laps=(struct LapBatch){0};
     prepare_requeue_host = 0;
     free(pending_lobby_create);
     pending_lobby_create = NULL;
@@ -312,10 +463,6 @@ static void reset_locked(void) {
     search_timeout_pending = 0;
     party_return_check = 0;
     ++search_poll_serial;
-    if (race_join_room && race_join_state_call) {
-        memcpy(race_join_state_call,"\xe8\x85\xe8\xff\xff",5);
-        race_join_room=0;
-    }
 }
 void runtime_public_itemless_reset(void) {
     pthread_mutex_lock(&mode_lock);
@@ -452,11 +599,14 @@ void runtime_public_itemless_ranked_return(void) {
 }
 /* Use the party notification sent by native Quit with Party, without reloading the host. */
 void runtime_public_itemless_menu_return(void) {
+    /* Not all platform menu returns pass through the selector or the
+     * focus graph. A retiring guest can arrive here directly as well. */
+    if (!__atomic_load_n(&queue_return_pending,__ATOMIC_ACQUIRE) && runtime_public_vote_guest_hold()) return;
     if (__atomic_exchange_n(&menu_party_returned,1,__ATOMIC_SEQ_CST)) return;
     __atomic_store_n(&local_race_quitting,1,__ATOMIC_RELEASE);
     const int queue_return = __atomic_exchange_n(&queue_return_pending,0,__ATOMIC_SEQ_CST);
     const int received_return = __atomic_exchange_n(&party_return_received,0,__ATOMIC_SEQ_CST);
-    notify_room_left(); /* native Quit path: server must know now, not on conn close */
+    notify_room_left_via("menu");
     runtime_public_itemless_reset();
     if (runtime_room_mode_following()) runtime_public_itemless_party_ready();
     const int private_room = runtime_private_match_active() || runtime_online_mode_in_private();
@@ -555,7 +705,9 @@ int runtime_public_itemless_lobby_mode(void) {
     pthread_mutex_lock(&mode_lock);
     uint64_t native_room = 0;
     if (room_owner) memcpy(&native_room, room_owner + 0x958, 8);
-    int mode = confirmed_room && native_room == confirmed_room ? confirmed_itemless : selected;
+    int mode = confirmed_room && (native_room == confirmed_room ||
+        (!native_room && (guest_recovery_locked(confirmed_room) ||
+                          transfer_locked(confirmed_room,check_clock())))) ? confirmed_itemless : selected;
     pthread_mutex_unlock(&mode_lock);
     return !!mode;
 }
@@ -564,9 +716,207 @@ int runtime_ranked_active(void) {
     pthread_mutex_lock(&mode_lock);
     uint64_t native_room = 0;
     if (room_owner) memcpy(&native_room, room_owner + 0x958, 8);
-    const int active = confirmed_ranked && confirmed_room && native_room == confirmed_room;
+    const int active = confirmed_ranked && confirmed_room && (native_room == confirmed_room ||
+        (!native_room && (guest_recovery_locked(confirmed_room) ||
+                          transfer_locked(confirmed_room,check_clock()))));
     pthread_mutex_unlock(&mode_lock);
     return active;
+}
+
+/* Only read a ballot from an accepted Ranked document. Native create/join/update
+ * runs after accept_entry, including for a guest promoted in the same lobby. */
+static uint64_t vote_room, vote_seed;
+static uint64_t vote_number(const char *p,uint64_t invalid) {
+    if (!p || *p < '0' || *p > '9' || (*p=='0' && isdigit((unsigned char)p[1]))) return invalid;
+    uint64_t seed = 0;
+    do {
+        const unsigned digit = (unsigned)(*p++ - '0');
+        if (seed > (UINT64_MAX - digit) / 10) return invalid;
+        seed = seed * 10 + digit;
+    } while (*p >= '0' && *p <= '9');
+    while (isspace((unsigned char)*p)) ++p;
+    return *p==',' || *p=='}' ? seed : invalid;
+}
+/* The server returns only the signed votes of seated players. Reject the
+ * entire field on any error. Never apply a partial list or mix two draws. */
+static void receive_ballot_locked(const char *choices,const char *elapsed) {
+    const uint64_t ms=vote_number(elapsed,UINT64_MAX);
+    if (ms<=60000) {
+        /* Keep the final five seconds for native roster and grid setup. */
+        vote_elapsed=ms>55000 ? 55000 : (int64_t)ms;
+        vote_recovered=1;
+    }
+    if (!choices || *choices++!='"') return;
+    struct VoteChoice rows[8]={0};
+    for (int n=0;n<8;n++) {
+        uint64_t pid=0;
+        if (*choices<'1' || *choices>'9') return;
+        do {
+            unsigned d=(unsigned)(*choices++-'0');
+            if (pid>(UINT64_MAX-d)/10) return;
+            pid=pid*10+d;
+        } while (*choices>='0' && *choices<='9');
+        for (int j=0;j<n;j++) if (rows[j].pid==pid) return;
+        if (*choices++!='=' || *choices<'0' || *choices>'3') return;
+        rows[n]=(struct VoteChoice){pid,*choices++-'0'};
+        if (*choices=='"') {
+            memcpy(vote_choices,rows,sizeof rows);
+            return;
+        }
+        if (*choices++!=';') return;
+    }
+}
+static int same_ballot_locked(uint64_t seed) {
+    return seed && seed==vote_seed && confirmed_ranked && vote_room &&
+        vote_room==matchmaking_room && vote_room==confirmed_room && !matchmaking_search;
+}
+/* Native identifiers are shared by both locales. They are never user-facing
+ * names or file paths, and are safe to send unescaped in a signed query. */
+static int valid_vote_id(const char *s,size_t len) {
+    if (!s || !len || len>=256 || s[0]=='/' || s[len-1]=='/') return 0;
+    for (size_t i=0;i<len;i++) {
+        unsigned char c=s[i];
+        if (c=='/' && i && s[i-1]=='/') return 0;
+        if (!(c>='a' && c<='z') && !(c>='A' && c<='Z') &&
+            !(c>='0' && c<='9') && c!='_' && c!='-' && c!='/') return 0;
+    }
+    return 1;
+}
+static void receive_result_locked(const char *field,const char *type) {
+    if (vote_result.name[0] || !field || *field!='"') return;
+    const uint64_t mode=vote_number(type,UINT64_MAX);
+    const char *end=strchr(++field,'"');
+    if (!end || mode!=1 || !valid_vote_id(field,(size_t)(end-field))) return;
+    memcpy(vote_result.name,field,(size_t)(end-field));
+    vote_result.mode=(int)mode;
+    fprintf(stderr,"Ranked result: room %" PRIu64 " confirmed %s mode=%d\n",
+            vote_room,vote_result.name,vote_result.mode);
+}
+int runtime_public_vote_result(uint64_t seed,const char *observed_name,int observed_mode,
+                               char name[256],int *mode) {
+    int ok=0;
+    pthread_mutex_lock(&mode_lock);
+    if (same_ballot_locked(seed) && !room_left_reported && left_room_pending==vote_room) {
+        /* Save a guest's actual native winner as well. A new host can
+         * inherit the room between selection and the old host's next poll.
+         * Only the elected host can ever submit it to the server. */
+        if ((matchmaking_created || (vote_locked_pick && !vote_recovered)) &&
+            observed_name && !vote_observed.name[0] &&
+            !vote_result.name[0] && observed_mode==1) {
+            size_t n=strnlen(observed_name,256);
+            if (valid_vote_id(observed_name,n)) {
+                memcpy(vote_observed.name,observed_name,n+1);
+                vote_observed.mode=observed_mode;
+                vote_observed_pick=vote_locked_pick;
+            }
+        }
+        if (vote_result.name[0] && name && mode) {
+            memcpy(name,vote_result.name,sizeof vote_result.name);
+            *mode=vote_result.mode;
+            ok=1;
+        }
+    }
+    pthread_mutex_unlock(&mode_lock);
+    return ok;
+}
+int runtime_public_ranked_vote(uint64_t seed,uint64_t pid,int observed) {
+    int choice=-1;
+    pthread_mutex_lock(&mode_lock);
+    if (pid && same_ballot_locked(seed)) {
+        if (!vote_locked_pick && observed>=0 && observed<=3)
+            vote_local=(struct VoteChoice){pid,observed};
+        if (vote_recovered) {
+            if (vote_local.pid==pid) choice=vote_local.slot;
+            else for (int i=0;i<8;i++) if (vote_choices[i].pid==pid) choice=vote_choices[i].slot;
+        }
+    }
+    pthread_mutex_unlock(&mode_lock);
+    return choice;
+}
+int64_t runtime_public_vote_elapsed(uint64_t seed) {
+    pthread_mutex_lock(&mode_lock);
+    const int64_t ms=same_ballot_locked(seed) ? vote_elapsed : -1;
+    pthread_mutex_unlock(&mode_lock);
+    return ms;
+}
+/* Only the accepted backend's top-level players map names the seats that
+ * survived a transfer. Neither an old vehicle slot nor a new peer is proof
+ * of membership. Decode the whole map before publishing any rows. */
+static void receive_vote_members_locked(const char *p) {
+    uint64_t ids[8]={0};
+    memset(vote_member_ids,0,sizeof vote_member_ids);
+    if (!p || *p++!='{') return;
+    for (int n=0;n<8;n++) {
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p++!='"' || *p<'1' || *p>'9') return;
+        uint64_t id=0;
+        do {
+            const unsigned d=(unsigned)(*p++-'0');
+            if (id>(UINT64_MAX-d)/10) return;
+            id=id*10+d;
+        } while (*p>='0' && *p<='9');
+        if (*p++!='"') return;
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p++!=':') return;
+        while (isspace((unsigned char)*p)) ++p;
+        if (strncmp(p,"\"expected\"",10)) return;
+        p+=10;
+        int j=n;
+        while (j>0 && ids[j-1]>id) {ids[j]=ids[j-1];--j;}
+        if (j>0 && ids[j-1]==id) return;
+        ids[j]=id;
+        while (isspace((unsigned char)*p)) ++p;
+        if (*p=='}') {
+            ++p;
+            while (isspace((unsigned char)*p)) ++p;
+            if (*p==',' || *p=='}') memcpy(vote_member_ids,ids,sizeof ids);
+            return;
+        }
+        if (*p++!=',') return;
+    }
+}
+
+static void runtime_ranked_vote_accept(uint64_t room, const char *doc, int ranked) {
+    const char *p = ranked && room ? runtime_json_field(doc, "octr_vote_seed") : NULL;
+    const uint64_t seed=vote_number(p,0);
+    if (!seed || room!=vote_room || seed!=vote_seed) forget_ballot_locked();
+    vote_room = seed ? room : 0;
+    vote_seed = seed;
+    if (!seed) return;
+    if (vote_recovery_room==room) vote_recovered=1;
+    receive_vote_members_locked(runtime_json_field(doc,"players"));
+    receive_ballot_locked(runtime_json_field(doc,"octr_vote_choices"),
+                          runtime_json_field(doc,"octr_vote_elapsed_ms"));
+    const uint64_t pick=vote_number(runtime_json_field(doc,"octr_locked_pick"),0);
+    if (pick>=1 && pick<=3) {
+        vote_locked_pick=(int)pick;
+        vote_recovered=1;
+        receive_result_locked(runtime_json_field(doc,"octr_vote_map"),runtime_json_field(doc,"octr_vote_mode"));
+    }
+}
+
+/* Copy only the winning slot of the authenticated shared draw. Never
+ * transport engine strings, a provisional leader or a Random vote. */
+int runtime_public_locked_pick(uint64_t seed,int observed) {
+    pthread_mutex_lock(&mode_lock);
+    int result=0;
+    if (seed && confirmed_ranked && vote_seed==seed && vote_room &&
+        vote_room==matchmaking_room && vote_room==confirmed_room) {
+        if (!vote_locked_pick && observed>=1 && observed<=3) {
+            vote_locked_pick=observed;
+            fprintf(stderr,"Ranked vote: room %" PRIu64 " selected track slot %d\n",vote_room,observed);
+        }
+        if (vote_recovered) result=vote_locked_pick;
+    }
+    pthread_mutex_unlock(&mode_lock);
+    return result;
+}
+
+uint64_t runtime_ranked_vote_seed(void) {
+    pthread_mutex_lock(&mode_lock);
+    const uint64_t seed = confirmed_ranked && vote_room == confirmed_room && vote_room == matchmaking_room ? vote_seed : 0;
+    pthread_mutex_unlock(&mode_lock);
+    return seed;
 }
 
 /* Room id whose room-short POST was already sent (0 none). */
@@ -595,12 +945,14 @@ int runtime_public_match_active(void) {
     pthread_mutex_lock(&mode_lock);
     uint64_t room = 0;
     if (matchmaking_owner) memcpy(&room, matchmaking_owner + 0x958, 8);
-    const int active = matchmaking_search || (matchmaking_room && room == matchmaking_room);
+    const int active = matchmaking_search || (matchmaking_room &&
+        (room == matchmaking_room || lobby_promotion.room == matchmaking_room ||
+         (!room && (guest_recovery_locked(matchmaking_room) ||
+                    transfer_locked(matchmaking_room,check_clock())))));
     pthread_mutex_unlock(&mode_lock);
     return active;
 }
-/* The game's found-room screen shows a BACK (O/B) legend. Hide its icon+text while a room is
- * found so nobody quits mid-matchmaking; still in queue the legend stays. */
+/* Room membership is independent of the UI timer and the Back legend. */
 int runtime_public_found_room(void) {
     pthread_mutex_lock(&mode_lock);
     const int found = matchmaking_room != 0;
@@ -998,6 +1350,46 @@ static int ranked_clock_players;
 static int64_t ranked_clock_offset, ranked_clock_ready_at;
 static uint64_t ranked_clock_rtt, ranked_clock_rtt_at;
 static int ranked_clock_synced;
+static uint64_t grid_sample_seed;
+/* The display clock can coast through HTTP delays. Starting a race cannot.
+ * Read the last measured server time, not the extrapolation used for UI. */
+int runtime_public_grid_ready(uint64_t seed,int humans,int minimum) {
+    pthread_mutex_lock(&mode_lock);
+    pthread_mutex_lock(&ranked_clock_lock);
+    const uint64_t now=check_clock();
+    const int ok=same_ballot_locked(seed) && grid_sample_seed==seed &&
+        ranked_clock_room==vote_room && ranked_clock_at && now>=ranked_clock_at &&
+        now-ranked_clock_at<=3500 && ranked_clock_ready>=60000 &&
+        minimum>0 && humans>=minimum && humans<=8 && ranked_clock_players==humans &&
+        !outstanding_transfer_locked(vote_room,now) &&
+        !room_left_reported && !queue_abort_pending && !local_race_quitting;
+    pthread_mutex_unlock(&ranked_clock_lock);
+    pthread_mutex_unlock(&mode_lock);
+    return ok;
+}
+
+/* During transfer the local player list can still contain the old host,
+ * or only our own kart. Only use the current admission's seated count.
+ * A document opening a transfer also invalidates the old clock sample. */
+int runtime_public_vote_players(void) {
+    int count=0;
+    pthread_mutex_lock(&mode_lock);
+    const uint64_t room=matchmaking_room;
+    if (room && confirmed_room==room && confirmed_ranked && left_room_pending==room &&
+        !room_left_reported && !queue_abort_pending && !local_race_quitting &&
+        (vote_recovery_room==room || guest_recovery_locked(room) || transfer_locked(room,check_clock()))) {
+        if (vote_recovery_room==room)
+            count=__atomic_load_n(&waiting_for_opponent,__ATOMIC_ACQUIRE);
+        pthread_mutex_lock(&ranked_clock_lock);
+        if (ranked_clock_room==room && ranked_clock_at && check_clock()-ranked_clock_at<3000 &&
+            ranked_clock_players>=1 && ranked_clock_players<=8)
+            count=ranked_clock_players;
+        pthread_mutex_unlock(&ranked_clock_lock);
+        if (!count) count=held_members_locked(room,check_clock(),NULL,NULL);
+    }
+    pthread_mutex_unlock(&mode_lock);
+    return count>=1 && count<=8 ? count : 0;
+}
 
 int runtime_public_ranked_clock(int64_t *since_ms, int *players) {
     pthread_mutex_lock(&mode_lock);
@@ -1027,17 +1419,311 @@ int runtime_public_ranked_clock(int64_t *since_ms, int *players) {
     return fresh;
 }
 static void resume_room_search(uint64_t room);
+static int binding_current_locked(uint64_t room,uint64_t now) {
+    return room && room==matchmaking_room && room==confirmed_room && confirmed_ranked &&
+        room==guest_binding.room && guest_binding.host && guest_binding.connection &&
+        room==__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE) &&
+        guest_binding.host==__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE) &&
+        !local_race_quitting && !__atomic_load_n(&handoff_host_lost,__ATOMIC_ACQUIRE) && now<guest_binding.until;
+}
+
+static int parse_bound_peers(const char *p,uint64_t ids[8]) {
+    if (!p || strncmp(p,"\"v1;",4)) return 0;
+    int n=0;
+    p+=4;
+    for (;;) {
+        if (n>=8 || *p<'1' || *p>'9') return 0;
+        uint64_t pid=0;
+        do {
+            unsigned digit=(unsigned)(*p++-'0');
+            if (pid>(UINT64_MAX-digit)/10) return 0;
+            pid=pid*10+digit;
+        } while (*p>='0' && *p<='9');
+        for (int i=0;i<n;++i) if (ids[i]==pid) return 0;
+        ids[n++]=pid;
+        if (*p=='"') return n;
+        if (*p++!=';') return 0;
+    }
+}
+
+static void receive_bound_peers_locked(uint64_t room,uint64_t serial,uint64_t host,
+                                       uint64_t sent,uint64_t now,const char *body) {
+    if (!serial || serial!=guest_binding.serial || host!=guest_binding.host ||
+        !binding_current_locked(room,now) || now<sent || now-sent>2500) return;
+    const char *alive=runtime_json_field(body,"alive"), *ranked=runtime_json_field(body,"ranked");
+    guest_binding.count=alive && !strncmp(alive,"true",4) && ranked && !strncmp(ranked,"true",4)
+        ? parse_bound_peers(runtime_json_field(body,"bound_peers"),guest_binding.peers) : 0;
+    guest_binding.received=now;
+}
+
+static struct LapRace lap_race_locked(uint64_t room) {
+    if (!room || room!=matchmaking_room || room!=confirmed_room || room!=vote_room ||
+        !confirmed_ranked || !vote_seed || matchmaking_search || room==requeued_room ||
+        room!=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE) ||
+        room==__atomic_load_n(&room_alive_gone,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&room_left_reported,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&queue_abort_pending,__ATOMIC_ACQUIRE)) return (struct LapRace){0};
+    return (struct LapRace){room,vote_seed,__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE),
+                            session_generation,confirmed_itemless ? 3 : 5};
+}
+
+static int same_lap_race(struct LapRace a,struct LapRace b) {
+    return a.room && a.room==b.room && a.seed==b.seed && a.generation==b.generation && a.limit==b.limit;
+}
+
+/* Called only by the original local driver's checkpoint recorder. Preserve
+ * the longest verified prefix even while that driver has lost the host. */
+int runtime_public_lap_submit(uint64_t room,uint64_t seed,const int *ticks,int count) {
+    if (!room || !seed || !ticks || count<1 || count>5) return 0;
+    for (int i=0;i<count;++i) if (ticks[i]<1 || (i && ticks[i]<=ticks[i-1])) return 0;
+    pthread_mutex_lock(&mode_lock);
+    const struct LapRace race=lap_race_locked(room);
+    if (race.seed==seed && count<=race.limit &&
+        (!same_lap_race(race,local_lap_race) || (count>local_laps.count &&
+          !memcmp(ticks,local_laps.ticks,(size_t)local_laps.count*sizeof *ticks)))) {
+        local_lap_race=race;
+        memcpy(local_laps.ticks,ticks,(size_t)count*sizeof *ticks);
+        local_laps.count=count;
+    }
+    const int queued=race.seed==seed && same_lap_race(race,local_lap_race) &&
+        count==local_laps.count && !memcmp(ticks,local_laps.ticks,(size_t)count*sizeof *ticks);
+    pthread_mutex_unlock(&mode_lock);
+    return queued;
+}
+
+/* Append before runtime_ryunet_request signs the complete target. No local
+ * stamps yet is still a poll for peers, without erasing a previous sample. */
+static struct LapRace append_laps_locked(uint64_t room,char *target,size_t cap) {
+    const struct LapRace race=lap_race_locked(room);
+    if (!race.host || !__atomic_load_n(&had_public_race,__ATOMIC_ACQUIRE)) return (struct LapRace){0};
+    const int count=same_lap_race(race,local_lap_race) ? local_laps.count : 0;
+    char query[112];
+    int used=snprintf(query,sizeof query,"&lap_seed=%" PRIu64 "&lap_ticks=%d",race.seed,
+                      count ? local_laps.ticks[0] : 0);
+    for (int i=1;i<count;++i) {
+        if (used<=0 || (size_t)used>=sizeof query) return (struct LapRace){0};
+        used+=snprintf(query+used,sizeof query-(size_t)used,",%d",local_laps.ticks[i]);
+    }
+    const size_t offset=strlen(target);
+    if (used<=0 || (size_t)used>=sizeof query || offset>=cap || (size_t)used>=cap-offset)
+        return (struct LapRace){0};
+    memcpy(target+offset,query,(size_t)used+1);
+    return race;
+}
+
+static int lap_decimal(const char **cursor,uint64_t *out) {
+    const char *p=*cursor;
+    if (!p || *p<'1' || *p>'9') return 0;
+    uint64_t n=0;
+    do {
+        const unsigned d=(unsigned)(*p++-'0');
+        if (n>(UINT64_MAX-d)/10) return 0;
+        n=n*10+d;
+    } while (*p>='0' && *p<='9');
+    *cursor=p;
+    *out=n;
+    return 1;
+}
+
+static const char *lap_skip_space(const char *p) {
+    return p+strspn(p," \t\r\n");
+}
+
+/* room-alive is a flat object of booleans, integers and unescaped ASCII
+ * strings. Reject a truncated or malformed envelope, including trailing
+ * data. runtime_json_field separately rejects duplicate fields we consume. */
+static int lap_envelope(const char *p) {
+    if (!p || *p!='{') return 0;
+    do {
+        p=lap_skip_space(p+1);
+        if (*p!='"') return 0;
+        ++p;
+        while ((*p>='a' && *p<='z') || *p=='_') ++p;
+        if (*p!='"') return 0;
+        p=lap_skip_space(p+1);
+        if (*p!=':') return 0;
+        p=lap_skip_space(p+1);
+        if (*p=='"') {
+            ++p;
+            while (*p>=' ' && *p<='~' && *p!='"' && *p!='\\') ++p;
+            if (*p!='"') return 0;
+            ++p;
+        } else if (!strncmp(p,"true",4)) p+=4;
+        else if (!strncmp(p,"false",5)) p+=5;
+        else {
+            uint64_t value;
+            if (*p=='-') ++p;
+            if (*p=='0') ++p;
+            else if (!lap_decimal(&p,&value)) return 0;
+        }
+        p=lap_skip_space(p);
+    } while (*p==',');
+    return *p=='}' && !*lap_skip_space(p+1);
+}
+
+/* Validate every row before publishing any. */
+static int parse_lap_batch(const char *body,struct LapBatch *batch) {
+    const char *p=runtime_json_field(body,"lap_sync");
+    if (!p || strncmp(p,"\"v1;",4) || !lap_envelope(body)) return 0;
+    const char *alive=runtime_json_field(body,"alive"), *ranked=runtime_json_field(body,"ranked");
+    const char *host=runtime_json_field(body,"host_pid");
+    uint64_t id,seed;
+    if (!alive || strncmp(alive,"true",4) || !ranked || strncmp(ranked,"true",4) ||
+        !lap_decimal(&host,&id) || id!=batch->race.host) return 0;
+    p+=4;
+    if (!lap_decimal(&p,&seed) || seed!=batch->race.seed) return 0;
+    while (*p==';') {
+        ++p;
+        if (batch->count>=8 || !lap_decimal(&p,&id) || *p!='=') return 0;
+        for (int i=0;i<batch->count;++i) if (batch->rows[i].pid==id) return 0;
+        struct LapRow *row=&batch->rows[batch->count++];
+        row->pid=id;
+        do {
+            ++p;
+            uint64_t tick;
+            if (row->count>=batch->race.limit || !lap_decimal(&p,&tick) || tick>INT32_MAX ||
+                (row->count && tick<=(uint64_t)row->ticks[row->count-1])) return 0;
+            row->ticks[row->count++]=(int)tick;
+        } while (*p==',');
+    }
+    return batch->count && *p=='"';
+}
+
+static int lap_reply_current_locked(struct LapRace race,uint64_t from,uint64_t now) {
+    const struct LapRace current=lap_race_locked(race.room);
+    return same_lap_race(race,current) && race.host && race.host==current.host &&
+        __atomic_load_n(&had_public_race,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&handoff_host_lost,__ATOMIC_ACQUIRE) && now>=from && now-from<=2500;
+}
+
+static void receive_laps_locked(struct LapRace race,uint64_t sent,uint64_t now,const char *body) {
+    if (!race.room || !lap_reply_current_locked(race,sent,now)) return;
+    struct LapBatch batch={.race=race,.sent=sent};
+    if (parse_lap_batch(body,&batch)) pending_laps=batch;
+}
+
+/* On the game thread only. The callback may itself consult matchmaking. */
+static void dispatch_laps(uint64_t now) {
+    pthread_mutex_lock(&mode_lock);
+    const struct LapBatch batch=pending_laps;
+    pending_laps.count=0;
+    pthread_mutex_unlock(&mode_lock);
+    if (!batch.count || !runtime_replay_race_active()) return;
+    for (int i=0;i<batch.count;++i) {
+        pthread_mutex_lock(&mode_lock);
+        const int live=lap_reply_current_locked(batch.race,batch.sent,now);
+        pthread_mutex_unlock(&mode_lock);
+        if (!live) break;
+        const struct LapRow *r=&batch.rows[i];
+        runtime_online_lap_sync(batch.race.room,batch.race.seed,r->pid,r->ticks,r->count);
+    }
+}
+
+/* Only report a live guest transport after the native session and the
+ * roster both identify the successor. The HTTP worker never reads game
+ * memory. Voting, like race binding, uses the signed room heartbeat. */
+static void append_ballot_locked(uint64_t room,char *target,size_t capacity) {
+    if (room!=vote_room || !same_ballot_locked(vote_seed) || room_left_reported ||
+        left_room_pending!=room || queue_abort_pending || local_race_quitting) return;
+    size_t used=strlen(target);
+    if (vote_local.pid || (matchmaking_created && vote_locked_pick)) {
+        snprintf(target+used,capacity-used,"&vote_seed=%" PRIu64,vote_seed);
+        if (vote_local.pid) {
+            used=strlen(target);
+            snprintf(target+used,capacity-used,"&vote_choice=%d",vote_local.slot);
+        }
+        if (matchmaking_created && vote_locked_pick) {
+            used=strlen(target);
+            snprintf(target+used,capacity-used,"&vote_locked=%d",vote_locked_pick-1);
+            if (vote_observed.name[0] && !vote_result.name[0] &&
+                (!vote_observed_pick || vote_observed_pick==vote_locked_pick)) {
+                used=strlen(target);
+                snprintf(target+used,capacity-used,"&vote_map=%s&vote_mode=%d",
+                         vote_observed.name,vote_observed.mode);
+            }
+        }
+    }
+    if (!matchmaking_created && lobby_guest.room==room && lobby_guest.recovering &&
+        lobby_guest.host==__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE)) {
+        used=strlen(target);
+        if (lobby_guest.awaiting_election) {
+            if (vote_listener_hint && check_clock()<vote_listener_until)
+                snprintf(target+used,capacity-used,"&need_listener=%" PRIu64,vote_listener_hint);
+        } else if (!lobby_guest.ready || (!lobby_guest.bound && lobby_guest.attempts &&
+            (lobby_guest.drained || lobby_guest.detached || check_clock()>=lobby_guest.idle_retry_at)))
+            snprintf(target+used,capacity-used,"&need_listener=%" PRIu64,lobby_guest.host);
+        else if (lobby_guest.bound && !lobby_guest.detached)
+            snprintf(target+used,capacity-used,"&bound_host=%" PRIu64,lobby_guest.host);
+    } else if (!matchmaking_created && !lobby_guest.room && vote_listener_hint &&
+               check_clock()<vote_listener_until && check_clock()>=vote_back_until) {
+        used=strlen(target);
+        snprintf(target+used,capacity-used,"&need_listener=%" PRIu64,vote_listener_hint);
+    }
+}
+/* A signed heartbeat can request re-delivery of the lobby notice. It
+ * cannot change the host, admit anyone or supply native join data. */
+static void observe_paused_host_locked(uint64_t room,uint64_t epoch,uint64_t pid,
+                                       const char *body,uint64_t now) {
+    const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+    if (!pid || !previous || !room || epoch!=vote_epoch ||
+        !same_ballot_locked(vote_seed) || vote_room!=room ||
+        matchmaking_search || entry_private || queue_abort_pending || local_race_quitting ||
+        left_room_pending!=room || room_left_reported || room_alive_gone==room ||
+        party_return_received || now<vote_back_until || vote_raced) return;
+    const char *alive=runtime_json_field(body,"alive");
+    const char *ready=runtime_json_field(body,"ready_ms");
+    if (!alive || strncmp(alive,"true",4) || !ready || strncmp(ready,"-1",2) ||
+        (ready[2]!=',' && ready[2]!='}') ||
+        vote_number(runtime_json_field(body,"vote_seed"),0)!=vote_seed ||
+        vote_number(runtime_json_field(body,"vote_elapsed_ms"),UINT64_MAX)>60000) return;
+    if (pid==previous) {
+        if (vote_recovery_room==room) {
+            vote_paused_at=now;
+            vote_paused_host=pid;
+        }
+        return;
+    }
+    if (!lobby_join_search || !native_join || matchmaking_created ||
+        ((!matchmaking_owner || lobby_guest.room) && !lobby_guest.awaiting_election) ||
+        (vote_listener_hint==pid && now<vote_listener_until)) return;
+    vote_listener_hint=pid;
+    vote_listener_until=now+9000;
+    fprintf(stderr,"Ranked guest recovery: room %" PRIu64 " requesting missed listener pid=%" PRIu64 "\n",room,pid);
+}
 static void *room_alive_worker(void *arg) {
     const uint64_t room = (uint64_t)(uintptr_t)arg;
     const char *me = runtime_np_get_online_name();
-    char target[512], body[256];
+    char target[768], body[2048]; /* room, winner, 8 bound peers and 8 x (PID + 5 splits) */
+    struct LapRace lap_request={0};
     if (me && *me) {
         /* host_lost=1 while this game holds the race after losing its host: a host whose internet died
          * keeps its TCP to the server for minutes, so the guests' word is what lets the server promote
          * the next one (server ctr_foundroom.go hostLostByGuests). */
         snprintf(target, sizeof target, "/ryunet/room-alive?name=%s&room=%llu&race=%d%s", me, (unsigned long long)room,
                  room_alive_racing,room_alive_racing && __atomic_load_n(&handoff_host_lost,__ATOMIC_ACQUIRE) ? "&host_lost=1" : "");
+        uint64_t serial=0,epoch=0,sampled_seed=0;
         const uint64_t sent = check_clock();
+        if (room_alive_racing) {
+            pthread_mutex_lock(&mode_lock);
+            /* A rematch can rotate the ballot without changing rooms.
+             * Keep had_public_race for results but scope the lobby guard
+             * to the draw that actually reached gameplay. */
+            if (room==vote_room && same_ballot_locked(vote_seed)) vote_raced=1;
+            if (binding_current_locked(room,sent)) {
+                serial=guest_binding.serial;
+                const size_t used=strlen(target);
+                snprintf(target+used,sizeof target-used,"&bound_host=%" PRIu64,guest_binding.host);
+            }
+            lap_request=append_laps_locked(room,target,sizeof target);
+            pthread_mutex_unlock(&mode_lock);
+        } else {
+            pthread_mutex_lock(&mode_lock);
+            epoch=vote_epoch;
+            sampled_seed=vote_seed;
+            append_ballot_locked(room,target,sizeof target);
+            pthread_mutex_unlock(&mode_lock);
+        }
         const int status = runtime_ryunet_request("GET", target, body, sizeof body);
         const uint64_t answered = check_clock();
         {   /* the countdown clock's answers, when they change (20/11: a host went 20 s without one) */
@@ -1058,15 +1744,31 @@ static void *room_alive_worker(void *arg) {
                 const uint64_t pid = strtoull(host, NULL, 10);
                 pthread_mutex_lock(&mode_lock);
                 if (matchmaking_room == room) race_host_room = room, race_host_pid = pid;
+                if (!room_alive_racing) observe_paused_host_locked(room,epoch,pid,body,answered);
+                const uint64_t locked=vote_number(runtime_json_field(body,"vote_locked"),3);
+                if (!room_alive_racing && epoch==vote_epoch && vote_seed && room==matchmaking_room && room==confirmed_room &&
+                    room==vote_room && confirmed_ranked && pid==__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE) &&
+                    vote_number(runtime_json_field(body,"vote_seed"),0)==vote_seed) {
+                    receive_ballot_locked(runtime_json_field(body,"vote_choices"),runtime_json_field(body,"vote_elapsed_ms"));
+                    if (locked<3) {
+                        vote_recovered=1;
+                        vote_locked_pick=(int)locked+1;
+                        receive_result_locked(runtime_json_field(body,"vote_map"),runtime_json_field(body,"vote_mode"));
+                    }
+                }
+                receive_bound_peers_locked(room,serial,pid,sent,answered,body);
+                receive_laps_locked(lap_request,sent,answered,body);
                 pthread_mutex_unlock(&mode_lock);
             }
             const char *alive = runtime_json_field(body, "alive");
             if (alive && !strncmp(alive, "false", 5)) {
                 const char *queued = runtime_json_field(body, "requeued");
                 pthread_mutex_lock(&mode_lock);
-                if (matchmaking_room == room && queued && !strncmp(queued,"true",4))
-                    resume_room_search(room);
-                else __atomic_store_n(&room_alive_gone, room, __ATOMIC_SEQ_CST);
+                /* A response sent before promotion cannot evict the new admission. */
+                if (matchmaking_room==room && (room_alive_racing || epoch==vote_epoch)) {
+                    if (queued && !strncmp(queued,"true",4)) resume_room_search(room);
+                    else __atomic_store_n(&room_alive_gone, room, __ATOMIC_SEQ_CST);
+                }
                 pthread_mutex_unlock(&mode_lock);
             }
             const char *min_str = runtime_json_field(body, "min_players");
@@ -1074,10 +1776,14 @@ static void *room_alive_worker(void *arg) {
             if (min_players >= 1 && min_players <= 8) __atomic_store_n(&ranked_min_seen, min_players, __ATOMIC_SEQ_CST);
             const char *ready = runtime_json_field(body, "ready_ms"), *players = runtime_json_field(body, "players");
             const char *server_now = runtime_json_field(body, "now_ms"), *ready_at = runtime_json_field(body, "ready_at_ms");
-            if (ready && *ready && players && *players) {
+            pthread_mutex_lock(&mode_lock);
+            if (room==matchmaking_room && (room_alive_racing || epoch==vote_epoch) &&
+                ready && *ready && players && *players) {
                 pthread_mutex_lock(&ranked_clock_lock);
                 if (ranked_clock_room != room) ranked_clock_synced = 0;
                 ranked_clock_room = room;
+                grid_sample_seed=(room==vote_room && sampled_seed==vote_seed &&
+                    alive && !strncmp(alive,"true",4)) ? sampled_seed : 0;
                 ranked_clock_ready = strtoll(ready, NULL, 10);
                 ranked_clock_players = (int)strtol(players, NULL, 10);
                 ranked_clock_at = answered;
@@ -1099,6 +1805,7 @@ static void *room_alive_worker(void *arg) {
                 }
                 pthread_mutex_unlock(&ranked_clock_lock);
             }
+            pthread_mutex_unlock(&mode_lock);
         }
     }
     __atomic_store_n(&room_alive_busy, 0, __ATOMIC_SEQ_CST);
@@ -1178,12 +1885,18 @@ static void ABI reset_local_racer_ids(void *list) {
     native_reset_local_racer_ids(list);
 }
 
+static int stale_host_roster_removal(void *player,uint64_t pid,uintptr_t caller);
+
 static int ABI remove_race_player(void *manager,void *player) {
     uint64_t pid=0;
     if (player) memcpy(&pid,(char *)player+0xa8,sizeof pid);
     /* Replacing a transport is not a departure of every player on that transport. */
     if (race_switch_departed && pid && pid!=race_switch_departed) return 0;
-    if (pid && preserve_race_ids()) runtime_online_mode_racer_left(pid);
+    if (pid && preserve_race_ids()) {
+        const uintptr_t caller=(uintptr_t)__builtin_return_address(0)-(uintptr_t)party_trace_image;
+        if (stale_host_roster_removal(player,pid,caller)) return 0;
+        runtime_online_mode_racer_left(pid);
+    }
     return native_remove_player_original(manager,player);
 }
 
@@ -1350,23 +2063,32 @@ static void diag_owner_text(void *owner, char *out, size_t cap) {
     snprintf(out,cap,"peer %p key %" PRIx64 "%s%s",owner,key,*name ? " = " : "",name);
 }
 
-/* The record of entity in the replication manager, or NULL; *n the manager's record count. */
-static void *diag_record_of(void *entity, int *n) {
+/* The first readable record for each requested kart. Resolve each object
+ * handle at most once per sweep. Results are local to the caller's pass. */
+static void find_kart_records(void *const *entities,void **matches,int n) {
+    if (n<1 || n>8) return;
+    int remaining=0;
+    for (int k=0;k<n;++k) {
+        matches[k]=NULL;
+        if (entities[k]) ++remaining;
+    }
     void *m=diag_manager;
-    *n=-1;
-    if (!m || !runtime_host_readable(m,0x40)) return NULL;
+    if (!remaining || !m || !runtime_host_readable(m,0x40)) return;
     const int count=*(int *)((char *)m+0x28);
     void **records=ptr(m,0x38);
-    *n=count;
-    if (count<0 || count>4096 || !records || !runtime_host_readable(records,(size_t)count*8)) return NULL;
-    for (int i=0;i<count;++i) {
+    if (count<1 || count>4096 || !records || !runtime_host_readable(records,(size_t)count*sizeof *records)) return;
+    for (int i=0;i<count && remaining;++i) {
         void *rec=records[i];
         if (!rec || !runtime_host_readable(rec,0x50)) continue;
         void *object=ptr(rec,0x10);
         if (!object || !runtime_host_readable(object,0x20)) continue;
-        if (resolve_private_target((void **)((char *)object+0x18))==entity) return rec;
+        void *entity=resolve_private_target((void **)((char *)object+0x18));
+        if (!entity) continue;
+        for (int k=0;k<n;++k) if (!matches[k] && entities[k]==entity) {
+            matches[k]=rec;
+            --remaining;
+        }
     }
-    return NULL;
 }
 
 static void diag_records_by_owner(char *out, size_t cap) {
@@ -1402,6 +2124,9 @@ static void diag_snapshot_inner(uint64_t now, const char *tag);
 /* A snapshot asks whether many objects can be read: the regions found are remembered meanwhile (each look at
  * the system is slow here), and one that still takes long is told. */
 static void diag_snapshot(uint64_t now, const char *tag) {
+    /* Keep the lightweight owner checks and handoff watch in normal runs. */
+    const char *verbose=getenv("OCTR_VERBOSE_HANDOFF");
+    if (!verbose || strcmp(verbose,"1")) return;
     const uint64_t started=check_clock();
     runtime_host_readable_cache(1);
     diag_snapshot_inner(now,tag);
@@ -1428,11 +2153,16 @@ static void diag_snapshot_inner(uint64_t now, const char *tag) {
     void *list=race_racers && *race_racers ? ptr(*race_racers,0x10) : NULL;
     const int count=list ? *(int *)((char *)list+12) : 0;
     void **rows=list ? ptr(list,0x20) : NULL;
-    for (int i=0;rows && count<=8 && i<count;++i) {
+    if (!rows || count<1 || count>8) return;
+    void *entities[8]={0}, *records[8];
+    for (int i=0;i<count;++i)
+        if (rows[i]) entities[i]=resolve_private_target((void **)((char *)rows[i]+0x20));
+    find_kart_records(entities,records,count);
+    for (int i=0;i<count;++i) {
         unsigned char *racer=rows[i];
         if (!racer) continue;
         unsigned char *player=ptr(racer,0x10) ? resolve_private_target((void **)(racer+0x10)) : NULL;
-        unsigned char *entity=resolve_private_target((void **)(racer+0x20));
+        unsigned char *entity=entities[i];
         uint64_t pid=0;
         unsigned slot=UINT32_MAX;
         if (player) { memcpy(&pid,player+0xa8,sizeof pid); memcpy(&slot,player+0x20,sizeof slot); }
@@ -1451,8 +2181,7 @@ static void diag_snapshot_inner(uint64_t now, const char *tag) {
         int lap=-1, place=0;
         if (laps && runtime_host_readable(laps,0x10)) memcpy(&lap,laps+12,sizeof lap);
         memcpy(&place,racer+0x58,sizeof place);
-        int records=-1;
-        void *rec=entity ? diag_record_of(entity,&records) : NULL;
+        void *rec=records[i];
         char owner[160];
         if (rec) diag_owner_text(ptr(rec,0x48),owner,sizeof owner);
         else snprintf(owner,sizeof owner,"no record");
@@ -1501,11 +2230,155 @@ static void handoff_diag(uint64_t now) {
     }
 }
 
+/* The native mask's owner schedules removal. Replicas get the model and
+ * protection, but no timer. Never promote such a replica to local authority
+ * during a bind. It must keep receiving state from the original driver. */
+static void **handoff_mask_meta, **handoff_entity_table;
+static void *(ABI *handoff_component)(void *,void *,int);
+static void (ABI *handoff_end_mask)(void *);
+
+/* The same active slots used by the game's spawned-item scan. Reacquire
+ * these on each pass, since native removal may replace the table. */
+static int handoff_mask_entities(void ***entities,uint16_t **ids) {
+    void *table=handoff_entity_table ? *handoff_entity_table : NULL;
+    void *keys=table ? ptr(table,0x28) : NULL;
+    *entities=table ? ptr(table,0x20) : NULL;
+    *ids=keys ? ptr(keys,0x20) : NULL;
+    int count=keys ? *(int *)((char *)keys+12) : 0;
+    if (!*entities || !*ids || count<1 || count>32768) return 0;
+    return count>4096 ? 4096 : count;
+}
+
+/* The expiry poll already walks live slots on the game thread. Only the
+ * handoff callbacks need the extra memory probes for replication targets. */
+static unsigned char *handoff_world_mask(unsigned char *entity,int from_record) {
+    if (!handoff_component || !entity || !handoff_mask_meta || !*handoff_mask_meta ||
+        (from_record && !runtime_host_readable(entity,0x3c)) || (entity[0x3b]&1)) return NULL;
+    void *list=ptr(entity,0x18);
+    if ((uintptr_t)list<0x10000 || (from_record && !runtime_host_readable(list,0x28))) return NULL;
+    unsigned count=*(unsigned *)((char *)list+12);
+    void **items=ptr(list,0x20);
+    if (!count || count>1024 || (uintptr_t)items<0x10000 ||
+        (from_record && !runtime_host_readable(items,count*sizeof *items))) return NULL;
+    unsigned char *mask=handoff_component(entity,*handoff_mask_meta,0);
+    if (!mask || ptr(mask,0x18)!=entity || *(int *)(mask+0x34)!=4 ||
+        ptr(mask,0x50) || ptr(mask,0x58) || ptr(mask,0x60)) return NULL;
+    return mask;
+}
+
+/* Full peer sync also carries handles to non-entities. At 0x3dbfb4 the
+ * native component lookup follows [target+0x18]+0x20 unconditionally.
+ * Compare identity before reading even the ownership bit from a target. */
+static unsigned char *handoff_replica_mask(unsigned char *target) {
+    if (!handoff_component || !target) return NULL;
+    void **entities;
+    uint16_t *ids;
+    const int count=handoff_mask_entities(&entities,&ids);
+    for (int i=0;i<count;++i)
+        if (entities[i]==target && (ids[i]&0x8000)) return handoff_world_mask(target,1);
+    return NULL;
+}
+
+static uint64_t mask_driver(unsigned char *mask) {
+    void *kart=resolve_private_target((void **)(mask+0x28));
+    unsigned char *player=NULL;
+    if (!kart || !racer_of_entity(kart,&player) || !player) return 0;
+    uint64_t pid=0;
+    memcpy(&pid,player+0xa8,8);
+    return pid;
+}
+
+/* A driver's expiry can fall in the gap between connections. Only watch
+ * replicas exposed to a handoff. Reacquire each entity from the live world
+ * on the game thread. No component is retained or destroyed in a net callback. */
+struct MaskWatch {
+    uintptr_t entity, component, model, request;
+    uint64_t pid, end;
+    int slot, state;
+};
+static struct {
+    uint64_t room, generation, scan_until, next;
+    void *race;
+    struct MaskWatch items[16];
+} mask_watch;
+
+static void watch_handoff_masks(uint64_t room,void *race,uint64_t now) {
+    if (!handoff_component || !handoff_end_mask || !room || !race) return;
+    const uint64_t generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
+    if (mask_watch.room!=room || mask_watch.race!=race || mask_watch.generation!=generation)
+        memset(&mask_watch,0,sizeof mask_watch);
+    mask_watch.room=room;
+    mask_watch.race=race;
+    mask_watch.generation=generation;
+    /* The loss and the bind each open a short window. Later new pickups
+     * follow normal replication and aren't put on a second clock. */
+    mask_watch.scan_until=now+2500;
+    mask_watch.next=now;
+}
+
+static void poll_handoff_masks(uint64_t room,uint64_t now) {
+    if (!mask_watch.room || now<mask_watch.next) return;
+    void *net=network_manager ? *network_manager : NULL;
+    if (!room || mask_watch.room!=room || !net || ptr(net,0x78)!=mask_watch.race ||
+        __atomic_load_n(&session_generation,__ATOMIC_ACQUIRE)!=mask_watch.generation ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) ||
+        room!=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE) ||
+        !(runtime_replay_race_active() || runtime_online_mode_race_running())) {
+        mask_watch.room=0;
+        return;
+    }
+    mask_watch.next=now+250;
+    void **entities;
+    uint16_t *ids;
+    const int count=handoff_mask_entities(&entities,&ids);
+    if (!count) return;
+    struct MaskWatch live[16]={0};
+    int kept=0;
+    for (int i=0;i<count && kept<16;++i) {
+        if (!(ids[i]&0x8000) || !entities[i]) continue;
+        unsigned char *mask=handoff_world_mask(entities[i],0);
+        if (!mask || *(unsigned *)(mask+0xa8)>=3 || (!ptr(mask,0x48) && !ptr(mask,0x68))) continue;
+        uint64_t pid=mask_driver(mask);
+        if (!pid) continue;
+        struct MaskWatch current={.entity=(uintptr_t)entities[i],.component=(uintptr_t)mask,
+            .model=(uintptr_t)ptr(mask,0x48),.request=(uintptr_t)ptr(mask,0x68),.pid=pid,.slot=i,
+            .state=*(int *)(mask+0xa8)};
+        for (int j=0;j<16;++j) {
+            const struct MaskWatch *old=&mask_watch.items[j];
+            if (old->slot==i && old->entity==current.entity && old->component==current.component &&
+                old->model==current.model && old->request==current.request && old->pid==pid &&
+                !(old->state==2 && current.state<2))
+                current.end=old->end;
+        }
+        if (!current.end) {
+            if (now>mask_watch.scan_until) continue;
+            unsigned char *data=ptr(mask,0x10);
+            float seconds=data ? *(float *)(data+0x14) : 0;
+            if (!(seconds>0 && seconds<=60)) seconds=12.5f;
+            /* Allow a full pickup lifetime even for a just-activated mask
+             * plus transport jitter. */
+            current.end=now+(uint64_t)(seconds*1000)+1200;
+        }
+        if (now>=current.end) {
+            fprintf(stderr,"Matchmaking handoff mask: expired timerless replica pid=%" PRIu64 "\n",pid);
+            /* Native removal may recycle the table. Reacquire it next pass. */
+            handoff_end_mask(mask);
+            mask_watch.next=now;
+            return;
+        }
+        live[kept++]=current;
+    }
+    memcpy(mask_watch.items,live,sizeof live);
+    if (!kept && now>mask_watch.scan_until) mask_watch.room=0;
+}
+
 static uint64_t ABI handoff_take_ownership(void *objects, void *entity) {
     const int role=handoff_bind_role;
     if (!role || !entity) return take_ownership_original(objects,entity);
     unsigned char *player=NULL;
     unsigned char *racer=racer_of_entity(entity,&player);
+    unsigned char *mask=racer ? NULL : handoff_replica_mask(entity);
+    if (mask && mask_driver(mask)) return 0;
     int keep=0;
     uint64_t pid=0;
     if (racer) {
@@ -1532,16 +2405,16 @@ static uint64_t ABI handoff_take_ownership(void *objects, void *entity) {
  * and given straight to the peer being added, the new host, whose updates then move it. */
 static void (ABI *add_peer_original)(void *, void *);
 static void (ABI *queue_record_original)(void *, void *, int);
-static void *sync_manager, *sync_peer;
-static void *sync_held_records[8];
+static _Thread_local void *sync_manager, *sync_peer;
+static _Thread_local void *sync_held_records[8];
 /* guest_sync 3: the other karts not driven here, held back and then given to the new host too (26/11, 5 players:
  * before the handoff a guest gets every other kart through the host, 8 of its 15 records the host's; after it,
  * only the new host's kart had an owner again, and each other guest's kart stayed still on every guest's screen
  * for good: the new host relays them, so it is their owner). */
-static void *sync_other_records[16];
-static int sync_other_count;
-static uint64_t sync_host_pid;
-static int sync_sent, sync_held, sync_held_other;
+static _Thread_local void *sync_other_records[16];
+static _Thread_local int sync_other_count;
+static _Thread_local uint64_t sync_host_pid;
+static _Thread_local int sync_sent, sync_held, sync_held_other;
 
 /* Test 26/11 with players (S_97, TachoGHC, new host Ryu7w7): each guest also sent the new host its stale copy
  * of the OTHER guest's kart; the new host kept the first copy it got and gave that kart to its sender, so ~2.5 s
@@ -1549,7 +2422,119 @@ static int sync_sent, sync_held, sync_held_other;
  * So a guest sends the new host only the karts it drives: every other kart without an owner here (another
  * racing player's, the departed host's, the AI's) is held back too, and comes back with its owner in the new
  * host's own full sync (the host side is never filtered: that sync is what gives owners back, handoff3). */
-static int sync_guest_level, sync_host_level;   /* HO.guest_sync / host_sync for the sync in progress */
+static _Thread_local int sync_guest_level, sync_host_level;   /* HO.guest_sync / host_sync for the sync in progress */
+
+/* On Turbo Track (room 21), guests sent their local karts but both replicas on
+ * the promoted host stayed ownerless. The native receiver needs an authority
+ * before it can apply their deltas. Match each admitted session peer by account,
+ * never by join order, position in the standings, or network address.
+ *
+ * Native add (a44780) wraps the connection peer at address+0x10; disconnect
+ * (a54180) looks up that same peer in the live connection table by its +0x20
+ * account, matching CPlayer+0xa8. Snapshot only for this native add callback.
+ * No peer handles survive into the next connection or the next race. */
+struct HandoffGrid {
+    void *address, *session[8], *destination[8], *record;
+    void *mask_peer, *mask_record;
+    int mask_sender, mask_bound;
+    uint64_t pid[8], joining;
+    int count, destinations, sender;
+};
+static _Thread_local struct HandoffGrid *sync_grid;
+
+static int handoff_grid_begin(struct HandoffGrid *g, void *address) {
+    const uint64_t room=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE);
+    if (!room || room!=__atomic_load_n(&matchmaking_room,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) ||
+        (!__atomic_load_n(&had_public_race,__ATOMIC_ACQUIRE) && !runtime_replay_race_active()) ||
+        !address || !runtime_host_readable(address,0x18)) return 0;
+    void *network=network_manager ? *network_manager : NULL;
+    void *race=network ? ptr(network,0x78) : NULL;
+    void *repl=race ? ptr(race,0x20) : NULL;
+    unsigned char *c=repl ? ptr(repl,0x10) : NULL;
+    if (!c || !runtime_host_readable(c,0x11c)) return 0;
+    unsigned role,count,capacity;
+    memcpy(&role,c+0x118,4);
+    memcpy(&count,c+0x30,4);
+    memcpy(&capacity,c+0x34,4);
+    void **buckets=ptr(c,0x40);
+    if (role!=1 || !count || count>8 || !capacity || capacity>4096 || !buckets ||
+        !runtime_host_readable(buckets,capacity*sizeof *buckets)) return 0;
+    void *incoming=ptr(address,0x10);
+    for (unsigned i=0;i<capacity;++i) {
+        for (void *node=buckets[i];node;node=ptr(node,0x10)) {
+            if ((unsigned)g->count>=count || !runtime_host_readable(node,0x18)) return 0;
+            unsigned char *session=ptr(node,0);
+            if (!session || !runtime_host_readable(session,0x28)) return 0;
+            uint64_t pid;
+            memcpy(&pid,session+0x20,8);
+            for (int j=0;j<g->count;++j)
+                if (session==g->session[j] || (pid && pid==g->pid[j])) return 0;
+            g->session[g->count]=session;
+            g->pid[g->count++]=pid;
+            if (incoming==session) g->joining=pid;
+        }
+    }
+    if ((unsigned)g->count!=count || !g->joining || g->joining==race_handoff_departed_pid ||
+        g->joining==__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE)) return 0;
+    void *list=race_racers && *race_racers ? ptr(*race_racers,0x10) : NULL;
+    void **rows=list ? ptr(list,0x20) : NULL;
+    const int n=list ? *(int *)((char *)list+12) : 0;
+    int matches=0;
+    for (int i=0;rows && i<n && n<=8;++i) {
+        unsigned char *racer=rows[i];
+        unsigned char *player=racer && ptr(racer,0x10) ? resolve_private_target((void **)(racer+0x10)) : NULL;
+        if (!player) continue;
+        uint64_t pid;
+        memcpy(&pid,player+0xa8,8);
+        if (pid==g->joining) ++matches;
+    }
+    g->address=address;
+    return matches==1;
+}
+
+/* Register a native transmitter for each direction of the relay. The add loop
+ * already sends earlier guests to the newcomer. Earlier peers also need the
+ * newcomer's replica, which was withheld when it still had no owner. Queue it
+ * once, under the native add lock, regardless of the order of the records. */
+static void handoff_grid_mask(struct HandoffGrid *g) {
+    if (!g->record || !g->mask_record || g->mask_bound ||
+        ptr(g->record,0x48)!=g->mask_peer || ptr(g->mask_record,0x48)) return;
+    memcpy((char *)g->mask_record+0x48,&g->mask_peer,sizeof g->mask_peer);
+    g->mask_bound=1;
+    for (int i=0;i<g->destinations;++i)
+        queue_record_original(g->destination[i],g->mask_record,g->mask_sender);
+    fprintf(stderr,"Matchmaking handoff mask: rebound to driver pid=%" PRIu64 "\n",g->joining);
+}
+static void handoff_grid_kart(struct HandoffGrid *g, void *peer, void *record, int sender,
+                              unsigned char *entity, unsigned char *player, void *owner) {
+    if (!peer || ptr(peer,0x10)!=g->address || !entity || (entity[0x3b]&1)) return;
+    uint64_t pid;
+    memcpy(&pid,player+0xa8,8);
+    if (!pid || pid==race_handoff_departed_pid) return;
+    if (pid==g->joining) {
+        if (owner || g->record) return;
+        memcpy((unsigned char *)record+0x48,&peer,sizeof peer);
+        g->record=record;
+        g->sender=sender;
+        for (int i=0;i<g->destinations;++i)
+            queue_record_original(g->destination[i],record,sender);
+        handoff_grid_mask(g);
+        return;
+    }
+    if (!owner || owner==sync_manager || owner==peer || !runtime_host_readable(owner,0x18)) return;
+    void *address=ptr(owner,0x10);
+    if (!address || !runtime_host_readable(address,0x18)) return;
+    for (int i=0;i<g->count;++i) {
+        if (g->pid[i]!=pid || g->session[i]!=ptr(address,0x10)) continue;
+        for (int j=0;j<g->destinations;++j) if (g->destination[j]==owner) return;
+        if (g->destinations>=8) return;
+        g->destination[g->destinations++]=owner;
+        if (g->record) queue_record_original(owner,g->record,g->sender);
+        if (g->mask_bound) queue_record_original(owner,g->mask_record,g->mask_sender);
+        return;
+    }
+}
 /* HO diag: each kart record of a handoff sync, what became of it. */
 static void diag_sync_record(void *peer, void *record, const char *what) {
     if (!diag_phase || !record || !runtime_host_readable(record,0x50)) return;
@@ -1572,8 +2557,30 @@ static void handoff_queue_record_inner(void *peer, void *record, int sender) {
         void *entity=object ? resolve_private_target((void **)((char *)object+0x18)) : NULL;
         unsigned char *player=NULL;
         unsigned char *racer=entity ? racer_of_entity(entity,&player) : NULL;
+        unsigned char *mask=racer ? NULL : handoff_replica_mask(entity);
+        if (mask) {
+            const uint64_t pid=mask_driver(mask);
+            /* Ownerless replicas cannot originate a new mask. Link one
+             * live mask to its verified driver after the kart pass, even
+             * when its record comes before the kart in the native list. */
+            if (!owner && sync_grid && pid==sync_grid->joining && peer &&
+                ptr(peer,0x10)==sync_grid->address && !sync_grid->mask_record &&
+                *(unsigned *)(mask+0xa8)<3) {
+                sync_grid->mask_record=record;
+                sync_grid->mask_peer=peer;
+                sync_grid->mask_sender=sender;
+                handoff_grid_mask(sync_grid);
+            }
+            if (pid && (!owner || owner==peer || owner==sync_manager ||
+                (sync_grid && sync_grid->joining==pid))) {
+                ++sync_held_other;
+                return;
+            }
+        }
         unsigned slot=UINT32_MAX;
         if (player) memcpy(&slot,player+0x20,sizeof slot);
+        if (sync_grid && racer && player && slot>7)
+            handoff_grid_kart(sync_grid,peer,record,sender,entity,player,owner);
         /* Receiving a full-sync record makes its sender the owner. Do not send a guest its own kart,
          * or a kart for which the promoted host has not received an authoritative owner yet. */
         if (racer && player && slot>7 && (!owner || owner==peer)) {
@@ -1595,7 +2602,16 @@ static void handoff_queue_record_inner(void *peer, void *record, int sender) {
         }
         unsigned slot=UINT32_MAX;
         if (player) memcpy(&slot,player+0x20,sizeof slot);
-        if (sync_guest_level>=2 && racer && !(player && slot<=7)) {   /* not a kart of this PC's players */
+        unsigned char *mask=racer ? NULL : handoff_replica_mask(entity);
+        if (mask && mask_driver(mask)) {
+            /* The add lock protects the record here. Never keep the mask
+             * pointer beyond this callback or use one of the kart slots. */
+            if (sync_guest_level>=3 && peer)
+                memcpy((char *)record+0x48,&peer,sizeof peer);
+            ++sync_held_other;
+            return;
+        }
+        if (sync_guest_level>=2 && racer && !(player && slot<=7)) {
             ++sync_held_other;
             if (sync_guest_level>=3 && sync_other_count<(int)(sizeof sync_other_records/sizeof *sync_other_records)) {
                 sync_other_records[sync_other_count++]=record;
@@ -1641,9 +2657,22 @@ static void ABI handoff_add_peer(void *manager, void *net_peer) {
     sync_host_level=handoff_sync_role==1 ? handoff_setting(&HO.host_sync) : 0;
     sync_sent=sync_held=sync_held_other=sync_other_count=0;
     sync_peer=NULL;
+    struct HandoffGrid grid={0};
+    if (sync_host_level || sync_guest_level) runtime_host_readable_cache(1);
+    sync_grid=sync_host_level && handoff_grid_begin(&grid,net_peer) ? &grid : NULL;
     sync_manager=manager;
     add_peer_original(manager,net_peer);
     sync_manager=NULL;
+    if (sync_host_level || sync_guest_level) runtime_host_readable_cache(0);
+    if (grid.record) {
+        handoff_verify_next=now;
+        handoff_verify_until=now+2000;
+    }
+    if (sync_host_level)
+        fprintf(stderr,"Matchmaking handoff kart: pid=%" PRIu64 " status=%s relays=%d\n",
+                grid.joining,!sync_grid ? "unmatched" : grid.record ? "bound" : "unchanged",
+                grid.record ? grid.destinations : 0);
+    sync_grid=NULL;
     for (int i=0;i<sync_held && sync_peer;++i)
         memcpy((char *)sync_held_records[i]+0x48,&sync_peer,sizeof sync_peer);   /* owner: the new host */
     for (int i=0;i<sync_other_count && sync_peer;++i)
@@ -1789,11 +2818,6 @@ int runtime_public_itemless_take_host_change(char name[24], int *self) {
     return pending;
 }
 
-/* The race held during a host loss and since when (HO.give_up_ms); handoff_given_up until the next race. */
-static void *handoff_held_race;
-static uint64_t handoff_held_since;
-static int handoff_given_up;
-
 static void ABI race_connection_switch(void *race, void *connection) {
     void *network=network_manager ? *network_manager : NULL;
     void *replication=race ? ptr(race,0x20) : NULL;
@@ -1802,17 +2826,24 @@ static void ABI race_connection_switch(void *race, void *connection) {
     const int seen=__atomic_load_n(&had_public_race,__ATOMIC_ACQUIRE);
     /* Lobby teardown must release the old roster even after this room raced. */
     if (!connection && (seen || runtime_replay_race_active())) {
+        /* A second handoff must not inherit a promoted host's persistent filter. */
+        if (network && ptr(network,0x78)==race) {
+            handoff_sync_until=0;
+            handoff_sync_role=0;
+            handoff_verify_until=handoff_verify_next=0;
+        }
         const int keep=!__atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) &&
             !runtime_online_mode_lobby_open() && room && network && ptr(network,0x78)==race &&
             handoff_setting(&HO.enabled) && !handoff_given_up;
         if (keep) {
             fprintf(stderr,"Matchmaking: holding race connection during host loss\n");
-            if (!handoff_held_race) handoff_held_since=check_clock();
+            watch_handoff_masks(room,race,check_clock());
+            if (handoff_held_race!=race) handoff_held_since=check_clock();
             handoff_held_race=race;
             handoff_racers("host lost",0);
             handoff_watch_begin(check_clock(),20000);
             diag_begin(check_clock(),1,"host lost");
-            handoff_host_lost=1;
+            __atomic_store_n(&handoff_host_lost,1,__ATOMIC_RELEASE);
             return;
         }
         if (!ptr(race,0x18)) {
@@ -1834,28 +2865,43 @@ static void ABI race_connection_switch(void *race, void *connection) {
     }
     pthread_mutex_unlock(&mode_lock);
     const char *native_owners=getenv("BB_HANDOFF_NATIVE_OWNERS");
-    handoff=handoff && handoff_host_lost;
+    handoff=handoff && handoff_host_lost && handoff_held_race==race &&
+        network && ptr(network,0x78)==race;
     int role=0;   /* read only for a handoff: any other switch's connection is left alone */
     if (handoff) memcpy(&role,(unsigned char *)connection+0x118,sizeof role);
-    if (handoff && take_ownership_original && (role==1 || role==2) && !(native_owners && *native_owners=='1') &&
+    handoff=handoff && (role==1 || role==2);
+    if (handoff && take_ownership_original && !(native_owners && *native_owners=='1') &&
         handoff_setting(&HO.bind_keep)) {
         handoff_kept=handoff_taken=0;
         handoff_bind_role=role;
+        watch_handoff_masks(room,race,check_clock());
+        /* The native switch may add a peer synchronously. The guest callback can
+         * consume this window before the switch returns. Never reopen it there. */
+        const int sync_ms=handoff_setting(&HO.sync_ms);
+        if (add_peer_original && sync_ms>0 && handoff_setting(&HO.enabled)) {
+            handoff_sync_role=role;
+            handoff_sync_until=check_clock()+(uint64_t)sync_ms;
+        }
     }
     native_race_switch_original(race,connection);
     if (handoff_bind_role) {
         fprintf(stderr,"Matchmaking handoff bind (%s): %d kart(s) left to their owners, %d taken\n",
                 handoff_bind_role==1 ? "host" : "guest",handoff_kept,handoff_taken);
         handoff_bind_role=0;
-        const int sync_ms=handoff_setting(&HO.sync_ms);
-        if (add_peer_original && sync_ms) {
-            handoff_sync_until=check_clock()+(uint64_t)sync_ms;
-            handoff_sync_role=role;
-        }
     }
     if (handoff) {
-        handoff_host_lost=0;
         handoff_held_race=NULL;
+        handoff_held_since=0;
+        pthread_mutex_lock(&mode_lock);
+        __atomic_store_n(&handoff_host_lost,0,__ATOMIC_RELEASE);
+        const uint64_t bound_host=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+        if (role==2 && handoff_sync_role==2 && confirmed_ranked && room==confirmed_room && room==matchmaking_room &&
+            bound_host && race_handoff_departed_pid && bound_host!=race_handoff_departed_pid &&
+            ptr(replication,0x10)==connection && !local_race_quitting) {
+            guest_binding=(struct GuestBinding){.room=room,.host=bound_host,.serial=++guest_binding_serial,
+                .until=check_clock()+20000,.connection=connection};
+        } else guest_binding=(struct GuestBinding){0};
+        pthread_mutex_unlock(&mode_lock);
         handoff_watch_begin(check_clock(),8000);
         handoff_racers(role==1 ? "host bound" : "guest bound",0);
         diag_begin(check_clock(),2,role==1 ? "host bound" : "guest bound");
@@ -1877,10 +2923,146 @@ static uint64_t ABI peer_leave_message(void *message) {
     return native_peer_leave_original(message);
 }
 
+/* Both roles re-read eligibility and authority on the game thread. No
+ * record or owner is kept across frames or native ownership transfers. */
+static void remote_kart_owners(void **rows,int count,uint64_t departed,uint64_t left,
+                               uint64_t ids[],void *owners[]) {
+    void *entities[8]={0}, *records[8];
+    for (int i=0;i<count;++i) {
+        unsigned char *row=rows[i];
+        unsigned char *player=row ? resolve_private_target((void **)(row+0x10)) : NULL;
+        if (!player || *(unsigned *)(player+0x20)<=7) continue;
+        memcpy(&ids[i],player+0xa8,8);
+        if (!ids[i] || ids[i]==departed || ids[i]==left) continue;
+        unsigned char *entity=resolve_private_target((void **)(row+0x20));
+        if (entity && !(entity[0x3b]&1)) entities[i]=entity;
+    }
+    find_kart_records(entities,records,count);
+    for (int i=0;i<count;++i) {
+        void *owner=records[i] ? ptr(records[i],0x48) : NULL;
+        if (owner && owner!=diag_manager && runtime_host_readable(owner,0x18)) owners[i]=owner;
+    }
+}
+
+/* The native roster scan can still be reconciling the old slots when the new
+ * host has already bound a driver's kart. Letting the scan remove that driver
+ * also adds them to the race's dropped list. Restoring the flags afterwards
+ * does not remove that list entry. Only ignore a stale reconciliation, never
+ * an explicit disconnect. This callback can run under mode_lock. */
+static int current_host_driver(void *player,uint64_t pid) {
+    void *root=race_object_root ? *race_object_root : NULL;
+    if (!root || !diag_manager || ptr(root,0x28)!=diag_manager) return 0;
+    void *list=race_racers && *race_racers ? ptr(*race_racers,0x10) : NULL;
+    int count=list ? *(int *)((char *)list+12) : 0;
+    void **rows=list ? ptr(list,0x20) : NULL;
+    if (!rows || count<2 || count>8) return 0;
+    for (int i=0;i<count;++i) {
+        unsigned char *row=rows[i];
+        if (!row || resolve_private_target((void **)(row+0x10))!=player) continue;
+        uint64_t id=0;
+        void *owner=NULL;
+        remote_kart_owners(rows+i,1,0,0,&id,&owner);
+        struct HandoffGrid current={0};
+        return id==pid && owner && handoff_grid_begin(&current,ptr(owner,0x10)) && current.joining==pid;
+    }
+    return 0;
+}
+
+static int stale_host_roster_removal(void *player,uint64_t pid,uintptr_t caller) {
+    const uint64_t room=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE);
+    const uint64_t until=__atomic_load_n(&host_attempt_until,__ATOMIC_ACQUIRE);
+    if (!pid || !player || !room || room!=__atomic_load_n(&matchmaking_room,__ATOMIC_ACQUIRE) ||
+        !until || handoff_sync_role!=1 || !handoff_sync_until || !race_handoff_departed_pid ||
+        pid==race_handoff_departed_pid || pid==__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE) ||
+        (room==__atomic_load_n(&last_departure_room,__ATOMIC_ACQUIRE) &&
+            pid==__atomic_load_n(&last_departure_pid,__ATOMIC_ACQUIRE)) ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) || check_clock()>=until) return 0;
+
+    /* Return PC of the per-frame missing-slot scan. All other removal paths
+     * retain their native behaviour, even while the peer is still registered. */
+    int keep=0;
+    if (caller==0xa3bd51 && !sync_grid && !handoff_bind_role) {
+        runtime_host_readable_cache(1);
+        keep=current_host_driver(player,pid);
+        runtime_host_readable_cache(0);
+    }
+    static _Thread_local struct {
+        uint64_t until, room, id[8];
+        unsigned char logged[8];
+    } trace;
+    if (trace.until!=until || trace.room!=room) {
+        memset(&trace,0,sizeof trace);
+        trace.until=until;
+        trace.room=room;
+    }
+    const unsigned char flag=keep ? 1 : caller==0xa3bd51 ? 2 : 4;
+    for (int i=0;i<8;++i) if (!trace.id[i] || trace.id[i]==pid) {
+        if (!(trace.logged[i]&flag)) {
+            trace.id[i]=pid;
+            trace.logged[i]|=flag;
+            fprintf(stderr,"Matchmaking handoff roster: room=%" PRIu64 " pid=%" PRIu64
+                    " caller=0x%" PRIxPTR " %s\n",room,pid,caller,keep ? "kept verified driver" : "native removal");
+        }
+        break;
+    }
+    return keep;
+}
+
+/* Guests receive every other kart through a single host. The owner pointer
+ * alone cannot distinguish a returning peer from the old host's abandoned
+ * kart. Require confirmation from that peer's own recent race heartbeat too.
+ * Consume each reply once, outside the native replication add/drop callbacks. */
+static void restore_guest_racers(uint64_t room,uint64_t now) {
+    struct GuestBinding proof;
+    pthread_mutex_lock(&mode_lock);
+    if (!guest_binding.count || !binding_current_locked(room,now) ||
+        now<guest_binding.received || now-guest_binding.received>1000) {
+        guest_binding.count=0;
+        pthread_mutex_unlock(&mode_lock);
+        return;
+    }
+    proof=guest_binding;
+    guest_binding.count=0;
+    const uint64_t departed=race_handoff_departed_pid;
+    const uint64_t left=last_departure_room==room ? last_departure_pid : 0;
+    pthread_mutex_unlock(&mode_lock);
+    if (!(runtime_replay_race_active() || runtime_online_mode_race_running())) return;
+    void *network=network_manager ? *network_manager : NULL;
+    void *race=network ? ptr(network,0x78) : NULL;
+    void *replication=race ? ptr(race,0x20) : NULL;
+    void *connection=replication ? ptr(replication,0x10) : NULL;
+    void *root=race_object_root ? *race_object_root : NULL;
+    if (!connection || connection!=proof.connection || *(int *)((char *)connection+0x118)!=2 ||
+        !root || !diag_manager || ptr(root,0x28)!=diag_manager) return;
+    void *list=race_racers && *race_racers ? ptr(*race_racers,0x10) : NULL;
+    int count=list ? *(int *)((char *)list+12) : 0;
+    void **rows=list ? ptr(list,0x20) : NULL;
+    if (!rows || count<2 || count>8) return;
+    uint64_t ids[8]={0};
+    void *owners[8]={0}, *relay=NULL;
+    int hosts=0;
+    runtime_host_readable_cache(1);
+    remote_kart_owners(rows,count,departed,left,ids,owners);
+    runtime_host_readable_cache(0);
+    for (int i=0;i<count;++i)
+        if (owners[i] && ids[i]==proof.host) { relay=owners[i]; ++hosts; }
+    if (hosts!=1 || !relay) return;
+    for (int i=0;i<count;++i) {
+        if (owners[i]!=relay || ids[i]==proof.host) continue;
+        for (int j=0;j<proof.count;++j) if (ids[i]==proof.peers[j]) {
+            if (runtime_online_mode_racer_rejoined(ids[i],rows[i]))
+                fprintf(stderr,"Matchmaking handoff guest: pid=%" PRIu64 " verified on host=%" PRIu64
+                        ", removed stale drop\n",ids[i],proof.host);
+            break;
+        }
+    }
+}
+
 static void restore_host_racers(uint64_t room, uint64_t now) {
     pthread_mutex_lock(&mode_lock);
     const int handoff=room && room==matchmaking_room && now<host_attempt_until && !local_race_quitting;
     const uint64_t departed=race_handoff_departed_pid;
+    const uint64_t left=last_departure_room==room ? last_departure_pid : 0;
     pthread_mutex_unlock(&mode_lock);
     if (!handoff || !native_take_racer_ownership ||
         !(runtime_replay_race_active() || runtime_online_mode_race_running())) return;
@@ -1895,6 +3077,23 @@ static void restore_host_racers(uint64_t room, uint64_t now) {
     int count=list ? *(int *)((char *)list+12) : 0;
     void **rows=list ? ptr(list,0x20) : NULL;
     if (!objects || !rows || count<1 || count>8) return;
+    const int verify=handoff_sync_role==1 && objects==diag_manager &&
+        handoff_verify_until && now<=handoff_verify_until && now>=handoff_verify_next;
+    if (verify) {
+        handoff_verify_next=now+100;
+        uint64_t ids[8]={0};
+        void *owners[8]={0};
+        runtime_host_readable_cache(1);
+        remote_kart_owners(rows,count,departed,left,ids,owners);
+        for (int i=0;i<count;++i) if (owners[i]) {
+            struct HandoffGrid current={0};
+            if (!handoff_grid_begin(&current,ptr(owners[i],0x10)) || current.joining!=ids[i]) continue;
+            if (runtime_online_mode_racer_rejoined(ids[i],rows[i]))
+                fprintf(stderr,"Matchmaking handoff kart: pid=%" PRIu64 " restored verified remote racer\n",ids[i]);
+        }
+        runtime_host_readable_cache(0);
+    }
+    /* Native transfers can invalidate the records above. Finish verification first. */
     for (int i=0;i<count;++i) {
         unsigned char *racer=rows[i];
         if (!racer) continue;
@@ -1902,8 +3101,8 @@ static void restore_host_racers(uint64_t room, uint64_t now) {
         if (ptr(racer,0x10) && !player) continue;
         uint64_t pid=0;
         if (player) memcpy(&pid,player+0xa8,sizeof pid);
-        if (player && *(unsigned *)(player+0x20)>7 && (!departed || pid!=departed)) continue;
         unsigned char *entity=resolve_private_target((void **)(racer+0x20));
+        if (player && *(unsigned *)(player+0x20)>7 && (!departed || pid!=departed)) continue;
         /* Rejoining guests reclaim old-host objects; native transfer also notifies the peer. */
         if (entity && !(entity[0x3b]&1)) native_take_racer_ownership(objects,entity);
     }
@@ -1946,39 +3145,140 @@ static void handoff_racers(const char *tag, int reclaim) {
     }
 }
 
+/* Native calls can re-enter lobby callbacks. Copy the retry arguments under mode_lock
+ * so a reset or a second promotion can release the previous documents safely. */
+struct GuestJoinCall {
+    void *owner;
+    uint64_t room;
+    char *host, *doc;
+    int attempt;
+    uint64_t serial;
+};
+
+static void dispatch_guest_join(struct GuestJoinCall *call) {
+    if (!call->owner) return;
+    pthread_mutex_lock(&mode_lock);
+    const int current=call->serial==race_join_serial && call->room==race_join_room &&
+        call->owner==matchmaking_owner && call->room==matchmaking_room &&
+        !__atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&mode_lock);
+    if (current) {
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " guest joining promoted host (join %d)\n",call->room,call->attempt);
+        native_join_match_host(call->owner,call->room,call->host,call->doc);
+    }
+    free(call->host);
+    free(call->doc);
+}
+
+/* A later promotion supersedes the outstanding join, including any retry timer.
+ * The manager can still be finishing the old join. Drain both native task slots
+ * before taking a connection baseline for the replacement. */
+static void queue_guest_join_locked(void *self, uint64_t room, const char *host, unsigned hn,
+                                    const char *doc, unsigned bn, uint64_t now) {
+    if (!room || matchmaking_room!=room || matchmaking_owner!=self) return;
+    pending_host_room=host_attempt_until=0;
+    if (!native_join_match_host || !race_join_state_call || !host || !hn || hn>65536 || !doc || bn>65536) {
+        clear_race_join_locked();
+        return;
+    }
+    char *next_host=copy_text(host,hn), *next_doc=copy_text(doc,bn);
+    if (!next_host || !next_doc) {
+        free(next_host);
+        free(next_doc);
+        clear_race_join_locked();
+        return;
+    }
+    if (!race_join_room) memcpy(race_join_state_call,"\x90\x90\x90\x90\x90",5);
+    free(race_join_host);
+    free(race_join_doc);
+    race_join_host=next_host;
+    race_join_doc=next_doc;
+    race_join_self=self;
+    race_join_room=room;
+    ++race_join_serial;
+    race_join_until=now+20000;
+    race_join_blocked=race_join_attempts=0;
+    race_join_retry_at=0;
+    race_join_old_connection=race_join_old_peer=NULL;
+    race_join_drained=0;
+    race_join_wait_idle=1;
+}
+
+static void poll_guest_join_locked(uint64_t room, uint64_t now, void **race_network,
+                                   void **host_connection, struct GuestJoinCall *call) {
+    if (!race_join_room) return;
+    if (race_join_room!=room || (race_join_self && race_join_self!=matchmaking_owner) ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE)) {
+        clear_race_join_locked();
+        return;
+    }
+    if (now>=race_join_until) {
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " guest host reconnect timed out after %d join(s)\n",room,race_join_attempts);
+        clear_race_join_locked();
+        return;
+    }
+    void *candidate=match_session_manager ? *match_session_manager : NULL;
+    if (!candidate || ptr(candidate,0x18) || ptr(candidate,0x20)) return;
+    void *session=ptr(candidate,0x28);
+    void *connection=session ? ptr(session,0x10) : NULL;
+    int role=0;
+    if (connection) memcpy(&role,(unsigned char *)connection+0x118,sizeof role);
+    void *peer=role==2 ? ptr(connection,0x110) : NULL;
+    if (!race_join_wait_idle) {
+        /* Native may reuse both allocations. A changed upstream or an
+         * observed peer teardown proves renewal even at the same address.
+         * The untouched old guest never qualifies merely by surviving. */
+        if (!peer && race_join_old_peer) race_join_drained=1;
+        const int renewed=peer && (connection!=race_join_old_connection ||
+                                   peer!=race_join_old_peer || race_join_drained);
+        void *network=network_manager ? *network_manager : NULL;
+        void *race=network && ptr(network,0x90)==candidate ? ptr(network,0x78) : NULL;
+        if (renewed && race && ptr(race,0x18) && ptr(race,0x20) && native_bind_race_connection) {
+            *race_network=race;
+            *host_connection=connection;
+            fprintf(stderr,"Matchmaking: room %" PRIu64 " guest reconnected to promoted host (join %d)\n",room,race_join_attempts);
+            clear_race_join_locked();
+            return;
+        }
+        /* A failed join can return the manager to idle with no upstream,
+         * without ever attempting to host. Give that silent failure one
+         * retry at 9s within the existing 20s budget. Never replace a new
+         * peer while the replication manager is still starting. */
+        const int silent=!peer && race_join_attempts==1 && now>=race_join_retry_at+7000;
+        if (renewed || (!race_join_blocked && !silent) || now<race_join_retry_at) return;
+    }
+    if (!race_join_self || !race_join_host || !race_join_doc) return;
+    char *host=copy_text(race_join_host,65536), *doc=copy_text(race_join_doc,65536);
+    if (!host || !doc) {
+        free(host);
+        free(doc);
+        clear_race_join_locked();
+        return;
+    }
+    if (race_join_wait_idle) {
+        race_join_old_connection=connection;
+        race_join_old_peer=peer;
+    }
+    race_join_wait_idle=race_join_blocked=0;
+    race_join_retry_at=now+2000;
+    *call=(struct GuestJoinCall){race_join_self,room,host,doc,++race_join_attempts,race_join_serial};
+}
+
 void runtime_public_itemless_poll_race_host(void) {
-    int race_join_retry=0;
+    struct GuestJoinCall call={0};
     pthread_mutex_lock(&mode_lock);
     uint64_t room=matchmaking_room;
     const uint64_t now=check_clock();
+    const int have_guest_proof=guest_binding.count>0;
+    /* The normal lobby tick can disappear with the old native owner. Keep
+     * servicing both roles, including their deadline ticks, on this thread.
+     * guest_recovery_locked() is already false ON the timeout frame. */
+    const int pending_vote_guest=room && lobby_guest.room==room && lobby_guest.recovering;
+    const int pending_vote_host=room && lobby_promotion.room==room && vote_recovery_room==room;
+    const int pending_screen=vote_restore_screen;
+    const int have_laps=pending_laps.count>0;
     void *manager=NULL, *race_network=NULL, *host_connection=NULL;
-    if (race_join_room && race_join_room==room && match_session_manager && *match_session_manager) {
-        void *candidate=*match_session_manager;
-        void *session=ptr(candidate,0x28);
-        void *connection=session ? ptr(session,0x10) : NULL;
-        int role=0;
-        if (connection) memcpy(&role,(unsigned char *)connection+0x118,sizeof role);
-        void *network=network_manager ? *network_manager : NULL;
-        void *race=network && ptr(network,0x90)==candidate ? ptr(network,0x78) : NULL;
-        if (connection && connection!=race_join_old_connection && role==2 && ptr(connection,0x110) &&
-            race && ptr(race,0x18) && ptr(race,0x20) && native_bind_race_connection) {
-            race_network=race;
-            host_connection=connection;
-            fprintf(stderr,"Matchmaking: room %" PRIu64 " guest reconnected to promoted host (join %d)\n",room,race_join_attempts);
-            memcpy(race_join_state_call,"\xe8\x85\xe8\xff\xff",5);
-            race_join_room=0;
-        } else if (now>=race_join_until) {
-            fprintf(stderr,"Matchmaking: room %" PRIu64 " guest host reconnect timed out after %d join(s)\n",room,race_join_attempts);
-            memcpy(race_join_state_call,"\xe8\x85\xe8\xff\xff",5);
-            race_join_room=0;
-        } else if (race_join_blocked && now>=race_join_retry_at && race_join_self && race_join_host &&
-                   race_join_self==matchmaking_owner) {
-            race_join_retry=1;
-            race_join_blocked=0;
-            race_join_retry_at=now+2000;
-            ++race_join_attempts;
-        }
-    }
+    poll_guest_join_locked(room,now,&race_network,&host_connection,&call);
     if (pending_host_room && pending_host_room==room) {
         if (now >= host_attempt_until) {
             fprintf(stderr, "Matchmaking: room %" PRIu64 " native host session timed out\n", room);
@@ -2009,11 +3309,12 @@ void runtime_public_itemless_poll_race_host(void) {
             }
         }
     }
-    const uint64_t retry_room=race_join_room;
     pthread_mutex_unlock(&mode_lock);
-    if (race_join_retry && native_join_match_host) {
-        fprintf(stderr,"Matchmaking: room %" PRIu64 " guest joins the promoted host again (join %d)\n",retry_room,race_join_attempts);
-        native_join_match_host(race_join_self,retry_room,race_join_host,race_join_doc);
+    dispatch_guest_join(&call);
+    if ((pending_vote_guest || pending_vote_host || pending_screen) && !runtime_online_mode_lobby_open()) {
+        if (pending_vote_host) step_lobby_promotion(now);
+        else if (pending_vote_guest) step_lobby_guest(now);
+        if (pending_screen) restore_vote_screen();
     }
     if (manager) native_start_match_host(manager);
     /* Both roles need native peer cleanup and ownership rebinding; a transport swap skips them. */
@@ -2023,19 +3324,27 @@ void runtime_public_itemless_poll_race_host(void) {
         handoff_racers("after bind",handoff_setting(&HO.reclaim));
     }
     restore_host_racers(room,now);
+    if (have_guest_proof) restore_guest_racers(room,now);
+    poll_handoff_masks(room,now);
+    if (have_laps) dispatch_laps(check_clock());
     handoff_watch(now);
     handoff_diag(now);
     handoff_settings_start();
     /* No new host in time (HO.give_up_ms): the game's own path, as without the handoff. */
     const int give_up=handoff_setting(&HO.give_up_ms);
-    if (handoff_held_race && handoff_host_lost && give_up && now-handoff_held_since>=(uint64_t)give_up &&
+    if (handoff_held_race && handoff_host_lost && give_up && now>=handoff_held_since &&
+        now-handoff_held_since>=(uint64_t)give_up &&
         native_race_switch_original) {
         fprintf(stderr,"Matchmaking: no new host %d ms after the host loss: the race connection is let go\n",give_up);
         void *race_held=handoff_held_race;
         handoff_held_race=NULL;
-        handoff_host_lost=0;
-        handoff_given_up=1;
-        race_connection_switch(race_held,NULL);
+        handoff_held_since=0;
+        __atomic_store_n(&handoff_host_lost,0,__ATOMIC_RELEASE);
+        void *network=network_manager ? *network_manager : NULL;
+        if (network && ptr(network,0x78)==race_held) {
+            handoff_given_up=1;
+            race_connection_switch(race_held,NULL);
+        }
     }
     if (!handoff_held_race && !runtime_replay_race_active() && !runtime_online_mode_race_running()) handoff_given_up=0;
     poll_room_alive(room ? room : __atomic_load_n(&left_room_pending, __ATOMIC_SEQ_CST), now);
@@ -2043,6 +3352,10 @@ void runtime_public_itemless_poll_race_host(void) {
 
 /* mode_lock held. A replacement search owns its own timer and keeps the original mode token. */
 static void resume_room_search(uint64_t room) {
+    vote_recovery_room=0;
+    clear_lobby_promotion_locked();
+    clear_lobby_guest_locked();
+    lobby_join_search=0;
     free(pending_lobby_create);
     pending_lobby_create = NULL;
     free(pending_lobby_join);
@@ -2067,9 +3380,469 @@ static void resume_room_search(uint64_t room) {
     fprintf(stderr, "Matchmaking: searching again after room=%" PRIu64 " ranked=%d\n", room, ranked_selected);
 }
 
+/* Only a public, live, admitted guest may hold the same room across teardown.
+ * Explicit exit, requeue, kick, race and server dissolution always win. */
+static int lobby_guest_current_locked(uint64_t room) {
+    return room && room==matchmaking_room && !matchmaking_created && !matchmaking_search &&
+        room!=requeued_room && !entry_private && !pending_lobby_join && !pending_lobby_create &&
+        !prepare_requeue_host && !race_join_room && !pending_host_room && party_return_check!=2 &&
+        !__atomic_load_n(&party_return_received,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&queue_abort_pending,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&room_left_reported,__ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&room_alive_gone,__ATOMIC_ACQUIRE)!=room &&
+        __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)==room;
+}
+static int lobby_guest_live_locked(void *owner, uint64_t room) {
+    return owner && owner==matchmaking_owner && lobby_guest_current_locked(room);
+}
+static int guest_holding_locked(uint64_t room) {
+    return lobby_guest.room==room && lobby_guest_current_locked(room) &&
+        lobby_guest.host==__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE) &&
+        check_clock()<lobby_guest.until;
+}
+
+/* A shadow session, an owner pointer or a local player count alone is not
+ * admission. Keep only the current Ranked seat and honour real exits first. */
+static int seated_ballot_locked(uint64_t room,uint64_t now) {
+    return room && room==vote_room && same_ballot_locked(vote_seed) &&
+        !entry_private && room!=requeued_room && left_room_pending==room &&
+        !room_left_reported && !queue_abort_pending && !local_race_quitting &&
+        !vote_raced && !queue_return_pending && !party_return_received &&
+        party_return_check!=2 && room_alive_gone!=room && now>=vote_back_until;
+}
+static int vote_panel_locked(uint64_t room,uint64_t now);
+static int transfer_locked(uint64_t room,uint64_t now) {
+    return seated_ballot_locked(room,now) && (vote_panel_locked(room,now) ||
+        guest_recovery_locked(room) || now<vote_transport_until ||
+        (vote_listener_hint && now<vote_listener_until && lobby_guest_current_locked(room)));
+}
+
+/* The old socket can close before either the election push or the next
+ * heartbeat. Buy one short grace per ballot, never a new search ticket.
+ * This is only armed by a real teardown signal, never an ordinary UI tick. */
+static int transport_close_locked(uint64_t room,uint64_t now) {
+    if (transfer_locked(room,now)) return 1;
+    if (!seated_ballot_locked(room,now) || !vote_locked_pick || !lobby_join_search ||
+        !native_join || !matchmaking_owner || !lobby_guest_current_locked(room) ||
+        vote_transport_until || vote_recovery_room || lobby_guest.room) return 0;
+    vote_transport_until=now+8000;
+    fprintf(stderr,"Ranked locked lobby: room %" PRIu64 " holding seat before listener notice\n",room);
+    return 1;
+}
+int runtime_public_vote_transport_close(void) {
+    if (runtime_replay_race_active() || runtime_online_mode_race_running() ||
+        runtime_room_mode_race_frozen()) return 0;
+    pthread_mutex_lock(&mode_lock);
+    int keep=transport_close_locked(matchmaking_room,check_clock());
+    pthread_mutex_unlock(&mode_lock);
+    return keep;
+}
+
+/* A prompt handshake normally finishes inside the first budget. Slow
+ * devices can renew only from the same acknowledged host, paused seed and
+ * room. No renewal on stale clock data, lost authority or after five minutes. */
+static int renew_transfer_locked(uint64_t room,uint64_t host,uint64_t now,
+                                 uint64_t limit,uint64_t *until) {
+    if (!limit || now>=limit || !host || host!=vote_paused_host || !vote_paused_at ||
+        now<vote_paused_at || now-vote_paused_at>8000 || vote_recovery_room!=room ||
+        host!=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE) ||
+        !seated_ballot_locked(room,now)) return 0;
+    *until=now+VOTE_RENEW_MS<limit ? now+VOTE_RENEW_MS : limit;
+    vote_guard_until=*until;
+    fprintf(stderr,"Ranked locked lobby: room %" PRIu64 " still paused, keeping listener %" PRIu64 "\n",
+            room,host);
+    return 1;
+}
+
+/* A native guest join can emit leave and ModeSelect callbacks as it
+ * retires the old session. A player's Back event, a server kick, queue
+ * cancellation or transition into gameplay always takes priority. */
+static int guest_return_pending_locked(uint64_t id) {
+    const uint64_t room=matchmaking_room;
+    if ((!id || id==room) && vote_listener_hint && check_clock()<vote_listener_until &&
+        check_clock()>=vote_back_until && lobby_guest_current_locked(room)) return 1;
+    return (!id || id==room) && guest_recovery_locked(room) &&
+        check_clock()>=lobby_guest.back_until && check_clock()>=vote_back_until &&
+        (!lobby_guest.bound || lobby_guest.detached);
+}
+int runtime_public_vote_guest_holding(void) {
+    if (runtime_replay_race_active() || runtime_online_mode_race_running() ||
+        runtime_room_mode_race_frozen()) return 0;
+    pthread_mutex_lock(&mode_lock);
+    int keep=guest_return_pending_locked(0);
+    pthread_mutex_unlock(&mode_lock);
+    return keep;
+}
+static int retain_vote_guest(uint64_t id,int transport) {
+    pthread_mutex_lock(&mode_lock);
+    const uint64_t room=matchmaking_room;
+    /* Native can deliver the old socket's leave after the replacement
+     * peer opens but before the server has confirmed its full roster. */
+    const int keep=(!id || id==room) && transport_close_locked(room,check_clock());
+    if (keep && lobby_guest.room && transport && !lobby_guest.held_leave) {
+        lobby_guest.held_leave=1;
+        fprintf(stderr,"Ranked guest recovery: keeping room %" PRIu64 " through transport leave (ready=%d attempts=%d)\n",
+                room,!!lobby_guest.ready,lobby_guest.attempts);
+    }
+    if (keep && !transport) {
+        if (lobby_guest.room) lobby_guest.menu_returned=1;
+        else vote_restore_screen=1;
+    }
+    pthread_mutex_unlock(&mode_lock);
+    return keep;
+}
+int runtime_public_vote_guest_hold(void) {
+    return !runtime_replay_race_active() && !runtime_online_mode_race_running() &&
+        !runtime_room_mode_race_frozen() && retain_vote_guest(0,0);
+}
+static void ranked_guest_back_pressed(void) {
+    pthread_mutex_lock(&mode_lock);
+    if (confirmed_ranked && matchmaking_room && matchmaking_room==confirmed_room)
+        vote_back_until=check_clock()+4000;
+    if (guest_recovery_locked(matchmaking_room))
+        lobby_guest.back_until=check_clock()+4000;
+    pthread_mutex_unlock(&mode_lock);
+}
+extern int runtime_online_mode_public_input(const void *project);
+static int lobby_back_input(const char *tag,const void *project,int pressed) {
+    /* A submenu Back must still close the submenu. The tagged root can
+     * receive input before its live project handle has been recorded. */
+    if (!(tag && !strcmp(tag,"OCTR_PUBLIC_LOBBY")) && !runtime_online_mode_public_input(project)) return 0;
+    /* Consume repeats too. A blocked input must never arm the leave marker
+     * that distinguishes a deliberate Back from a genuine host disconnect. */
+    if (runtime_online_mode_ranked_exit_locked()) return 1;
+    if (pressed) ranked_guest_back_pressed();
+    return 0;
+}
+
+static int vote_guard_locked(uint64_t room) {
+    return room && room==vote_recovery_room && room==matchmaking_room &&
+        confirmed_ranked && confirmed_room==room && !matchmaking_search && !entry_private &&
+        !room_left_reported && !queue_abort_pending && !local_race_quitting &&
+        left_room_pending==room && room_alive_gone!=room && check_clock()<vote_guard_until;
+}
+
+/* A short room can outlive the original handshake. */
+static int vote_panel_locked(uint64_t room, uint64_t now) {
+    if (vote_guard_locked(room)) return 1;
+    if (room!=vote_recovery_room || !room || room==requeued_room) return 0;
+    pthread_mutex_lock(&ranked_clock_lock);
+    const int paused=ranked_clock_room==room && ranked_clock_at && now>=ranked_clock_at &&
+        now-ranked_clock_at<3000 && ranked_clock_ready==-1 &&
+        ranked_clock_players>0 && ranked_clock_players<=8;
+    pthread_mutex_unlock(&ranked_clock_lock);
+    return paused;
+}
+/* Suppress the GUI teardown of the old peer only during an authenticated
+ * transfer. Actual room loss, Back, party return and gameplay win. */
+int runtime_public_vote_keep_screen(void) {
+    if (runtime_replay_race_active() || runtime_online_mode_race_running() ||
+        runtime_room_mode_race_frozen()) return 0;
+    pthread_mutex_lock(&mode_lock);
+    const uint64_t room=matchmaking_room, now=check_clock();
+    int keep=transfer_locked(room,now);
+    pthread_mutex_unlock(&mode_lock);
+    return keep;
+}
+
+/* The visual roster follows the server, separately from the game's native
+ * peer list. Holding native player pointers here would prevent real joins. */
+static int held_members_locked(uint64_t room,uint64_t now,uint64_t *ids,uint64_t *host) {
+    if (!seated_ballot_locked(room,now)) return 0;
+    const int hinted=vote_listener_hint && now<vote_listener_until && lobby_guest_current_locked(room);
+    if (!hinted && now>=vote_transport_until && !vote_panel_locked(room,now) &&
+        !(guest_recovery_locked(room) && !lobby_guest.bound)) return 0;
+    /* A paused heartbeat can reach us before the replacement's document.
+     * Only show the successor if already seated. Keep the real transport
+     * untouched until a verified listener arrives. */
+    const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+    const uint64_t leader=hinted ? vote_listener_hint : previous;
+    int seated=0;
+    for (int i=0;i<8 && vote_member_ids[i];i++)
+        if (vote_member_ids[i]==leader) seated=1;
+    if (!seated) return 0;
+    if (host) *host=leader;
+    if (ids) ids[0]=leader;
+    int count=1;
+    for (int i=0;i<8 && vote_member_ids[i];i++) {
+        const uint64_t id=vote_member_ids[i];
+        if (id==leader || (hinted && id==previous)) continue;
+        if (ids) ids[count]=id;
+        ++count;
+    }
+    return count;
+}
+int runtime_public_vote_members(uint64_t *ids, uint64_t *host) {
+    if (!ids || !host) return 0;
+    *host=0;
+    memset(ids,0,8*sizeof *ids);
+    if (runtime_replay_race_active() || runtime_online_mode_race_running() ||
+        runtime_room_mode_race_frozen()) return 0;
+    pthread_mutex_lock(&mode_lock);
+    const int count=held_members_locked(vote_room,check_clock(),ids,host);
+    pthread_mutex_unlock(&mode_lock);
+    return count;
+}
+
+/* Opening a new peer socket can precede the host roster by several frames.
+ * Keep retry ownership until the successor appears, not just any old peer. */
+static int lobby_has_successor(uint64_t pid) {
+    void *manager=participants ? *participants : NULL;
+    if (!manager) return runtime_online_mode_room_players()>1;
+    void *list=ptr(manager,0x10);
+    void **rows=list ? ptr(list,0x20) : NULL;
+    int count=list ? *(int *)((char *)list+12) : 0;
+    for (int i=0;rows && i<count && count<=8;i++) {
+        uint64_t account=0;
+        if (rows[i]) memcpy(&account,(char *)rows[i]+0xa8,sizeof account);
+        if (account==pid) return 1;
+    }
+    return 0;
+}
+
+/* Both the timer and grid gate must stop immediately, even if the last
+ * heartbeat still says GO. This helper never takes ranked_clock_lock. */
+static int outstanding_transfer_locked(uint64_t room,uint64_t now) {
+    return room && (room==vote_recovery_room || room==lobby_promotion.room ||
+        (!lobby_guest.bound && guest_holding_locked(room)) ||
+        (seated_ballot_locked(room,now) && (now<vote_transport_until ||
+            (vote_listener_hint && now<vote_listener_until))));
+}
+int runtime_public_vote_recovering(void) {
+    pthread_mutex_lock(&mode_lock);
+    const uint64_t room=matchmaking_room;
+    const int hold=room && confirmed_ranked && confirmed_room==room &&
+        !matchmaking_search && !entry_private && room!=requeued_room &&
+        __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)==room &&
+        !__atomic_load_n(&room_left_reported,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&queue_abort_pending,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) &&
+        outstanding_transfer_locked(room,check_clock());
+    pthread_mutex_unlock(&mode_lock);
+    return hold;
+}
+
+/* The server's pending phase and the actual peer handshake use separate
+ * budgets. A native join normally gives up after ~5s, sometimes silently.
+ * Never restart a join with live native tasks or just because a frame ran. */
+static int step_lobby_guest(uint64_t now) {
+    const int racing=runtime_replay_race_active() || runtime_online_mode_race_running() ||
+                     runtime_room_mode_race_frozen();
+    pthread_mutex_lock(&mode_lock);
+    struct LobbyGuest *g=&lobby_guest;
+    const uint64_t room=g->room;
+    if (!room) {
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
+    if (racing || !lobby_guest_current_locked(room) ||
+        (g->detached ? matchmaking_owner!=NULL : !g->owner || g->owner!=matchmaking_owner) ||
+        __atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE)!=g->host) {
+        clear_lobby_guest_locked();
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
+    /* Poll before testing the deadline so late arrivals cannot lose their
+     * seat between a busy manager frame and a freshly confirmed heartbeat.
+     * Never interrupt a live peer which is still assembling its roster. */
+    if (g->recovering && g->until<=now+3000 && g->until<g->limit &&
+        renew_transfer_locked(room,g->host,now,g->limit,&g->until)) {
+        g->prepare_attempts=0;
+        g->prepare_retry_at=0;
+    }
+    void *manager=match_session_manager ? *match_session_manager : NULL;
+    int busy=!manager || ptr(manager,0x18) || ptr(manager,0x20);
+    unsigned char *owner=busy ? NULL : ptr(manager,0x10);
+    int idle=g->ready && owner && (g->detached ? g->registered : owner==g->owner);
+    int reconnect=0;
+    void *session=idle ? ptr(manager,0x28) : NULL;
+    void *connection=session ? ptr(session,0x10) : NULL;
+    int role=0;
+    if (connection) memcpy(&role,(unsigned char *)connection+0x118,sizeof role);
+    void *peer=role==2 ? ptr(connection,0x110) : NULL;
+    if (idle) {
+        uint64_t current=0;
+        memcpy(&current,owner+0x958,sizeof current);
+        if (current!=room && (current || !g->ready->search || !native_join)) {
+            clear_lobby_guest_locked();
+            pthread_mutex_unlock(&mode_lock);
+            return 0;
+        }
+        if (g->recovering && (now<vote_back_until || now<g->back_until)) {
+            pthread_mutex_unlock(&mode_lock);
+            return 0;
+        }
+        /* The JoinLobby adapter (a14890) and the four-argument join both
+         * end at a17070. Its completion reuses manager+28 and the session's
+         * +18 state. Calling either on the departing host's role-2 session
+         * can admit a socket without ever exchanging lobby players.
+         * Prepare the same clean local session that precedes a normal
+         * guest join. This creates no matchmaking room and sends no search.
+         * Only the verified successor may receive the actual join. */
+        const int stale_guest=!g->attempts && current==room && role==2;
+        const int inactive=role==0 && (!session || connection);
+        if (g->recovering && !g->bound && !g->detached && now>=g->retry_at &&
+            (stale_guest || inactive) && g->ready->search && native_join && native_start_match_host &&
+            vote_recovery_room==room && now<g->until && g->prepare_attempts<2) {
+            if (now<g->prepare_retry_at) {
+                pthread_mutex_unlock(&mode_lock);
+                return 1;
+            }
+            const int attempt=++g->prepare_attempts;
+            g->prepare_retry_at=now+2000;
+            pthread_mutex_unlock(&mode_lock);
+            fprintf(stderr,"Ranked guest recovery: room %" PRIu64 " preparing fresh local session (%d)\n",room,attempt);
+            native_start_match_host(manager);
+            return 1;
+        }
+        /* A refused local preparation must not spin on the native
+         * manager. Allow the final asynchronous task time to start, then
+         * fall back to the original same-room join on an idle manager. */
+        if (!g->attempts && g->prepare_attempts && role==2 &&
+            now<g->prepare_retry_at && now<g->until) {
+            pthread_mutex_unlock(&mode_lock);
+            return 1;
+        }
+        reconnect=g->recovering && (!g->attempts || peer) && !g->detached &&
+            current==room && role==2 && native_join_match_host && g->ready->search && native_join;
+        if (g->detached) {
+            matchmaking_owner=owner;
+            if (confirmed_room==room) room_owner=owner;
+            g->owner=owner;
+            g->detached=g->registered=0;
+        }
+        if (g->bound) {
+            if (peer && current==room && lobby_has_successor(g->host)) {
+                const int show=g->menu_returned && now>=g->retry_screen_at &&
+                    now>=g->back_until && g->owner==matchmaking_owner && !busy;
+                if (show) {
+                    g->retry_screen_at=now+1500;
+                    g->menu_returned=0;
+                }
+                /* Do not pause a resumed timer for the extra safety window.
+                 * Native may still retire the replacement on a late timeout. */
+                if ((vote_recovery_room!=room && now>=g->stable_until) || now>=g->until)
+                    clear_lobby_guest_locked();
+                pthread_mutex_unlock(&mode_lock);
+                if (show && !runtime_online_mode_matchmaking_screen() &&
+                    !runtime_online_mode_open_matchmaking_room()) {
+                    /* The replacement GUI manager can still be busy for
+                     * a frame. Retry on the same bounded ticket only. */
+                    pthread_mutex_lock(&mode_lock);
+                    if (g->retry_screen_at==now+1500 && g->owner==owner &&
+                        guest_recovery_locked(room) && now>=g->back_until)
+                        g->menu_returned=1;
+                    pthread_mutex_unlock(&mode_lock);
+                }
+                return 0;
+            }
+            g->bound=0;
+            g->fallback=1;
+            /* A transient CPlayer removal does not make the live peer
+             * obsolete. Keep its proof of renewal until it actually drains. */
+            if (g->retry_at<now+2000) g->retry_at=now+2000;
+            if (!peer) g->drained=1;
+        }
+        /* The preparation's local session has no upstream peer. Its
+         * absence is not a transport failure during the first join. */
+        if (g->attempts && !peer && (g->previous_peer || g->awaiting_roster || !g->prepare_attempts)) {
+            g->drained=1;
+            g->awaiting_roster=0;
+        }
+        const int fresh=g->attempts && peer && current==room &&
+            (connection!=g->previous || peer!=g->previous_peer || g->drained);
+        if (fresh && g->recovering && !lobby_has_successor(g->host)) {
+            /* A new peer can be alive several seconds before its first
+             * CPlayer update. Replaying JoinLobby here destroys that peer.
+             * The seat can renew for longer than this particular peer.
+             * Retry a silent peer once its own handshake window runs out. */
+            if (!g->awaiting_roster) {
+                g->fallback=0; /* Discard an old fallback that preceded this fresh peer. */
+                fprintf(stderr,"Ranked guest recovery: room %" PRIu64 " waiting for roster on live peer\n",room);
+            }
+            g->awaiting_roster=1;
+            if (now<g->until && now<g->roster_deadline && (!g->fallback || now<g->idle_retry_at)) {
+                pthread_mutex_unlock(&mode_lock);
+                return 0;
+            }
+        } else if (fresh) {
+            fprintf(stderr,"Matchmaking: room %" PRIu64 " lobby guest reconnected to pid=%" PRIu64
+                    " after %d join(s)\n",room,g->host,g->attempts);
+            if (g->recovering) {
+                g->bound=1;
+                g->awaiting_roster=0;
+                g->stable_until=now+10000;
+                g->fallback=0;
+            } else clear_lobby_guest_locked();
+            pthread_mutex_unlock(&mode_lock);
+            return 1;
+        }
+    }
+    if (g->bound && now>=g->until) {
+        clear_lobby_guest_locked();
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
+    if (now>=g->until) {
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " lobby guest timed out after %d join(s)"
+                " ready=%d busy=%d role=%d owner=%d prepared=%d peer=%d waiting_roster=%d fallback=%d\n",
+                room,g->attempts,!!g->ready,busy,role,!!idle,g->prepare_attempts,!!peer,g->awaiting_roster,g->fallback);
+        const int admitted=lobby_join_search && native_join;
+        clear_lobby_guest_locked();
+        pthread_mutex_unlock(&mode_lock);
+        /* Never strand a real player looking at cached tracks in a dead session. */
+        if (admitted) {
+            runtime_public_itemless_abort_queue();
+            notify_room_left_via("guest_timeout");
+            notice("Could not reach the new lobby host. Please rejoin matchmaking.");
+        }
+        return admitted;
+    }
+    const int full=!reconnect && g->ready && g->ready->search && native_join;
+    const int drained=g->recovering && g->drained && !peer;
+    if (!idle || (g->recovering && role==0) || (!full && (!native_join_match_host || role==1)) ||
+        (session && !connection) || g->attempts>=(g->recovering ? (g->limit ? 34 : 5) : 3) ||
+        (g->attempts && now<((g->fallback || drained) ? g->retry_at : g->idle_retry_at))) {
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    /* Native callbacks can synchronously retire or replace the owner. */
+    const unsigned hn=g->ready->host_len, bn=g->ready->backend_len;
+    const uint64_t search=g->ready->search;
+    const size_t bytes=(size_t)hn+bn+2;
+    char *docs=malloc(bytes);
+    if (!docs) {
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    memcpy(docs,g->ready->docs,bytes);
+    const char *backend=docs+hn+1;
+    g->previous=connection;
+    g->previous_peer=peer;
+    g->drained=g->fallback=g->awaiting_roster=0;
+    /* The ranked transport can briefly show an idle manager with no
+     * upstream socket while the previous native join is still completing.
+     * Give it the handshake plus a relay round trip before ANY retry. */
+    g->retry_at=now+(g->recovering ? 9000 : 2000);
+    g->idle_retry_at=g->recovering ? g->retry_at : now+6500;
+    g->roster_deadline=now+VOTE_RENEW_MS;
+    g->held_leave=0;
+    int attempt=++g->attempts;
+    pthread_mutex_unlock(&mode_lock);
+    fprintf(stderr,"Matchmaking: room %" PRIu64 " guest joining lobby successor (join %d, role=%d, full=%d)\n",
+            room,attempt,role,full);
+    if (full) native_join(owner,search,room,docs,hn,backend,bn);
+    else native_join_match_host(owner,room,docs,backend);
+    free(docs);
+    return 1;
+}
+
 /* Fresh searches already own a native host session. A solo survivor was a guest
  * and can be selected as the next host without another native startSearch. */
 static void update_lobby_connection(void) {
+    if (step_lobby_promotion(check_clock())) return;
+    if (step_lobby_guest(check_clock())) return;
     void *start = NULL, *owner = NULL, *join_owner = NULL;
     struct PendingLobbyCreate *ready = NULL, *join = NULL;
     pthread_mutex_lock(&mode_lock);
@@ -2117,6 +3890,26 @@ static void update_lobby_connection(void) {
     free(ready);
 }
 
+/* A focus return is not a command to leave. Most transfers never unload
+ * the public panel. If native replaced the project, use only the live
+ * manager on the game thread, without invoking startSearch. */
+static void restore_vote_screen(void) {
+    pthread_mutex_lock(&mode_lock);
+    const uint64_t now=check_clock(), room=matchmaking_room;
+    const int show=vote_restore_screen && now>=vote_restore_after && transfer_locked(room,now);
+    if (show) {
+        vote_restore_screen=0;
+        vote_restore_after=now+1500;
+    }
+    pthread_mutex_unlock(&mode_lock);
+    if (!show || runtime_replay_race_active() || runtime_online_mode_race_running() ||
+        runtime_room_mode_race_frozen() || runtime_online_mode_matchmaking_screen() ||
+        runtime_online_mode_open_matchmaking_room()) return;
+    pthread_mutex_lock(&mode_lock);
+    if (matchmaking_room==room && transfer_locked(room,check_clock())) vote_restore_screen=1;
+    pthread_mutex_unlock(&mode_lock);
+}
+
 static void check_found_room_alive(void) {
     pthread_mutex_lock(&mode_lock);
     const uint64_t room = matchmaking_room;
@@ -2161,6 +3954,7 @@ void runtime_public_itemless_update(void) {
     runtime_party_server_tick(); /* poll owner changes on lobby frames; race frames use note_frame */
     runtime_public_itemless_kicked_tick();
     update_lobby_connection();
+    restore_vote_screen();
     update_search_clock();
     pthread_mutex_lock(&mode_lock);
     const int returned=party_return_check==2;
@@ -2894,6 +4688,23 @@ static unsigned char *lobby_object_now(void) {
     return object ? native_dynamic_cast(object, *(void **)(im + 0x2ae3230), 0) : NULL;
 }
 
+/* Use the current lobby object, never a pointer saved across a listener
+ * change. Do not touch a dismantled party, a search, or a different draw. */
+unsigned char *runtime_public_vote_lobby(uint64_t room, uint64_t seed) {
+    pthread_mutex_lock(&mode_lock);
+    const int live = room && seed && confirmed_ranked && room == confirmed_room &&
+        room == matchmaking_room && room == vote_room && seed == vote_seed &&
+        !matchmaking_search && requeued_room != room &&
+        __atomic_load_n(&left_room_pending, __ATOMIC_ACQUIRE) == room &&
+        !__atomic_load_n(&room_left_reported, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&queue_abort_pending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&local_race_quitting, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&mode_lock);
+    if (!live || !lobby_state || !*lobby_state || *(int *)((unsigned char *)*lobby_state + 0x160) != 1)
+        return NULL;
+    return lobby_object_now();
+}
+
 static void enter_lobby_node(const char *when) {
     if (!native_enter_lobby_node) return;
     unsigned char *im = enter_gate_image;
@@ -3470,7 +5281,11 @@ static void native_return_focus(void *node, int ancestors) {
                     main_menu_seen_ms = check_clock();   /* past the title screen, the save loaded (discord_join_tick) */
                 note_room_screen(name);
                 if (name && !strncmp(name, "Scripts.Graph.Octane_Lobby_", 27)) {
-                    if (lobby_graph_back(name, last_lobby_graph)) notify_room_left();
+                    if ((!strcmp(name,"Scripts.Graph.Octane_Lobby_ModeSelect_Root") ||
+                         !strcmp(name,"Scripts.Graph.Octane_Lobby_WaitingRoom_Root") ||
+                         !strcmp(name,"Scripts.Graph.Octane_Lobby_Main_Root")) &&
+                        runtime_public_vote_guest_hold()) return;
+                    if (lobby_graph_back(name, last_lobby_graph)) notify_room_left_via("focus");
                     snprintf(last_lobby_graph, sizeof last_lobby_graph, "%s", name);
                 }
             }
@@ -3622,6 +5437,11 @@ static void ABI placeable_event(void *self, void *event) {
             if (signal != 8) clear_private_pending();
         }
         /* Confirm (8) is the input filter in both native button graphs. */
+        if (signal == 9 && type) {
+            const int pressed = !strcmp(type,"igGuiEventFocusInputPressed") ||
+                                !strcmp(type,"igGuiEventProjectInputPressed");
+            if (lobby_back_input(tag,ptr(self,0x20),pressed)) return;
+        }
         const int confirm = type && !strcmp(type, "igGuiEventFocusInputPressed") && signal == 8;
         if (confirm && ranked_button && !ranked_entry_allowed()) return;
         /* The background search: pressed again while it runs, it stops; else on to the mode select. */
@@ -3731,8 +5551,7 @@ static void ABI placeable_event(void *self, void *event) {
             }
         }
     }
-    /* Found rooms used to block Back (no leaving mid-matchmaking); players may cancel or go back
-     * again (20/11): the server handles a departure (room-left, found-room rule). */
+    /* All other inputs and genuine room departures keep their native path. */
     const char *previous = dispatch_approved_party;
     if (approval[0]) dispatch_approved_party = approval;
     native_placeable_event(self, event);
@@ -3781,6 +5600,8 @@ static char *extend(const char *raw, unsigned limit, uint64_t token, int mode, i
 static void *ABI register_client(void **result, void *self, const char *raw, unsigned limit) {
     pthread_mutex_lock(&mode_lock);
     if (!requeued_room && !matchmaking_room) reset_locked();
+    const uint64_t generation=session_generation, promoting=lobby_promotion.room;
+    const uint64_t detached=lobby_guest.detached ? lobby_guest.room : 0, ticket=lobby_guest.host;
     /* Leader searches snapshot the follower's capability before its native lobby reloads. */
     if (!registration_nonce && itemless_client_available()) registration_nonce = nonce();
     uint64_t token = itemless_client_available() ? registration_nonce : 0;
@@ -3792,6 +5613,17 @@ static void *ABI register_client(void **result, void *self, const char *raw, uns
     pthread_mutex_unlock(&mode_lock);
     fprintf(stderr, "Public ITEMLESS: registering compatibility=%d\n", doc != NULL);
     void *r = native_register(result, self, doc ? doc : raw, doc ? (unsigned)strlen(doc)+1 : limit);
+    /* This only records that registration was submitted. Native completion
+     * and host role on the manager's active session are checked separately. */
+    if ((promoting || detached) && result && *result) {
+        pthread_mutex_lock(&mode_lock);
+        if (detached && generation==session_generation && detached==lobby_guest.room &&
+            ticket==lobby_guest.host && lobby_guest.detached &&
+            (doc || (!confirmed_itemless && !confirmed_ranked))) lobby_guest.registered=1;
+        if (promoting && generation==session_generation && promoting==lobby_promotion.room &&
+            (doc || (!confirmed_itemless && !confirmed_ranked))) lobby_promotion.registered=1;
+        pthread_mutex_unlock(&mode_lock);
+    }
     free(doc);
     return r;
 }
@@ -3816,6 +5648,15 @@ static int matchmaking_party_host(char host_name[24]) {
     return role;
 }
 static void *ABI start_search(void **result, void *self, const char *raw, unsigned limit, void *response) {
+    pthread_mutex_lock(&mode_lock);
+    int hold=(guest_holding_locked(lobby_guest.room) || transport_close_locked(matchmaking_room,check_clock()) ||
+              guest_return_pending_locked(0)) && check_clock()>=vote_back_until;
+    pthread_mutex_unlock(&mode_lock);
+    if (hold && !runtime_replay_race_active() && !runtime_online_mode_race_running() &&
+        !runtime_room_mode_race_frozen()) {
+        *result=NULL;
+        return result;
+    }
     /* The host just left the queue. Native recreates the party and auto-issues start_search with
      * the guest's own (default Casual) mode. Swallow that one automatic search; do_queue_abort
      * handles the return to ModeSelect / Waiting on host. A real Play press later is not suppressed. */
@@ -3922,7 +5763,6 @@ static void *ABI cancel_search(void **result, void *self, uint64_t id, void *res
  * The room id is STICKY: native Quit calls cancel_search/reset before menu_return, so
  * matchmaking_room is often already 0 by the time the leave hook runs. Both menu_return and
  * leave_lobby can fire for one exit; report once. */
-static volatile int room_left_reported; /* reset on join, dedups the two leave hooks */
 void runtime_public_itemless_prepare_host_quit(void) {
     const uint64_t room = __atomic_load_n(&left_room_pending, __ATOMIC_SEQ_CST);
     if (!room || room == prepromoted_room || !runtime_replay_race_active()) return;
@@ -3942,7 +5782,15 @@ void runtime_public_itemless_begin_race_quit(void) {
     __atomic_store_n(&local_race_quitting,1,__ATOMIC_RELEASE);
     runtime_public_itemless_prepare_host_quit();
 }
-static void notify_room_left(void) {
+static void notify_room_left(void) { notify_room_left_via("native"); }
+static void notify_room_left_via(const char *via) {
+    pthread_mutex_lock(&mode_lock);
+    if (vote_back_until && check_clock()<vote_back_until) via="back";
+    vote_listener_hint=vote_listener_until=0;
+    vote_recovery_room=0;
+    clear_lobby_promotion_locked();
+    clear_lobby_guest_locked();
+    pthread_mutex_unlock(&mode_lock);
     const uint64_t room = __atomic_load_n(&left_room_pending, __ATOMIC_SEQ_CST);
     const int keep_party = !entry_private && __atomic_load_n(&party_at_entry,__ATOMIC_SEQ_CST) > 1;
     /* A queue exit can follow an earlier room exit. Keep its premade session
@@ -3966,8 +5814,8 @@ static void notify_room_left(void) {
     __atomic_store_n(&left_room_pending, 0, __ATOMIC_SEQ_CST);
     const char *me = runtime_np_get_online_name();
     char target[512], body[64];
-    snprintf(target, sizeof target, "/ryunet/room-left?name=%s&room=%llu",
-             me ? me : "", (unsigned long long)room);
+    snprintf(target, sizeof target, "/ryunet/room-left?name=%s&room=%llu&via=%s",
+             me ? me : "", (unsigned long long)room,via);
     const int status = runtime_ryunet_request("POST", target, body, sizeof body);
     if (status == 200) {
         /* The found room ended, not the menu party. Clear queue tracking even for solo entrants. */
@@ -3975,14 +5823,19 @@ static void notify_room_left(void) {
         __atomic_store_n(&party_exit_sent,1,__ATOMIC_SEQ_CST);
         send_confirmed_departure(room);
     }
-    fprintf(stderr, "Online party: room-left room=%llu status=%d\n",
-            (unsigned long long)room, status);
+    fprintf(stderr, "Online party: room-left room=%llu status=%d via=%s\n",
+            (unsigned long long)room, status,via);
 }
 static void *ABI leave_lobby(void **result, void *self, uint64_t id) {
     pthread_mutex_lock(&mode_lock);
     const int stale = id && (id == requeued_room || (matchmaking_room && matchmaking_room != id));
     pthread_mutex_unlock(&mode_lock);
     if (stale) return native_leave(result, self, id);
+    if (result && !runtime_replay_race_active() && !runtime_online_mode_race_running() &&
+        !runtime_room_mode_race_frozen() && retain_vote_guest(id,1)) {
+        *result=NULL;
+        return result;
+    }
     notify_room_left();
     /* This callback decodes the leave reply; scene teardown belongs to menu return. */
     void *value = native_leave(result, self, id);
@@ -4020,6 +5873,10 @@ static int accept_entry(void *owner, uint64_t room, const char *confirmation_doc
     }
     const int party_guest=runtime_room_mode_following();
     pthread_mutex_lock(&mode_lock);
+    if (lobby_promotion.room && (room!=lobby_promotion.room || owner!=matchmaking_owner || entry)) {
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
     if (!searching && !matchmaking_search && !(allow_party && party_guest) &&
         !(matchmaking_room==room && matchmaking_owner==owner)) {
         pthread_mutex_unlock(&mode_lock);
@@ -4042,6 +5899,11 @@ static int accept_entry(void *owner, uint64_t room, const char *confirmation_doc
     int ranked_mode_ok = !wants_ranked || confirmation_mode(confirmation_doc, "octr_ranked_v1", room, token, selected);
     int valid = ((!itemless_advertised && !wants_itemless) || itemless_valid) &&
                 ((!ranked_advertised && !wants_ranked) || (ranked_valid && ranked_mode_ok));
+    if (room && room==confirmed_room && (entry==2 || lobby_promotion.room || lobby_guest.room ||
+        runtime_json_field(confirmation_doc,"octr_listener_pending") ||
+        runtime_json_field(confirmation_doc,"octr_listener_ready")))
+        valid=valid && (!confirmed_ranked || ranked_advertised) &&
+              (!confirmed_itemless || itemless_advertised);
     if (valid && (itemless_advertised || ranked_advertised)) {
         confirmed_room = room; room_owner = owner;
         confirmed_itemless = itemless_advertised;
@@ -4053,6 +5915,8 @@ static int accept_entry(void *owner, uint64_t room, const char *confirmation_doc
         confirmed_itemless = confirmed_ranked = 0;
     }
     if (valid) {
+        if (room!=matchmaking_room) clear_lobby_promotion_locked();
+        if (room!=matchmaking_room || entry==2) clear_lobby_guest_locked();
         clear_room_private(party_manager ? *party_manager : NULL);
         const char *waiting = runtime_json_field(confirmation_doc, "octr_waiting_for_opponent");
         int count = 0;
@@ -4071,17 +5935,53 @@ static int accept_entry(void *owner, uint64_t room, const char *confirmation_doc
             public_search_since = !matchmaking_room && search_mark > elapsed_ms ? search_mark - elapsed_ms : check_clock();
         }
         __atomic_store_n(&waiting_for_opponent, count, __ATOMIC_RELEASE);
+        const char *recovery=runtime_json_field(confirmation_doc,"octr_vote_recover");
+        const uint64_t previous_recovery=vote_recovery_room;
+        vote_recovery_room=count && ranked_valid && recovery && !strncmp(recovery,"true",4) ? room : 0;
+        if (previous_recovery==room && !vote_recovery_room && room &&
+            lobby_guest.room==room && lobby_guest.recovering) {
+            const uint64_t protect=check_clock()+10000;
+            lobby_guest.stable_until=protect;
+            if (lobby_guest.until<protect) lobby_guest.until=protect;
+        }
+        if (vote_recovery_room) {
+            vote_transport_until=0;
+            vote_listener_hint=vote_listener_until=0;
+            if (room!=previous_recovery || entry==2 ||
+                (lobby_guest.room==room && runtime_json_field(confirmation_doc,"octr_listener_pending") &&
+                 vote_number(runtime_json_field(confirmation_doc,"octr_listener_pending"),0)!=lobby_guest.host)) {
+                vote_paused_at=vote_paused_host=0;
+                ++vote_epoch;
+                vote_guard_until=check_clock()+VOTE_RENEW_MS;
+                pthread_mutex_lock(&ranked_clock_lock);
+                ranked_clock_at=0;
+                pthread_mutex_unlock(&ranked_clock_lock);
+            }
+            checked_room=0;
+            __atomic_store_n(&short_sent_room,0,__ATOMIC_SEQ_CST);
+        } else if (room && room==previous_recovery) {
+            /* Ignore a paused reply from before release. A live heartbeat
+             * now has to confirm that the minimum is connected again. */
+            ++vote_epoch;
+            vote_paused_at=vote_paused_host=0;
+            pthread_mutex_lock(&ranked_clock_lock);
+            ranked_clock_at=0;
+            pthread_mutex_unlock(&ranked_clock_lock);
+        }
         arm_party_return();
         if (matchmaking_room != room) {
             __atomic_store_n(&local_race_quitting,0,__ATOMIC_RELEASE);
             __atomic_store_n(&had_public_race,0,__ATOMIC_RELEASE);
         }
         matchmaking_room = room;
+        runtime_ranked_vote_accept(room, confirmation_doc, ranked_advertised);
         __atomic_store_n(&left_room_pending, room, __ATOMIC_SEQ_CST); /* sticky across reset */
         __atomic_store_n(&room_left_reported, 0, __ATOMIC_SEQ_CST); /* new room: allow a leave notice */
         matchmaking_owner = owner;
         matchmaking_search = 0;
-        if (entry==2) matchmaking_created=1;
+        if (entry)
+            matchmaking_created=entry==2;
+        if (entry) lobby_join_search=0;
     }
     pthread_mutex_unlock(&mode_lock);
     if (!valid) {
@@ -4107,8 +6007,13 @@ static int accept(void *owner, uint64_t room, const char *doc, unsigned length) 
 }
 static void ABI joined(void *self, uint64_t search, uint64_t room, const char *host, unsigned hn, const char *confirmation_doc, unsigned bn) {
     const uint64_t host_pid=lobby_host_pid(host);
-    if (host_pid) race_lobby_host_pid=host_pid;
     if (!accept_entry(self, room, confirmation_doc, bn,1)) return;
+    pthread_mutex_lock(&mode_lock);
+    if (room==matchmaking_room && self==matchmaking_owner && !matchmaking_created) {
+        lobby_join_search=search;
+        if (host_pid) __atomic_store_n(&race_lobby_host_pid,host_pid,__ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&mode_lock);
     void *manager=match_session_manager ? *match_session_manager : NULL;
     if (manager && (ptr(manager,0x18) || ptr(manager,0x20))) {
         /* Join must reuse the session published by the pending native HostSession task. */
@@ -4224,22 +6129,195 @@ static void apply_room_update(uint64_t room, uint64_t version, const char *doc, 
         snprintf(message, sizeof message, "Player %" PRIu64 " left", pid);
     bbgpu_notify("Matchmaking", message, "", 7, NULL, 0);
 }
+/* Save only accepted documents. A newer same-host update replaces the pending
+ * roster but must never extend the deadline or restart the native task. */
+static void stage_lobby_create_locked(uint64_t search, uint64_t room, uint64_t version, uint64_t host_pid,
+                                      const char *host, unsigned hn, const char *doc, unsigned bn) {
+    struct LobbyPromotion *p=&lobby_promotion;
+    if (!p->room) {
+        const uint64_t now=check_clock();
+        *p=(struct LobbyPromotion){.room=room,.host=host_pid,.until=now+10000,
+            .limit=vote_recovery_room==room ? now+VOTE_TRANSFER_MAX_MS : 0};
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " preparing lobby host version=%" PRIu64 "\n",room,version);
+    }
+    free(p->create);
+    p->create=NULL;
+    if (!host_pid || !host || !hn || hn>65536 || !doc || bn>65536 ||
+        !native_start_match_host || !native_create || !match_session_manager) return;
+    struct PendingLobbyCreate *next=malloc(sizeof *next+hn+bn+2);
+    if (!next) return;
+    *next=(struct PendingLobbyCreate){room,search,version,hn,bn};
+    memcpy(next->docs,host,hn);
+    next->docs[hn]=0;
+    memcpy(next->docs+hn+1,doc,bn+1);
+    p->create=next;
+    if (last_departure_room!=room || version>last_departure_version) {
+        last_departure_room=room;
+        last_departure_version=version;
+        last_departure_pid=0;
+    }
+}
+
+/* Lobby callbacks and this tick run on the game thread. Native calls can
+ * synchronously retire an owner, start a registration, or report a real exit.
+ * Never hold mode_lock across those calls or reuse the previous owner after one. */
+static int step_lobby_promotion(uint64_t now) {
+    const int racing=runtime_replay_race_active() || runtime_online_mode_race_running();
+    pthread_mutex_lock(&mode_lock);
+    struct LobbyPromotion *p=&lobby_promotion;
+    const uint64_t room=p->room;
+    if (!room) {
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
+    if (racing) {
+        /* Never send a lobby-state CreateLobby after the race has begun.
+         * Leave any subsequent race promotion to the normal racing path. */
+        clear_lobby_promotion_locked();
+        matchmaking_created=0;
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    if (room!=matchmaking_room || !matchmaking_created ||
+        __atomic_load_n(&queue_abort_pending,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)!=room ||
+        __atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE)!=p->host) {
+        clear_lobby_promotion_locked();
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    if (p->create && p->until<=now+2000 && p->until<p->limit)
+        renew_transfer_locked(room,p->host,now,p->limit,&p->until);
+    if (!p->create || now>=p->until) {
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " lobby host %s\n",room,
+                p->create ? "listener timed out" : "preparation failed");
+        clear_lobby_promotion_locked();
+        pthread_mutex_unlock(&mode_lock);
+        runtime_public_itemless_abort_queue();
+        notify_room_left_via("host_timeout");
+        notice("Could not take over the matchmaking lobby. Please search again.");
+        return 1;
+    }
+    void *manager=match_session_manager ? *match_session_manager : NULL;
+    if (!manager || ptr(manager,0x18) || ptr(manager,0x20)) {
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    void *session=ptr(manager,0x28);
+    void *connection=session ? ptr(session,0x10) : NULL;
+    int role=0;
+    if (connection) memcpy(&role,(unsigned char *)connection+0x118,sizeof role);
+    if (role!=1) {
+        int start=(!session || connection) && now>=p->retry_at;
+        if (start) p->retry_at=now+1000;
+        pthread_mutex_unlock(&mode_lock);
+        if (start) native_start_match_host(manager);
+        return 1;
+    }
+    /* Resolve the current owner from the same idle manager as the listener.
+     * A destroyed guest must have registered its replacement on this very
+     * generation. A task handle by itself is never proof of host readiness. */
+    unsigned char *owner=ptr(manager,0x10);
+    if (!owner || (p->detached ? !p->registered : owner!=matchmaking_owner)) {
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    uint64_t current=0;
+    memcpy(&current,owner+0x958,sizeof current);
+    if (current && current!=room) {
+        pthread_mutex_unlock(&mode_lock);
+        return 1;
+    }
+    matchmaking_owner=owner;
+    if (confirmed_room==room) room_owner=owner;
+    struct PendingLobbyCreate *ready=p->create;
+    p->create=NULL;
+    clear_lobby_promotion_locked();
+    promoted_room=room;
+    promoted_guard_until=now+2000;
+    pthread_mutex_unlock(&mode_lock);
+    const char *doc=ready->docs+ready->host_len+1;
+    fprintf(stderr,"Matchmaking: room %" PRIu64 " native lobby host ready version=%" PRIu64 "\n",room,ready->version);
+    native_create(owner,ready->search,room,ready->version,ready->docs,ready->host_len,doc,ready->backend_len);
+    apply_room_update(room,ready->version,doc,0);
+    free(ready);
+    return 1;
+}
+
+/* A native guest object can retire even before the election arrives. In
+ * that gap no callback pointer is a safe owner. Require the pending/ready
+ * listener of this very ballot, then verify the usual admission token. */
+static uint64_t listener_pid(const char *value);
+static int held_listener(const char *doc,unsigned length,uint64_t seed,uint64_t pid,int promote) {
+    if (!seed || !pid || !doc || length>65536 || strnlen(doc,(size_t)length+1)!=length ||
+        vote_number(runtime_json_field(doc,"octr_vote_seed"),0)!=seed ||
+        runtime_json_field(doc,"octr_departed_pid") || runtime_json_field(doc,"octr_party_return") ||
+        runtime_json_field(doc,"octr_requeue")) return 0;
+    const char *waiting=runtime_json_field(doc,"octr_waiting_for_opponent");
+    const char *hold=runtime_json_field(doc,"octr_vote_recover");
+    const char *pending=runtime_json_field(doc,"octr_listener_pending");
+    const char *ready=runtime_json_field(doc,"octr_listener_ready");
+    return waiting && !strncmp(waiting,"true",4) && hold && !strncmp(hold,"true",4) &&
+           !!pending!=!!ready && (!promote || pending) && listener_pid(pending ? pending : ready)==pid;
+}
 static void ABI created(void *self, uint64_t search, uint64_t room, uint64_t version, const char *host, unsigned hn, const char *confirmation_doc, unsigned bn) {
+    if (!host || hn>65536 || strnlen(host,(size_t)hn+1)!=hn) return;
     const uint64_t host_pid=lobby_host_pid(host);
     const int racing=runtime_replay_race_active() || runtime_online_mode_race_running();
+    pthread_mutex_lock(&mode_lock);
+    const int detached=lobby_guest.detached && !matchmaking_owner;
+    const int registered=detached && lobby_guest.registered;
+    if (detached) {
+        if (racing || runtime_room_mode_race_frozen() || !guest_holding_locked(room) ||
+            !seated_ballot_locked(room,check_clock()) || !version || version<lobby_guest.version ||
+            host_pid==lobby_guest.host || !held_listener(confirmation_doc,bn,vote_seed,host_pid,1)) {
+            pthread_mutex_unlock(&mode_lock);
+            return;
+        }
+        self=NULL;
+    }
+    const int promoting=!racing && room && matchmaking_room==room && matchmaking_owner==self &&
+                        !matchmaking_created && host_pid;
+    const int obsolete=promoting && room==last_departure_room && version<last_departure_version;
+    pthread_mutex_unlock(&mode_lock);
+    if (obsolete) return;
     if (racing) {
         uint64_t current;
         memcpy(&current,(unsigned char *)self+0x958,sizeof current);
         if (!room || current!=room) return;
+        pthread_mutex_lock(&mode_lock);
+        const int stale=room==last_departure_room && version<last_departure_version;
+        pthread_mutex_unlock(&mode_lock);
+        if (stale) return;
     }
     if (!accept_entry(self, room, confirmation_doc, bn,2)) return;
     pthread_mutex_lock(&mode_lock);
+    /* A guest can itself be promoted before connecting to the previous successor. */
+    if (racing && matchmaking_room==room && matchmaking_owner==self) clear_race_join_locked();
     free(pending_lobby_join);
     pending_lobby_join=NULL;
+    if (promoting) {
+        if (matchmaking_room==room && matchmaking_owner==self && matchmaking_created) {
+            prepare_requeue_host=0;
+            free(pending_lobby_create);
+            pending_lobby_create=NULL;
+            __atomic_store_n(&race_lobby_host_pid,host_pid,__ATOMIC_RELEASE);
+            stage_lobby_create_locked(search,room,version,host_pid,host,hn,confirmation_doc,bn);
+            if (detached) {
+                lobby_promotion.detached=1;
+                lobby_promotion.registered=registered;
+                vote_restore_screen=1;
+            }
+        }
+        pthread_mutex_unlock(&mode_lock);
+        return;
+    }
     pthread_mutex_unlock(&mode_lock);
-    if (racing && host_pid && race_lobby_host_pid && host_pid!=race_lobby_host_pid)
-        race_handoff_departed_pid=race_lobby_host_pid;
-    if (host_pid) race_lobby_host_pid=host_pid;
+    const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+    if (racing && host_pid && previous && host_pid!=previous)
+        race_handoff_departed_pid=previous;
+    if (host_pid) __atomic_store_n(&race_lobby_host_pid,host_pid,__ATOMIC_RELEASE);
     apply_room_update(room, version, confirmation_doc, 0);
     /* A promotion updates the current room. Native create also enters lobby state 8. */
     if (racing) {
@@ -4290,7 +6368,24 @@ static void ABI start_match_host_original(void *manager) {
     start_host_begin(manager,0);
 }
 static void ABI start_match_host_guarded(void *manager) {
+    const int lobby=!runtime_replay_race_active() && !runtime_online_mode_race_running() &&
+                    !runtime_room_mode_race_frozen();
     pthread_mutex_lock(&mode_lock);
+    if (lobby && manager && match_session_manager && *match_session_manager==manager &&
+        lobby_guest_current_locked(matchmaking_room) && check_clock()>=vote_back_until &&
+        !lobby_guest.room && ptr(manager,0x10)==matchmaking_owner &&
+        transfer_locked(matchmaking_room,check_clock()) &&
+        (check_clock()<vote_transport_until || check_clock()<vote_listener_until)) {
+        pthread_mutex_unlock(&mode_lock);
+        return;
+    }
+    if (lobby && lobby_guest.room && manager && match_session_manager && *match_session_manager==manager &&
+        (lobby_guest.detached || ptr(manager,0x10)==lobby_guest.owner) &&
+        guest_holding_locked(lobby_guest.room)) {
+        if (lobby_guest.attempts) lobby_guest.fallback=1;
+        pthread_mutex_unlock(&mode_lock);
+        return;
+    }
     const int joining=race_join_room && race_join_room==matchmaking_room && check_clock()<race_join_until &&
                       !local_race_quitting;
     int tell=0;
@@ -4308,16 +6403,140 @@ static void ABI start_match_host_guarded(void *manager) {
     start_match_host_original(manager);
 }
 
-static void ABI updated(void *self, uint64_t room, uint64_t version, const char *host, unsigned hn, const char *confirmation_doc, unsigned bn) {
-    uint64_t current = 0;
-    memcpy(&current, (unsigned char *)self + 0x958, 8);
+/* Only positive, unquoted decimal IDs. Backend fields are independent of the
+ * host document and must identify the same listener. */
+static uint64_t listener_pid(const char *value) {
+    if (!value || *value<'1' || *value>'9') return 0;
+    uint64_t pid=0;
+    while (*value>='0' && *value<='9') {
+        unsigned digit=(unsigned)(*value++-'0');
+        if (pid>(UINT64_MAX-digit)/10) return 0;
+        pid=pid*10+digit;
+    }
+    while (isspace((unsigned char)*value)) ++value;
+    return *value==',' || *value=='}' ? pid : 0;
+}
+
+/* Run only for an admitted update of an already tracked guest. The ready
+ * push can arrive first. Consume the pending document here so native code
+ * never caches unready listener data under the final version number. */
+static int stage_lobby_guest(void *self, uint64_t room, uint64_t version, uint64_t pid,
+                             const char *host, unsigned hn, const char *doc, unsigned bn) {
+    const char *waiting=runtime_json_field(doc,"octr_listener_pending");
+    const char *ready=runtime_json_field(doc,"octr_listener_ready");
     pthread_mutex_lock(&mode_lock);
+    struct LobbyGuest *g=&lobby_guest;
+    uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+    const int handover=!self && pid!=g->host && version>g->version &&
+        held_listener(doc,bn,vote_seed,pid,0);
+    const int detached=!self && !matchmaking_owner && g->detached && g->room==room &&
+        ((ready && !waiting && pid==g->host && version>=g->version) || handover) && guest_holding_locked(room);
+    const int registered=detached && g->registered;
+    if (!self && !detached) {
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
+    if (!pid || !previous || (!native_join_match_host && !(lobby_join_search && native_join)) ||
+        (!detached && !lobby_guest_live_locked(self,room)) ||
+        (!waiting && !ready) || runtime_json_field(doc,"octr_departed_pid") ||
+        (previous==pid && !g->room)) {
+        pthread_mutex_unlock(&mode_lock);
+        return 0;
+    }
+    if (g->room && g->host!=pid) clear_lobby_guest_locked();
+    if (!g->room) {
+        *g=(struct LobbyGuest){.owner=self,.room=room,.host=pid,.version=version,
+            .detached=detached,.registered=registered,.menu_returned=detached,
+            .until=check_clock()+(vote_recovery_room==room ? 35000 : 12000)};
+        if (detached) __atomic_store_n(&race_lobby_host_pid,pid,__ATOMIC_RELEASE);
+        if (vote_recovery_room==room)
+            fprintf(stderr,"Ranked guest recovery: room %" PRIu64 " waiting for host %" PRIu64 " version=%" PRIu64 "\n",room,pid,version);
+    }
+    if (vote_recovery_room==room && !g->recovering) {
+        g->recovering=1;
+        g->until=check_clock()+VOTE_RENEW_MS;
+        g->limit=check_clock()+VOTE_TRANSFER_MAX_MS;
+    }
+    if (ready && (!g->ready || (g->recovering && !g->bound && g->attempts)) &&
+        g->owner==self && g->room==room && version>=g->version) {
+        struct PendingLobbyCreate *payload=malloc(sizeof *payload+hn+bn+2);
+        if (!payload) {
+            pthread_mutex_unlock(&mode_lock);
+            return 1;
+        }
+        *payload=(struct PendingLobbyCreate){room,lobby_join_search,version,hn,bn};
+        memcpy(payload->docs,host,hn);
+        payload->docs[hn]=0;
+        memcpy(payload->docs+hn+1,doc,bn+1);
+        if (!g->ready) {
+            g->until=check_clock()+(g->recovering ? VOTE_RENEW_MS : 20000);
+            if (g->limit && g->until>g->limit) g->until=g->limit;
+        }
+        free(g->ready);
+        g->ready=payload;
+        g->version=version;
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " guest listener ready version=%" PRIu64
+                " pid=%" PRIu64 "\n",room,version,pid);
+    }
+    int consumed=waiting || (g->ready && g->ready->search && native_join);
+    pthread_mutex_unlock(&mode_lock);
+    return consumed;
+}
+
+static void ABI updated(void *self, uint64_t room, uint64_t version, const char *host, unsigned hn, const char *confirmation_doc, unsigned bn) {
+    if (!host || hn>65536 || strnlen(host,(size_t)hn+1)!=hn) return;
+    uint64_t current = 0;
+    pthread_mutex_lock(&mode_lock);
+    /* A guest's owner can disappear after the pending notice but before
+     * ready. Authorize the same listener against the retained ticket. Never
+     * dereference the retired callback owner, or issue native calls until
+     * the manager supplies its registered replacement in step_lobby_guest. */
+    if (lobby_guest.detached && !matchmaking_owner) {
+        const uint64_t expected=lobby_guest.host;
+        const uint64_t next=lobby_host_pid(host);
+        const int replacing=next && next!=expected && version>lobby_guest.version &&
+            seated_ballot_locked(room,check_clock());
+        const int electing=lobby_guest.awaiting_election;
+        const int releasing=lobby_guest.recovering && lobby_guest.ready && vote_recovery_room==room;
+        const uint64_t seed=vote_seed;
+        const int pending=(!lobby_guest.ready || releasing || replacing) && lobby_join_search && native_join &&
+            version>=lobby_guest.version && guest_holding_locked(room) &&
+            (room!=last_departure_room || version>=last_departure_version);
+        pthread_mutex_unlock(&mode_lock);
+        if (!pending || !confirmation_doc || bn>65536 || strnlen(confirmation_doc,(size_t)bn+1)!=bn ||
+            runtime_replay_race_active() || runtime_online_mode_race_running() || runtime_room_mode_race_frozen()) return;
+        if (replacing) {
+            if (held_listener(confirmation_doc,bn,seed,next,0) && accept(NULL,room,confirmation_doc,bn))
+                stage_lobby_guest(NULL,room,version,next,host,hn,confirmation_doc,bn);
+            return;
+        }
+        if (electing || next!=expected || runtime_json_field(confirmation_doc,"octr_listener_pending") ||
+            runtime_json_field(confirmation_doc,"octr_departed_pid") || runtime_json_field(confirmation_doc,"octr_requeue") ||
+            runtime_json_field(confirmation_doc,"octr_party_return")) return;
+        if (releasing) {
+            if (seed && !runtime_json_field(confirmation_doc,"octr_listener_ready") &&
+                !runtime_json_field(confirmation_doc,"octr_vote_recover") &&
+                vote_number(runtime_json_field(confirmation_doc,"octr_vote_seed"),0)==seed)
+                accept(NULL,room,confirmation_doc,bn);
+            return;
+        }
+        if (listener_pid(runtime_json_field(confirmation_doc,"octr_listener_ready"))!=expected) return;
+        if (accept(NULL,room,confirmation_doc,bn))
+            stage_lobby_guest(NULL,room,version,expected,host,hn,confirmation_doc,bn);
+        return;
+    }
     int requeued = requeued_room && requeued_room == room;
     int tracked = matchmaking_room == room && matchmaking_owner == self;
+    const uint64_t pending_listener=tracked && lobby_join_search && native_join &&
+        !lobby_guest.ready && guest_holding_locked(room) && version>=lobby_guest.version ?
+        lobby_guest.host : 0;
     int stale = (matchmaking_search && !matchmaking_room) ||
+        ((lobby_promotion.room || lobby_guest.room) && !tracked) ||
+        (promoted_room==room && !tracked && check_clock()<promoted_guard_until) ||
         (room == last_departure_room && version < last_departure_version);
     pthread_mutex_unlock(&mode_lock);
     if (stale) return;
+    memcpy(&current, (unsigned char *)self + 0x958, 8);
     const char *party_return = confirmation_doc && bn <= 65536 && strnlen(confirmation_doc,(size_t)bn+1) == bn
         ? runtime_json_field(confirmation_doc,"octr_party_return") : NULL;
     if ((tracked || (room && current == room && !requeued)) && party_return &&
@@ -4327,36 +6546,91 @@ static void ABI updated(void *self, uint64_t room, uint64_t version, const char 
         return;
     }
     if (requeued || (current != room && (current || !tracked))) return; /* A delayed update must not replace a different lobby. */
+    if (!confirmation_doc || bn>65536 || strnlen(confirmation_doc,(size_t)bn+1)!=bn) return;
+    const char *waiting=runtime_json_field(confirmation_doc,"octr_listener_pending");
+    const char *ready=runtime_json_field(confirmation_doc,"octr_listener_ready");
+    if (waiting || ready) {
+        /* Some native disconnects clear the old room number in-place
+         * before the verified ready message reaches that same owner. */
+        if (!current && pending_listener && ready && !waiting &&
+            listener_pid(ready)==pending_listener && lobby_host_pid(host)==pending_listener)
+            current=room;
+        /* The original connection may clear its native id even before
+         * pending. Only the same admitted owner, ballot and new listener
+         * can recover it. accept() still verifies the registration token. */
+        if (!current && tracked && !pending_listener && !!waiting!=!!ready) {
+            const uint64_t pid=listener_pid(ready ? ready : waiting);
+            const char *recovery=runtime_json_field(confirmation_doc,"octr_vote_recover");
+            const char *held=runtime_json_field(confirmation_doc,"octr_waiting_for_opponent");
+            const uint64_t seed=vote_number(runtime_json_field(confirmation_doc,"octr_vote_seed"),0);
+            if (pid && lobby_host_pid(host)==pid && recovery && !strncmp(recovery,"true",4) &&
+                held && !strncmp(held,"true",4) && !runtime_json_field(confirmation_doc,"octr_departed_pid") &&
+                !runtime_json_field(confirmation_doc,"octr_requeue") && !party_return &&
+                !runtime_replay_race_active() && !runtime_online_mode_race_running() &&
+                !runtime_room_mode_race_frozen()) {
+                pthread_mutex_lock(&mode_lock);
+                const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+                if (previous && previous!=pid && seed && same_ballot_locked(seed) &&
+                    lobby_join_search && native_join && !lobby_guest.room && check_clock()>=vote_back_until &&
+                    lobby_guest_live_locked(self,room)) current=room;
+                pthread_mutex_unlock(&mode_lock);
+            }
+        }
+        if (!tracked || !room || current!=room || !version || (waiting && ready) ||
+            !host || !hn || hn>65536 || strnlen(host,(size_t)hn+1)!=hn ||
+            __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)!=room ||
+            __atomic_load_n(&room_left_reported,__ATOMIC_ACQUIRE)) return;
+        uint64_t pid=listener_pid(ready ? ready : waiting);
+        if (!pid || pid!=lobby_host_pid(host)) return;
+        /* A ready push can overtake the first, pre-sync roster. Do not
+         * regress native listener data when that older document arrives. */
+        pthread_mutex_lock(&mode_lock);
+        int obsolete=!matchmaking_created && room==last_departure_room &&
+            version==last_departure_version &&
+            __atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE)==pid &&
+            (!lobby_guest.room || (lobby_guest.ready && (waiting || lobby_guest.bound ||
+                (lobby_guest.recovering && !vote_recovery_room))));
+        pthread_mutex_unlock(&mode_lock);
+        if (obsolete) return;
+    }
     if (accept(self, room, confirmation_doc, bn)) {
         const char *field = runtime_json_field(confirmation_doc, "octr_requeue");
         int requeue = field && !strncmp(field, "true", 4);
+        pthread_mutex_lock(&mode_lock);
+        if (!requeue && room && room==lobby_promotion.room) {
+            uint64_t pid=lobby_host_pid(host);
+            if (pid==lobby_promotion.host || !pid) {
+                if (lobby_promotion.create && pid && version>=lobby_promotion.create->version)
+                    stage_lobby_create_locked(lobby_promotion.create->search,room,version,pid,host,hn,confirmation_doc,bn);
+                pthread_mutex_unlock(&mode_lock);
+                return;
+            }
+            /* Another successor was selected before our listener became ready. */
+            clear_lobby_promotion_locked();
+            matchmaking_created=0;
+        }
+        pthread_mutex_unlock(&mode_lock);
         apply_room_update(room, version, confirmation_doc, requeue);
         if (requeue) return;
         if (current == room) {
             const uint64_t new_host=lobby_host_pid(host);
             const int racing=runtime_replay_race_active() || runtime_online_mode_race_running();
-            const int changed=racing && new_host && race_lobby_host_pid && new_host!=race_lobby_host_pid;
-            if (changed) race_handoff_departed_pid=race_lobby_host_pid;
-            native_update(self, room, version, host, hn, confirmation_doc, bn);
-            if (new_host) race_lobby_host_pid=new_host;
-            if (changed && handoff_setting(&HO.enabled) && native_join_match_host && race_join_state_call && !race_join_room) {
-                void *candidate=match_session_manager && *match_session_manager ? *match_session_manager : NULL;
-                void *session=candidate ? ptr(candidate,0x28) : NULL;
-                race_join_old_connection=session ? ptr(session,0x10) : NULL;
-                memcpy(race_join_state_call,"\x90\x90\x90\x90\x90",5);
-                race_join_room=room;
-                race_join_until=check_clock()+20000;
-                race_join_self=self;
-                free(race_join_host);
-                free(race_join_doc);
-                race_join_host=copy_text(host,hn);
-                race_join_doc=copy_text(confirmation_doc,bn);
-                race_join_blocked=0;
-                race_join_attempts=1;
-                race_join_retry_at=0;
-                fprintf(stderr,"Matchmaking: room %" PRIu64 " guest joining promoted host pid=%" PRIu64 " during race\n",room,new_host);
-                native_join_match_host(self,room,host,confirmation_doc);
+            int consumed=tracked && !racing && !runtime_room_mode_race_frozen() &&
+                stage_lobby_guest(self,room,version,new_host,host,hn,confirmation_doc,bn);
+            const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+            const int changed=racing && new_host && previous && new_host!=previous;
+            const int enabled=changed && handoff_setting(&HO.enabled);
+            pthread_mutex_lock(&mode_lock);
+            if (matchmaking_room==room && matchmaking_owner==self) {
+                if (changed) {
+                    race_handoff_departed_pid=previous;
+                    if (enabled) queue_guest_join_locked(self,room,host,hn,confirmation_doc,bn,check_clock());
+                    else clear_race_join_locked();
+                }
+                if (new_host) __atomic_store_n(&race_lobby_host_pid,new_host,__ATOMIC_RELEASE);
             }
+            pthread_mutex_unlock(&mode_lock);
+            if (!consumed) native_update(self, room, version, host, hn, confirmation_doc, bn);
         }
     }
 }
@@ -4364,7 +6638,16 @@ static void ABI merged(void *self, uint64_t search, uint64_t from, uint64_t to, 
     uint64_t current = 0;
     memcpy(&current, (unsigned char *)self + 0x958, 8);
     if (current != from) return;
-    if (accept(self, to, confirmation_doc, bn)) native_merge(self, search, from, to, host, hn, confirmation_doc, bn);
+    if (!host || hn>65536 || strnlen(host,(size_t)hn+1)!=hn) return;
+    if (!accept(self, to, confirmation_doc, bn)) return;
+    pthread_mutex_lock(&mode_lock);
+    if (to==matchmaking_room && self==matchmaking_owner && from!=to) {
+        matchmaking_created=0;
+        lobby_join_search=search;
+        __atomic_store_n(&race_lobby_host_pid,lobby_host_pid(host),__ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&mode_lock);
+    native_merge(self, search, from, to, host, hn, confirmation_doc, bn);
 }
 
 /* A native lobby's lifetime, not map transitions, owns its confirmation. */
@@ -4375,11 +6658,66 @@ static void retire(void *owner, uint64_t room) {
     pthread_mutex_unlock(&mode_lock);
 }
 static void ABI destroyed(void *self) {
-    retire(self, 0);
+    const int lobby=!runtime_replay_race_active() && !runtime_online_mode_race_running() &&
+                    !runtime_room_mode_race_frozen();
+    pthread_mutex_lock(&mode_lock);
+    int detach=lobby_promotion.room && lobby_promotion.room==matchmaking_room && self==matchmaking_owner;
+    const uint64_t now=check_clock();
+    /* Owner retirement can be the FIRST disconnect callback, before a leave,
+     * disband, or signed election. Keep the admission only, never the dead
+     * owner. The normal same-ballot listener and registration checks below
+     * still gate the new peer. A confirmed listener can also precede lock. */
+    if (lobby && self && self==matchmaking_owner && !detach && !lobby_guest.room &&
+        (vote_locked_pick || (vote_listener_hint && now<vote_listener_until)) &&
+        lobby_join_search && native_join && lobby_guest_current_locked(matchmaking_room) &&
+        seated_ballot_locked(matchmaking_room,now) && race_lobby_host_pid &&
+        transport_close_locked(matchmaking_room,now)) {
+        lobby_guest=(struct LobbyGuest){.owner=self,.room=matchmaking_room,
+            .host=race_lobby_host_pid,.recovering=1,.awaiting_election=1,
+            .until=now+VOTE_RENEW_MS,.limit=now+VOTE_TRANSFER_MAX_MS};
+    }
+    int guest=lobby_join_search && native_join &&
+        self==lobby_guest.owner && self==matchmaking_owner && guest_holding_locked(lobby_guest.room);
+    if (guest) {
+        fprintf(stderr,"Matchmaking: room %" PRIu64 " retaining guest through owner retirement (ready=%d)\n",
+                lobby_guest.room,!!lobby_guest.ready);
+        if (lobby_guest.recovering && check_clock()>=vote_back_until) {
+            lobby_guest.menu_returned=1;
+            vote_restore_screen=1;
+        }
+        lobby_guest.owner=NULL;
+        lobby_guest.bound=0;
+        lobby_guest.detached=1;
+        lobby_guest.registered=0;
+        lobby_guest.fallback=1;
+    }
+    if (detach) {
+        lobby_promotion.detached=1;
+        lobby_promotion.registered=0;
+    }
+    if (detach || guest) {
+        matchmaking_owner=NULL;
+        if (room_owner==self) room_owner=NULL;
+    }
+    pthread_mutex_unlock(&mode_lock);
+    if (!detach && !guest) retire(self, 0);
     native_destroy(self);
 }
 static int object_valid(void *obj);
 static void ABI disbanded(void *self, uint64_t room) {
+    /* Only an old native transport is retired during the handoff. Back/quit,
+     * kick and socket loss remain authoritative. A real server dissolution is
+     * also reported independently by room-alive. Never pass an obsolete owner
+     * into the native callback after the replacement has come up. */
+    pthread_mutex_lock(&mode_lock);
+    const int stale=room && room==matchmaking_room && check_clock()>=vote_back_until &&
+        __atomic_load_n(&room_alive_gone,__ATOMIC_ACQUIRE)!=room &&
+        !__atomic_load_n(&queue_abort_pending,__ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) &&
+        (guest_holding_locked(room) || transport_close_locked(room,check_clock()) || lobby_promotion.room==room || (room==promoted_room &&
+         (self!=matchmaking_owner || check_clock()<promoted_guard_until)));
+    pthread_mutex_unlock(&mode_lock);
+    if (stale) return;
     retire(self, room);
     /* Always tell the server the room was disbanded - this is the native lobbyDisbanded
      * task. Skipping it when the object looks stale leaves the server with a ghost member
@@ -4388,6 +6726,9 @@ static void ABI disbanded(void *self, uint64_t room) {
     native_disbanded(self, room);
 }
 static void ABI kicked(void *self, uint64_t room) {
+    pthread_mutex_lock(&mode_lock);
+    if (room && (room==lobby_promotion.room || room==lobby_guest.room)) reset_locked();
+    pthread_mutex_unlock(&mode_lock);
     retire(self, room);
     native_kicked(self, room);
 }
@@ -4407,17 +6748,31 @@ static unsigned char ABI admit_race_rejoin(void *session,void *peer,int *reason)
     pthread_mutex_lock(&mode_lock);
     const int handoff=matchmaking_room && owner==matchmaking_owner &&
         check_clock()<host_attempt_until && !local_race_quitting;
+    const uint64_t vote=vote_recovery_room;
+    const int lobby=vote && vote==matchmaking_room && vote==confirmed_room &&
+        (!promoted_room || promoted_room==vote) && room_owner==owner &&
+        confirmed_ranked && matchmaking_created && !entry_private && owner && owner==matchmaking_owner &&
+        !matchmaking_search && !local_race_quitting && !queue_abort_pending && !room_left_reported &&
+        left_room_pending==vote && room_alive_gone!=vote;
     pthread_mutex_unlock(&mode_lock);
-    const int reopen=handoff && manager && ptr(manager,0x28)==session && connection &&
-        *(int *)((char *)connection+0x118)==1 &&
-        (runtime_replay_race_active() || runtime_online_mode_race_running());
-    /* Native admission rejects closed race lobbies with 0x28; retain every other check. */
+    const int host=(handoff || lobby) && manager && ptr(manager,0x28)==session && connection &&
+        *(int *)((char *)connection+0x118)==1;
+    const int racing=host && (runtime_replay_race_active() || runtime_online_mode_race_running());
+    uint64_t current=0;
+    if (host && lobby) memcpy(&current,owner+0x958,sizeof current);
+    /* The ten-second native lock also affects the original listener when
+     * a guest leaves. Only relax it during the server-confirmed Ranked
+     * hold on this session. Native still validates each peer and slot. */
+    const int refill=host && lobby && current==vote && !racing && !runtime_room_mode_race_frozen();
+    const int reopen=(host && handoff && racing) || refill;
     unsigned char open=reopen ? owner[0x960] : 0;
     if (reopen) owner[0x960]=1;
     unsigned char accepted=native_session_admission(session,peer,reason);
     if (reopen) {
         owner[0x960]=open;
-        fprintf(stderr,"Matchmaking: race handoff peer admission accepted=%u reason=%d\n",accepted,*reason);
+        const int why=accepted || !reason ? 0 : *reason;
+        if (refill) fprintf(stderr,"Matchmaking: room %" PRIu64 " vote rejoin open=%u accepted=%u reason=%d (Ranked refill 1)\n",vote,open,accepted,why);
+        else fprintf(stderr,"Matchmaking: race handoff peer admission accepted=%u reason=%d\n",accepted,why);
     }
     return accepted;
 }
@@ -4783,6 +7138,21 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
         if (!memcmp(image + 0x3dbf90, "\x55\x48\x89\xe5", 4)) {
             enter_gate_image = image;
             native_dynamic_cast = (void *(ABI *)(void *, void *, int))(image + 0x3dbf90);
+            /* Validate the mask metadata target and native timeout before
+             * using either. USA and EU have different code offsets. */
+            const unsigned char *get=image+0xf17b80-shift;
+            int32_t rel;
+            memcpy(&rel,get+3,4);
+            unsigned char *end=image+0xeb0fc0-shift;
+            if (!memcmp(get,"\x48\x8b\x05",3) && get[7]==0xc3 &&
+                rel==(int32_t)(0x2ad72a0-(0xf17b80-shift+7)) &&
+                !memcmp(end,"\x83\xbf\xa8\x00\x00\x00\x03\x74\x0f\xc7\x87\xa8\x00\x00\x00\x03\x00\x00\x00\xe9\xf8\xa5\xf8\xff\xc3",25)) {
+                handoff_mask_meta=(void **)(image+0x2ad72a0);
+                handoff_entity_table=(void **)(image+0x2a92880);
+                handoff_component=native_dynamic_cast;
+                handoff_end_mask=(void (ABI *)(void *))end;
+                puts("Matchmaking handoff mask: replica recovery enabled for live world entities");
+            } else puts("Matchmaking handoff mask: unsupported native layout, recovery skipped");
         }
     }
     native_return_to_lobby=(void (ABI *)(void))(image+0xa9cbe0);

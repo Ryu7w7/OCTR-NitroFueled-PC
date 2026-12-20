@@ -93,6 +93,7 @@ let
   common = ''
       --prefix XDG_DATA_DIRS : ${mangohud}/share \
       --set-default FONTCONFIG_FILE ${fontsConf} \
+      --run 'export OCTR_ORIGINAL_LC_ALL="''${OCTR_ORIGINAL_LC_ALL-''${LC_ALL-}}"' \
       --set-default LC_ALL C.UTF-8 \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.libglvnd pkgs.libx11 pkgs.libxext pkgs.libxcb ]} \
       --set BB_VULKANINFO ${pkgs.vulkan-tools}/bin/vulkaninfo \

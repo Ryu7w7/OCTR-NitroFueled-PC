@@ -1495,6 +1495,7 @@ int main(int argc, char **argv) {
     runtime_elimination_start(image, size); /* elimination mode (test): never fatal */
     runtime_profile_item_guard_start(image, size); /* a save's equipped item missing here: no stop in a room */
     runtime_save_inventory_start(image, size); /* BB_ONLINE_INVENTORY=save: the Grand Prix items too */
+    runtime_ranked_speed_start(image, size); /* Ranked: boost speed left over after a wall, the brake or grass goes away */
     runtime_hidden_object_trace_start(image, size); /* golden Wumpa / ghosts: the event manager's state in the log */
     runtime_meta_dump_start(image, size); /* BB_META_DUMP=1 (lab) */
     if (!runtime_public_itemless_start(image, size)) fail("native public Itemless callbacks could not be installed");

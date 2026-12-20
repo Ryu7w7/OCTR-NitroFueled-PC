@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: see bbport_d3d11.h.
+#include "bbport_low_latency.h"
 #include "bbport_d3d11.h"
 
 #include <chrono>
@@ -264,6 +265,7 @@ void Start(void* window) {
     }
 
     BbOverlay::InitD3d11(device.Get(), context.Get());
+    BbLatency::InitD3d11(device.Get());
     BbMem::Install(); // no Rasterizer: as the native Vulkan renderer alone
     GfxStart(device.Get(), context.Get(), swap_chain.Get(), shaders);
     std::printf("D3D11: %s\n", shaders ? "renderer on" : "no shaders (BB_D3D11_SHADERS): the game runs behind an empty picture");
@@ -276,6 +278,7 @@ void SetGamma(float gamma) {
 
 void OnDraw(bool indexed, std::uint32_t count, std::uint64_t index_addr) {
     if (shaders) {
+        BbLatency::RenderStart(BbLatency::GuestFrame());
         GfxDraw(count, index_addr, indexed);
     }
 }
@@ -296,7 +299,7 @@ std::uint32_t Snapshot(std::uint64_t address) {
     return swap_chain && shaders ? GfxSnapshot(address) : 0;
 }
 
-void Present(std::uint64_t address, std::uint32_t snapshot) {
+void Present(std::uint64_t address, std::uint32_t snapshot, std::uint64_t present_id) {
     if (!swap_chain) {
         return;
     }
@@ -346,8 +349,10 @@ void Present(std::uint64_t address, std::uint32_t snapshot) {
             std::printf("D3D11: presenting with %s (Ctrl+F12 switches)\n", present_mode_names[present_mode]);
         }
     }
+    BbLatency::PresentStart(present_id);
     const auto present_start = std::chrono::steady_clock::now();
     const HRESULT result = swap_chain->Present(present_mode == 2 ? 1 : 0, present_mode == 0 ? present_flags : 0);
+    BbLatency::PresentEnd(present_id);
     GfxNotePresent(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_start).count());
     if (FAILED(result)) {
         StopIfLost(result); // anything else: that picture was not shown
@@ -367,7 +372,7 @@ void OnDrawUnsupported(const char*) {}
 std::uint32_t Snapshot(std::uint64_t) {
     return 0;
 }
-void Present(std::uint64_t, std::uint32_t) {}
+void Present(std::uint64_t, std::uint32_t, std::uint64_t) {}
 #endif
 
 } // namespace BbD3d11

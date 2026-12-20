@@ -108,6 +108,23 @@ static int direct_fresh(const TunPeer *p, uint64_t now) {
     return p->last_direct && now - p->last_direct < TUN_DIRECT_FRESH_MS;
 }
 
+/* The home server sees its own player's game socket on the LAN, so a
+ * received RYUTN1 packet carries a private source address even for a remote
+ * guest. Only a recent packet via this process's configured server can open
+ * the exact reverse path. Direct packets, relays and sends cannot renew it. */
+int tun_home_reply(uint32_t ip, uint16_t port, uint32_t server_ip,
+                   uint16_t server_port, uint64_t now_ms) {
+    const uint8_t *b = (const uint8_t *)&ip;
+    if (server_port != 3074 || port != 3075 || !tun_candidate(server_ip, 0)) return 0;
+    if (!(b[0] == 10 || (b[0] == 172 && (b[1] & 0xf0) == 16) ||
+          (b[0] == 192 && b[1] == 168))) return 0;
+    take();
+    TunPeer *p = peer_for(ip, port, now_ms, 0);
+    int valid = p && p->via_server && now_ms - p->via_server < TUN_KEEPALIVE_MS;
+    give();
+    return valid;
+}
+
 void tun_force_relay(const char *name) {
     take();
     memset(forced_relay, 0, sizeof(forced_relay));

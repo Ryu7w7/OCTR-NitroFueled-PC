@@ -59,6 +59,29 @@ class FirstSeasonMenuTests(unittest.TestCase):
         for shown in ('Comp__GPNitroBar', 'Null_Asset_coin', 'Null_Asset_coin001', 'List_ChallengeCompleted'):
             self.assertFalse(f.u32(names[shown] + gp_menu.FLAGS) & gp_menu.HIDDEN, shown)
 
+    def test_completed_challenges_are_shown(self):
+        """the list's fields are where 1.21 reads them: both waits as its own, and the first season's five shown"""
+        data, first = self.both(gp_menu.REPORT)
+        now, f = File(data), File(gp_menu.report(data, first))
+        its, mine = (next(o for o, t in z.typed.items() if t == gp_menu.CHALLENGES_SHOWN) for z in (now, f))
+        self.assertEqual([f.u32(mine + at) for at in (0xC, 0x10)], [now.u32(its + at) for at in (0xC, 0x10)])
+        self.assertEqual((now.u32(its + 0x14), f.u32(mine + 0x14)), (3, 5))
+
+    def test_same_size_has_the_same_fields(self):
+        """a type as large as in 1.21 has its references in the same places (its fields did not move)"""
+        data, first = self.both(gp_menu.REPORT)
+        now, f = File(data), File(gp_menu.report(data, first))
+
+        def places(z):
+            out = {}
+            for o, t in z.typed.items():
+                out.setdefault(t, set()).update(at - o for tag, at in z.sites_in(o, z.size(o)) if tag == 'ROFS')
+            return out
+        its, mine = places(now), places(f)
+        moved = {t for t in mine if t in its and mine[t] != its[t]}
+        # (the item of the positions' list has one more reference, in a field that 1.21 has empty)
+        self.assertEqual(moved - {'CGuiBehaviorOctaneRaceRankingSelectItem'}, set())
+
     def test_report_is_made_once(self):
         data, first = self.both(gp_menu.REPORT)
         with self.assertRaises(ValueError):

@@ -59,6 +59,7 @@ enum {
     D_WORLD_NO_ID = 0x2a922d0, D_ENTITY_TABLE = 0x2a92880, D_SYSTEM_DATA = 0x2ad9c38, D_GHOST_MANAGER = 0x2abc3d0,
     D_SPAWNED_META = 0x2ad70d8,
 };
+#include "signals.h"
 #define RR_DRIVERS 0x130
 #define RR_KARTS 0x150
 
@@ -224,6 +225,7 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
         s->slide_timer = clamp16(timer_seconds(AT(controller, 0xf8, void *)) * 1000.0f);
         s->air_time = clamp16(AT(controller, 0x248, float) * 1000.0f);
     }
+    int pad_contact=0;
     void *boosts = component(kart, D_BOOST_META);
     if (boosts) {
         s->reserves = clamp16(reserves(boosts) * 100.0f);
@@ -233,7 +235,10 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
             void *data = item(list, i) ? AT(item(list, i), 0x10, void *) : 0;
             if (!data) continue;
             s->flags |= RS_BOOSTING;
-            if (AT(data, 0x3c, uint8_t)) s->flags |= RS_PAD_BOOST;
+            if (AT(data, 0x3c, uint8_t)) {
+                s->flags |= RS_PAD_BOOST;
+                if(AT(item(list,i),0x30,uint8_t))pad_contact=1;
+            }
             if (AT(data, 0x3e, uint8_t)) s->flags |= RS_DRIFT_BOOST;
         }
     }
@@ -258,6 +263,19 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
     if (respawn) s->respawn = (uint8_t)AT(respawn, 0x5c, int32_t);
     void *racer = racer_of(kart);
     if (racer) {
+        const struct rr_racer *driver=&rr.header.racer[slot];
+        int engine=driver->kind!=RR_LOCAL ? -1 :
+            !strcmp(driver->kart,"KartOtl") ? 0 :
+            !strcmp(driver->kart,"KartRgt") ? 1 :
+            !strcmp(driver->kart,"KartRnn") ? 2 : -1;
+        if(engine>=0
+            && (!bg.kart || bg.kart==kart))
+        {
+            grid=rr.header.go_time<0.0f;
+            voice=engine; struct rr_sample audio_row=*s;
+            if(AT(racer,0x8c,uint8_t) || driver->finished) audio_row.flags|=RS_FINISHED;
+            capture_outlaw(kart,&audio_row,pad_contact,AT(racer,0x10c,int32_t));
+        }
         s->rank = (uint8_t)AT(racer, 0x58, int32_t);
         s->lap = (uint8_t)AT(racer, 0x4c, int32_t);
         s->wumpa = (uint8_t)AT(racer, 0x9c, int32_t);
@@ -699,6 +717,7 @@ int runtime_quick_restart(int running);         /* Tacho: runtime_quick_restart.
 static int restarted;
 
 void ABI runtime_replay_level_end(void) {
+    blower_end(); bg=(struct BoostGate){0};
     runtime_replay_play_level_end();
     if (!rr.recording) return;
     rr.recording = 0;
@@ -756,7 +775,7 @@ void ABI runtime_replay_race_frame(void *race) {
         /* (again twice a second while a player has no name yet: online it can come after the racer) */
         const struct rr_racer *known = &rr.header.racer[i];
         const int unnamed = known->kind && known->kind != RR_AI && !known->name[0] && rr.header.frames % 30 == 0;
-        if (kart && (!known->kind || !known->driver[0] || unnamed) && PTR(D_RACER_MANAGER)) identify(i, kart);
+        if (kart && (!known->kind || !known->driver[0] || !known->kart[0] || unnamed) && PTR(D_RACER_MANAGER)) identify(i, kart);
         sample(&f->racer[i], kart, i);
         racers += !!kart;
         finished += !!(f->racer[i].flags & RS_FINISHED);

@@ -107,7 +107,14 @@ static void attach(GuestThread *t) {
     current=t;
 }
 static GuestThread *new_thread(void) {
+    /* PS4 code may pack scePthreadSelf() into 40 bits (its hybrid locks do): a record from a worker's malloc
+     * arena lies higher on Linux, the thread then fails its own owner check and sleeps for good (from bbport).
+     * Records live until the process ends. Windows' heap is low (no high-entropy ASLR, as for the stacks). */
+#ifdef _WIN32
     GuestThread *t=calloc(1,sizeof(*t));
+#else
+    GuestThread *t=runtime_low_map(sizeof(*t),PROT_READ|PROT_WRITE);
+#endif
     if (!t) return NULL;
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
     return t;

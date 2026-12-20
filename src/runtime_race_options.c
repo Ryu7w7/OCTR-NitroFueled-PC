@@ -514,6 +514,7 @@ static float catchup_for_kart(void *kart) {
     return 0;
 }
 
+#include "blower.h"
 typedef int (ABI *ExhaustState)(void *);
 static ExhaustState native_exhaust_state;
 /* Native exhaust update copies this result to its replicated next-state field. */
@@ -522,6 +523,7 @@ static int ABI exhaust_state(void *self) {
     void *effects=race_handle((void **)((char *)self+0x18));
     void *entity=effects ? ptr(effects,0x18) : NULL;
     if (!entity) return state;
+    blower_exhaust(entity,state);
     for (unsigned i=0;i<8;++i) if (ai_physics[i].entity==entity &&
         registered_ai_level(ai_physics[i].kart)>=0) {
         const uint64_t now=runtime_ai_catchup_now();

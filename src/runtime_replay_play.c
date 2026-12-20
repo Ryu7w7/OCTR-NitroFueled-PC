@@ -2405,14 +2405,19 @@ void rr_spawned_voice_effects(void *const *karts, int n, int *fx) {
     for (int i = next_spawned(0, &component); i >= 0; i = next_spawned(i + 1, &component)) {
         const int type = RR_AT(component, 0x34, int32_t);
         if (type == 5) {
-            /* N. Tropy's clock (ePT_NTropy): while its CSpawnedNTropy (meta global 0x2ad74b8) +0x80 _nTropyState is
-             * eSNTS_Active (1), every kart but its owner's is slowed */
+            /* An active clock can outlive a particular victim's recovery.
+             * Read its actual victim handles, as the clock's own exit does. */
             void *entity = entity_at(i);
             void *clock = entity ? rr_component(entity, 0x2ad74b8) : 0;
-            void *owner = rr_handle_object(&RR_AT(component, 0x28, void *));
-            if (!clock || RR_AT(clock, 0x80, int32_t) != 1) continue;
-            for (int k = 0; k < n; k++)
-                if (karts[k] != owner) fx[k] |= RUNTIME_VOICE_CLOCK;
+            if (!clock || RR_AT(clock, 0x80, int32_t) == 2) continue;
+            void *victims = RR_AT(clock, 0x78, void *);
+            int count = rr_count(victims);
+            void **handles = count > 0 && count <= 8 ? RR_AT(victims, 0x20, void **) : NULL;
+            for (int j = 0; handles && j < count; ++j) {
+                void *victim = rr_handle_object(handles+j);
+                for (int k = 0; victim && k < n; k++)
+                    if (karts[k] == victim) fx[k] |= RUNTIME_VOICE_CLOCK;
+            }
             continue;
         }
         void *kart = type == 8 ? rr_handle_object(&RR_AT(component, 0x28, void *))
@@ -3001,9 +3006,26 @@ static void invisible_look(int racing_now) {
     entity_visible(kart_part ? rr_handle_object(&RR_AT(kart_part, 0x30, void *)) : 0, 1);
 }
 
-static void *departed_blink_karts[8];
+/* A missile fired before a disconnect can still have a live handle to
+ * the abandoned kart. Only its authoritative simulator may release it.
+ * Use the engine's handle assignment so the old reference is released. */
+void rr_release_departed_missile(void *component) {
+    if (!component || !game.make_handle || runtime_replay_playing()) return;
+    void *entity=RR_AT(component,0x18,void *);
+    if (!entity || !(RR_AT(entity,0x3b,uint8_t)&1)) return;
+    void **slot=&RR_AT(component,0xb0,void *);
+    void *target=rr_handle_object(slot);
+    if (target && runtime_online_mode_departed_kart(target))
+        game.make_handle(slot,NULL);
+}
+
+/* Same _isGhost bit that drive() clears to let items target replay
+ * racers. Only restore a bit we set on the same live controller. Never
+ * dereference a kart or controller saved from a previous frame. */
+struct DepartedKart { void *kart, *racer, *owned_ghost; };
+static struct DepartedKart departed_blink_karts[8];
 static void departed_look(int racing_now, float seconds) {
-    void *next[8]={0};
+    struct DepartedKart next[8]={0};
     int used=0;
     void *manager=rr_ptr(RR_D_RACER_MANAGER);
     void *list=manager ? RR_AT(manager,0x10,void *) : NULL;
@@ -3013,9 +3035,19 @@ static void departed_look(int racing_now, float seconds) {
         void *kart=racer ? rr_handle_object(&RR_AT(racer,0x20,void *)) : NULL;
         if(!kart) continue;
         int dc=racing_now && !runtime_replay_playing() && runtime_online_mode_departed_kart(kart);
-        int was=0;
-        for(int j=0;j<8;++j) was|=departed_blink_karts[j]==kart;
+        const struct DepartedKart *was=NULL;
+        for(int j=0;j<8;++j)
+            if(departed_blink_karts[j].kart==kart && departed_blink_karts[j].racer==racer)
+                was=&departed_blink_karts[j];
         if(!dc && !was) continue;
+        void *move=rr_component(kart,RR_D_KART_CONTROLLER_META);
+        void *owned=was && was->owned_ghost==move ? move : NULL;
+        if (dc && move && !RR_AT(move,0x260,uint8_t)) {
+            RR_AT(move,0x260,uint8_t)=1;
+            owned=move;
+        } else if (!dc && owned && RR_AT(move,0x260,uint8_t)==1) {
+            RR_AT(move,0x260,uint8_t)=0;
+        }
         const int visible=!dc || !isfinite(seconds) || seconds<0 || fmodf(seconds,.8f)<.4f;
         entity_visible(kart,visible);
         void *part=rr_component(kart,0x2ac44e0);
@@ -3024,7 +3056,7 @@ static void departed_look(int racing_now, float seconds) {
         void *custom=rr_component(kart,0x2ac49b8);
         for(int wheel=0;custom && wheel<4;++wheel)
             entity_visible(RR_AT(custom,0xf0+8*wheel,void *),visible);
-        if(dc) next[used++]=kart;
+        if(dc) next[used++]=(struct DepartedKart){kart,racer,owned};
     }
     memcpy(departed_blink_karts,next,sizeof next);
 }

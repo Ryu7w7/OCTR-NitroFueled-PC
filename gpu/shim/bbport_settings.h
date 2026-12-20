@@ -130,7 +130,8 @@ struct Values {
     std::array<std::array<char, 64>, ControllerPorts> ports{}; ///< guarded by PortsMutex()
     /// split_auto: ports 2-4 without a controller chosen take the next connected one (runtime_pad.c).
     std::atomic<bool> split_auto{true};
-    std::atomic<MenuLanguage> menu_language{MenuLanguage::Russian};
+    std::atomic<MenuLanguage> menu_language{MenuLanguage::English};
+    std::atomic<bool> automatic_menu_language{true};
     std::atomic<int> upscaler{UpscalerFsr3};
     std::atomic<int> preset{NativeAA};
     std::atomic<bool> sharpen{true};
@@ -145,6 +146,9 @@ struct Values {
     std::atomic<bool> show_fps{false};
     /// show_ping: the round trip to the players in the online room, under the FPS counter.
     std::atomic<bool> show_ping{false};
+    /// low_latency: 0 off, 1 on, 2 on + boost (bbport_low_latency.h): NVIDIA Reflex, AMD Anti-Lag 2.
+    std::atomic<int> low_latency{1};
+    std::atomic<int> low_latency_backend{0}; ///< BbLatency::Backend in use, 0: the GPU has none
     /// room_closed: the player's own group / private rooms take invited players only (src/runtime_party_room.h).
     std::atomic<bool> room_closed{false};
     /// Voice chat in private rooms (bbport_voice.cpp): off by default. Push to talk with voice_key
@@ -326,6 +330,7 @@ const char* Spanish(const char* english);
 const char* MoreLanguages(const char* english, int language);
 /// bbport.ini's code of a menu language (en, ru, es, fr, pt, de, it), and the language of a code
 /// (English when unknown; ok tells whether it was known).
+MenuLanguage AutomaticMenuLanguage();
 const char* MenuLanguageCode(MenuLanguage language);
 MenuLanguage MenuLanguageOf(const char* code, bool* ok = nullptr);
 /// An English-only label in the menu's language (Spanish when chosen, else English).

@@ -32,6 +32,38 @@ static void candidates(void) {
     CHECK(!tun_candidate(ip4(239, 1, 1, 1), server));
 }
 
+static void home_return_path(void) {
+    const uint32_t server = ip4(198, 51, 100, 18);
+    const uint32_t home = ip4(192, 168, 2, 22);
+    const uint32_t other = ip4(192, 168, 2, 21);
+    tun_reset();
+    CHECK(!tun_home_reply(home, 3075, server, 3074, 1000));
+    tun_on_tunnelled(home, 3075, 0, 1, 1000);
+    tun_on_direct(home, 3075, 1002);
+    CHECK(!tun_home_reply(home, 3075, server, 3074, 1003));
+    tun_on_tunnelled(home, 3075, 0, 0, 1005);
+    CHECK(tun_home_reply(home, 3075, server, 3074, 1006));
+    CHECK(!tun_candidate(home, server));
+    CHECK(!tun_home_reply(other, 3075, server, 3074, 1006));
+    CHECK(!tun_home_reply(home, 3074, server, 3074, 1006));
+    CHECK(!tun_home_reply(home, 3075, server, 3075, 1006));
+    CHECK(!tun_home_reply(home, 3075, other, 3074, 1006));
+    CHECK(!tun_home_reply(home, 3075, home, 3074, 1006));
+    const uint32_t blocked[] = {server, ip4(127, 0, 0, 1), ip4(100, 64, 1, 2),
+                                ip4(169, 254, 0, 12), ip4(224, 10, 1, 1), ip4(198, 51, 100, 12)};
+    for (size_t i = 0; i < sizeof blocked / sizeof blocked[0]; ++i) {
+        tun_on_tunnelled(blocked[i], 3075, 0, 0, 1007);
+        CHECK(!tun_home_reply(blocked[i], 3075, server, 3074, 1008));
+    }
+    tun_on_direct(home, 3075, 1005 + TUN_KEEPALIVE_MS - 1);
+    tun_on_tunnelled(home, 3075, 1, 1, 1005 + TUN_KEEPALIVE_MS - 1);
+    CHECK(!tun_home_reply(home, 3075, server, 3074, 1005 + TUN_KEEPALIVE_MS));
+    tun_on_tunnelled(home, 3075, 0, 0, 20000);
+    CHECK(tun_home_reply(home, 3075, server, 3074, 20001));
+    tun_reset();
+    CHECK(!tun_home_reply(home, 3075, server, 3074, 20002));
+}
+
 static void wrap_format(void) {
     uint8_t out[64], flags;
     const uint8_t payload[] = {0x0C, 0x02, 0x00, 0xAB};
@@ -234,6 +266,7 @@ static void forced_relay(void) {
 
 int main(void) {
     candidates();
+    home_return_path();
     relay_offer_and_registration();
     relay_routes();
     forced_relay();

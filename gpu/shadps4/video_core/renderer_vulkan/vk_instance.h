@@ -157,6 +157,14 @@ public:
     }
 
     /// Returns true if VK_KHR_maintenance8 is supported
+    /// SacredFire: NVIDIA Reflex (VK_NV_low_latency2) and AMD Anti-Lag 2 (bbport_low_latency.h).
+    bool HasLowLatency() const {
+        return low_latency;
+    }
+    bool HasAntiLag() const {
+        return anti_lag;
+    }
+
     bool IsMaintenance8Supported() const {
         return maintenance_8;
     }
@@ -627,6 +635,8 @@ private:
     bool maintenance_8{};
     bool buffer_marker{};
     bool device_fault{};
+    bool low_latency{};
+    bool anti_lag{};
     bool attachment_feedback_loop{};
     bool feedback_loop_layout{}; // bbport: VK_EXT_attachment_feedback_loop_layout alone
     bool image_2d_view_of_3d{};

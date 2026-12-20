@@ -103,7 +103,10 @@ fi
 fi
 # $ORIGIN/gpu: packaged copies keep the library next to the binary without patching it.
 gpu=(-Lout/gpu -lbbgpu -Wl,-rpath,'$ORIGIN/gpu' -Wl,-rpath,"$PWD/out/gpu" -rdynamic)
-runtime=(src/runtime*.c)
+# Produce a native ELF object and keep the incbin operand independent of checkout path.
+(cd src && "$CC" -c bank.S -o ../out/bank.o)
+"$CC" -std=c11 -O2 -g -DFLEET -Isrc -c src/blower.c -o out/blower.o
+runtime=(src/runtime*.c out/blower.o out/bank.o)
 # isa_emulate runs inside guest code: no XMM/YMM.
 "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -mgeneral-regs-only -c src/isa_emulate.c -o out/isa_emulate.o
 # Third-party decoders: compiled once, without this project's -Werror policy.

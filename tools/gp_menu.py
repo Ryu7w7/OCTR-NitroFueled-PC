@@ -77,6 +77,10 @@ REPORT_TEXTS = 'ui/Octane_AAR_GrandPrixReport_{}.lng'
 # the behaviors of the report that grew since the first season: {type: (where the new fields are, size then, size now)}
 GREW = {'CGuiBehaviorOctaneNavigationItem': (0x1B8, 0x208, 0x220),
         'CGuiBehaviorOctaneRaceRankingSelectItem': (0xA0, 0xE0, 0xE8)}
+# ... and the one whose fields moved while its size stayed: 1.21 waits before the first completed challenge, so the time
+# between two and how many are shown went on one place. With the first season's, 1.21 reads "0 shown" and the game stops
+# as soon as a race completes a challenge.
+CHALLENGES_SHOWN = 'CGuiListItemPopulatorGrandPrixChallengeReport'
 SCRIPT_FIELDS = 'Scripts_Graph_Octane_GrandPrix_Root'
 GAUGE_BEHAVIOR = 'GPNitroBar_asset_root_GuiBehaviorGrandPrixNitroBar'
 OLD_VIDEO, VIDEO = 'V230_Chick_Stew_JulyGP', 'CTRTV_OCTR_GP'   # archives/<VIDEO>.bk2
@@ -528,7 +532,20 @@ def report(data, first):
         replace_object(f, old, new, old + was)
         f.sizes[i] = size
     write_types(f)
+    challenges_shown(now, f)
     return f.build()
+
+
+def challenges_shown(now, f):
+    """the completed challenges' list with 1.21's fields: the wait before the first (its own), then the first season's
+    time between two and number shown"""
+    (its, ), (mine, ) = ([o for o, t in z.typed.items() if t == CHALLENGES_SHOWN] for z in (now, f))
+    between, most, rest = (f.u32(mine + at) for at in (0xC, 0x10, 0x14))
+    if f.size(mine) != now.size(its) or between != now.u32(its + 0x10) or not 0 < most < 100 or rest \
+            or not 0 < now.u32(its + 0x14) < 100:
+        raise ValueError(f'{CHALLENGES_SHOWN}: not as in the first season and in 1.21')
+    for at, value in ((0xC, now.u32(its + 0xC)), (0x10, between), (0x14, most)):
+        f.set_u32(mine + at, value)
 
 
 def legend_button(f, legend, text):

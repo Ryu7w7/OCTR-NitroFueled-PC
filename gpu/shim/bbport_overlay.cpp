@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "bbport_low_latency.h"
 #include "bbport_overlay.h"
 #include "bbport_overlay_d3d11.h"
 #ifdef _WIN32
@@ -141,6 +142,7 @@ std::atomic<bool> menu_open{false};
 // OpenMenu (a game thread): opened on the window thread.
 std::atomic<bool> open_request{false};
 bool quit_dialog_open = false; // guarded by imgui_mutex
+bool dm_dialog_open = false; // guarded by imgui_mutex
 // SacredFire: the ultrawide question at start (first start, or every start with ultrawide_ask).
 std::atomic<bool> ultrawide_prompt{false};
 bool ultrawide_prompt_checked = false;
@@ -531,6 +533,7 @@ void SetOpen(bool value) {
             ImGui::GetIO().AddMousePosEvent(x * density, y * density);
         }
     }
+    if (!value) dm_dialog_open = false;
     if (!value && dirty) {
         dirty = false;
         BbSettings::Save();
@@ -740,13 +743,18 @@ void PollFriends() {
     }
     char name[RF_NAME];
     for (int kind; (kind = runtime_friends_take_event(name));) {
-        const bool own = kind == RF_EVENT_INVITED || kind == RF_EVENT_NO_ONE_ONLINE || kind >= RF_EVENT_ROOM_KICKED;
+        const bool own = kind == RF_EVENT_INVITED || kind == RF_EVENT_NO_ONE_ONLINE ||
+                         (kind >= RF_EVENT_ROOM_KICKED && kind <= RF_EVENT_KICKED_OUT);
         if ((s.friends_no_notices && !own) || (s.friends_hide_activity && kind == RF_EVENT_ONLINE)) {
             continue;
         }
         const char *title = "", *detail = "";
         std::string shown = name;
         switch (kind) {
+        case RF_EVENT_DM:
+            title = BbSettings::MenuText("Direct message", "Личное сообщение");
+            detail = BbSettings::MenuText("Insert > Friends > chat icon", "Insert > Друзья > значок чата");
+            break;
         case RF_EVENT_ONLINE:
             title = BbSettings::MenuText("Friend online", "Друг в сети");
             detail = BbSettings::MenuText("has come online", "в сети");
@@ -1599,6 +1607,199 @@ void ReplaysTab() {
     }
 }
 
+// Direct messages use the friends worker exclusively. No shared input or send path with room chat.
+int UnreadFrom(const RfDmView& inbox, const char* name) {
+    int count = 0;
+    for (int i = 0; i < inbox.count; ++i) {
+        const RfDmLine& line = inbox.lines[i];
+        if (line.unread && !SDL_strcasecmp(name, line.peer)) ++count;
+    }
+    return count;
+}
+
+bool MessageBubble(const char* name, int unread) {
+    const float h = ImGui::GetFrameHeight();
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h * 0.28f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.26f, 0.46f, 0.95f));
+    // A real button retains keyboard/gamepad navigation. Draw the glyph so every font supports it.
+    const bool pressed = ImGui::Button("##private_message", ImVec2(h * 1.35f, h));
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    const ImVec2 pos = ImGui::GetItemRectMin();
+    const auto pt = [pos, h](float x, float y) { return ImVec2(pos.x + h * x, pos.y + h * y); };
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 ink = ImGui::GetColorU32(ImVec4(0.92f, 0.98f, 1.00f, 1.0f));
+    dl->AddRectFilled(pt(0.26f, 0.17f), pt(1.09f, 0.72f), ink, h * 0.18f);
+    dl->AddTriangleFilled(pt(0.45f, 0.59f), pt(0.72f, 0.59f), pt(0.40f, 0.88f), ink);
+    for (int i = -1; i <= 1; ++i)
+        dl->AddCircleFilled(pt(0.675f + i * 0.196f, 0.45f), h * 0.057f, IM_COL32(18, 66, 108, 255));
+    if (unread) {
+        dl->AddCircleFilled(pt(1.11f, 0.21f), h * 0.20f, IM_COL32(12, 39, 70, 255));
+        dl->AddCircleFilled(pt(1.11f, 0.21f), h * 0.14f, ImGui::GetColorU32(kMenuYellow));
+    }
+    if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
+        ImGui::BeginTooltip();
+        ImGui::Text(BbSettings::MenuText("Message %s", "Написать %s"), name);
+        if (unread) ImGui::TextColored(kMenuYellow, BbSettings::MenuText("%d unread", "Непрочитанных: %d"), unread);
+        ImGui::EndTooltip();
+    }
+    return pressed;
+}
+
+void PrivateConversation(const RfView& view, const RfDmView& inbox, const char* clicked) {
+    struct Conversation {
+        std::string peer;
+        char draft[RF_DM_TEXT]{};
+        unsigned completed = 0;
+        int feedback = 0;
+        long long shown = 0;
+        bool focus = true, scroll = true;
+    };
+    static Conversation chat;
+    const char* title = BbSettings::MenuText("Private chat###friend_chat", "Личный чат###friend_chat");
+    if (clicked) {
+        chat = {};
+        chat.peer = clicked;
+        chat.completed = inbox.completed;
+        dm_dialog_open = true;
+        ImGui::OpenPopup(title);
+    }
+    if (!ImGui::IsPopupOpen(title)) {
+        dm_dialog_open = false;
+        if (!chat.peer.empty()) chat = {};
+        return;
+    }
+    const RfFriend* recipient = nullptr;
+    if (view.state == RF_READY || view.state == RF_UNREACHABLE) {
+        for (int i = 0; i < view.friend_count; ++i)
+            if (chat.peer == view.friends[i].name) recipient = &view.friends[i];
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(viewport->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(30.0f * em, viewport->WorkSize.x * 0.94f),
+                                    std::min(27.0f * em, viewport->WorkSize.y * 0.92f)));
+    ImGui::SetNextWindowBgAlpha(0.99f);
+    if (!ImGui::BeginPopupModal(title, &dm_dialog_open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                               ImGuiWindowFlags_NoSavedSettings)) {
+        if (!dm_dialog_open) chat = {};
+        return;
+    }
+    if (!recipient || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        dm_dialog_open = false;
+        chat = {};
+        return;
+    }
+    const char* peer = chat.peer.c_str();
+    if (chat.completed != inbox.completed) {
+        chat.completed = inbox.completed;
+        if (!SDL_strcasecmp(peer, inbox.peer)) {
+            chat.feedback = inbox.result;
+            if (chat.feedback == 200) {
+                chat.draft[0] = 0;
+                chat.scroll = true;
+            }
+        }
+        chat.focus = true;
+    }
+    ImGui::PushID(peer);
+    Avatar(peer, ImGui::GetFrameHeight() * 1.55f);
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted(peer);
+    ImGui::TextColored(recipient->online ? kFriendGreen : kMenuGrey, "%s", recipient->online
+                       ? BbSettings::MenuText("Online", "В сети") : BbSettings::MenuText("Offline", "Не в сети"));
+    ImGui::EndGroup();
+    bool muted = runtime_chat_muted(peer);
+    const char* mute_label = BbSettings::MenuText("Mute chat", "Без чата");
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float mute_width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(mute_label).x;
+    const float mute_x = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - mute_width;
+    if (mute_x > ImGui::GetItemRectMax().x + style.ItemSpacing.x)
+        ImGui::SameLine(mute_x - ImGui::GetWindowPos().x);
+    if (ImGui::Checkbox(mute_label, &muted)) runtime_chat_mute(peer, muted);
+    ImGui::PushStyleColor(ImGuiCol_Text, kMenuGrey);
+    ImGui::TextWrapped("%s", BbSettings::MenuText("30 min history. HTTP is unencrypted. Avoid sensitive info.",
+                                                   "История 30 мин. HTTP без шифрования."));
+    ImGui::PopStyleColor();
+
+    const float row = ImGui::GetTextLineHeightWithSpacing();
+    const float log_h = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() - 2.0f * row;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.025f, 0.07f, 0.13f, 0.87f));
+    if (ImGui::BeginChild("##dm_log", ImVec2(0.0f, std::max(2.0f * row, log_h)), ImGuiChildFlags_Borders)) {
+        const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - row * 0.5f;
+        long long last = 0;
+        for (int i = 0; !muted && i < inbox.count; ++i) {
+            const auto& line = inbox.lines[i];
+            if (SDL_strcasecmp(peer, line.peer)) continue;
+            last = line.id;
+            std::time_t stamp = (std::time_t)line.at;
+            std::tm t{};
+#ifdef _WIN32
+            localtime_s(&t, &stamp);
+#else
+            localtime_r(&stamp, &t);
+#endif
+            ImGui::TextColored(line.mine ? ImVec4(0.48f, 0.79f, 1.0f, 1.0f) : kFriendGreen, "%s",
+                               line.mine ? BbSettings::MenuText("You", "Вы") : peer);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%02d:%02d", t.tm_hour, t.tm_min);
+            ImGui::TextWrapped("%s", line.text);
+            ImGui::Spacing();
+        }
+        if (!last) ImGui::TextDisabled("%s", muted ? BbSettings::MenuText("Chat muted", "Чат отключён")
+                                                   : BbSettings::MenuText("No recent messages", "Нет сообщений"));
+        if (last && (chat.scroll || (chat.shown != last && bottom))) ImGui::SetScrollHereY(1.0f);
+        if (last && bottom && chat.shown == last && UnreadFrom(inbox, peer)) runtime_dm_read(peer);
+        chat.shown = last;
+        chat.scroll = false;
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    const bool available = inbox.status == 200 && view.state == RF_READY;
+    const bool can_type = !muted && !inbox.pending && available;
+    const char* send_label = BbSettings::MenuText("Send", "Отправить");
+    const float send_width = ImGui::CalcTextSize(send_label).x + 2.0f * style.FramePadding.x;
+    const float input_width = ImGui::GetContentRegionAvail().x - send_width - style.ItemSpacing.x;
+    ImGui::BeginDisabled(!can_type);
+    ImGui::PushID((int)chat.completed);
+    if (chat.focus && can_type) {
+        ImGui::SetKeyboardFocusHere();
+        chat.focus = false;
+    }
+    ImGui::SetNextItemWidth(input_width >= 5.0f * em ? input_width : -1.0f);
+    const bool enter = ImGui::InputTextWithHint("##dm_input", BbSettings::MenuText("Message", "Сообщение"),
+                                                chat.draft, sizeof chat.draft, ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemEdited()) chat.feedback = 0;
+    ImGui::PopID();
+    int len = 0;
+    for (const unsigned char* p = (const unsigned char*)chat.draft; *p; ++p) len += (*p & 192) != 128;
+    const bool valid = len <= 160 && chat.draft[std::strspn(chat.draft, " \t\n\r")];
+    if (input_width >= 5.0f * em) ImGui::SameLine();
+    ImGui::BeginDisabled(!valid);
+    const bool send = ImGui::Button(send_label);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if ((send || enter) && can_type && valid)
+        chat.feedback = runtime_dm_send(peer, chat.draft) ? 0 : 403;
+    const char* status = muted ? BbSettings::MenuText("Chat muted", "Чат отключён") :
+        inbox.pending ? BbSettings::MenuText("Sending...", "Отправка...") :
+        !inbox.status ? BbSettings::MenuText("Connecting...", "Подключение...") :
+        !available ? BbSettings::MenuText("Chat unavailable. Retrying...", "Чат недоступен. Повтор...") :
+        chat.feedback == 200 ? BbSettings::MenuText("Sent", "Отправлено") :
+        chat.feedback == 429 ? BbSettings::MenuText("Wait before retrying", "Повторите позже") :
+        chat.feedback == 403 ? BbSettings::MenuText("Check your friendship", "Проверьте список друзей") :
+        chat.feedback == 400 ? BbSettings::MenuText("Check your message", "Проверьте сообщение") :
+        chat.feedback ? BbSettings::MenuText("Send unconfirmed. Check before retrying.", "Отправка не подтверждена.") : "";
+    ImGui::PushStyleColor(ImGuiCol_Text, len > 160 || (chat.feedback && chat.feedback != 200) ? kMenuYellow : kMenuGrey);
+    ImGui::TextWrapped("%d/160    %s", len, status);
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+    ImGui::EndPopup();
+}
+
 void FriendsTab() {
     static RfView view;
     static unsigned seen = ~0u;
@@ -1608,6 +1809,11 @@ void FriendsTab() {
         runtime_friends_view(&view);
         seen = view.serial;
     }
+    static RfDmView inbox{};
+    runtime_dm_view(&inbox);
+    const char* clicked = nullptr;
+    if (view.state != RF_READY && view.state != RF_UNREACHABLE)
+        PrivateConversation(view, inbox, nullptr);
     auto act = [](const char* action, const char* who) {
         last_action = action;
         runtime_friends_action(action, who);
@@ -1737,63 +1943,76 @@ void FriendsTab() {
                                       "Приглашение в вашу комнату всем друзьям в сети."));
         }
         auto friends_table = [&](bool want_online) {
-            if (!ImGui::BeginTable(want_online ? "##friends_on" : "##friends_off", 3,
+            if (!ImGui::BeginTable(want_online ? "##friends_on" : "##friends_off", 1,
                                    ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
                 return;
             }
             ImGui::TableSetupColumn("##name", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupColumn("##state", ImGuiTableColumnFlags_WidthStretch, 0.8f);
-            ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed);
             for (int i = 0; i < view.friend_count; ++i) {
                 const RfFriend& f = view.friends[i];
                 if (bool(f.online) != want_online) continue;
                 ImGui::PushID(f.name);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
+                // Keep the message icon beside the name. Wrap other actions before they hit the row edge.
+                const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                const auto fit = [right](const char* label) {
+                    const auto& style = ImGui::GetStyle();
+                    const float width = ImGui::CalcTextSize(label, nullptr, true).x + 2.0f * style.FramePadding.x;
+                    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) ImGui::SameLine();
+                };
                 ImGui::AlignTextToFramePadding();
                 Avatar(f.name);
                 StatusDot(f.online);
                 ImGui::SameLine();
+                const float end = right - ImGui::GetWindowPos().x - ImGui::GetStyle().ItemSpacing.x -
+                                  1.35f * ImGui::GetFrameHeight();
+                ImGui::PushTextWrapPos(std::max(ImGui::GetCursorPosX() + 1.0f, end));
                 ImGui::TextUnformatted(f.name);
-                ImGui::TableNextColumn();
+                ImGui::PopTextWrapPos();
+                ImGui::SameLine();
+                if (MessageBubble(f.name, UnreadFrom(inbox, f.name))) clicked = f.name;
+                char state[96];
+                if (f.online && f.players > 1)
+                    std::snprintf(state, sizeof state, BbSettings::MenuText("In a room (%d/%d)", "В комнате (%d/%d)"), f.players, f.max);
+                else
+                    std::snprintf(state, sizeof state, "%s", f.online ? BbSettings::MenuText("Online", "В сети")
+                                                                    : BbSettings::MenuText("Offline", "Не в сети"));
+                fit(state);
                 ImGui::AlignTextToFramePadding();
-                if (!f.online) {
-                    ImGui::TextDisabled("%s", BbSettings::MenuText("Offline", "Не в сети"));
-                } else if (f.players > 1) {
-                    ImGui::TextColored(kFriendGreen, BbSettings::MenuText("In a room (%d/%d)", "В комнате (%d/%d)"), f.players, f.max);
-                } else {
-                    ImGui::TextColored(kFriendGreen, "%s", BbSettings::MenuText("Online", "В сети"));
-                }
-                ImGui::TableNextColumn();
+                ImGui::TextColored(f.online ? kFriendGreen : kMenuGrey, "%s", state);
                 if (f.online) {
                     char label[64];
                     std::snprintf(label, sizeof label, "\xE2\x9C\x89  %s###invite", BbSettings::MenuText("Invite", "Пригласить"));
+                    fit(label);
                     if (ImGui::Button(label)) act("invite", f.name);
                     if (f.players > 1 && f.closed) {   // sala cerrada: solo con invitacion de ese amigo
-                        ImGui::SameLine();
+                        fit(BbSettings::MenuText("Closed group", "Закрытая группа"));
                         ImGui::TextDisabled("%s", BbSettings::MenuText("Closed group", "Закрытая группа"));
                         if (ImGui::IsItemHovered())
                             ImGui::SetTooltip("%s", BbSettings::MenuText("Only players this friend invites can join.",
                                                                          "Войти могут только приглашённые этим другом."));
                     } else if (f.players > 1) {   // en una sala: entrar directo a la de ese amigo
-                        ImGui::SameLine();
                         std::snprintf(label, sizeof label, "\xE2\x96\xB6  %s###join", BbSettings::MenuText("Join", "Войти"));
+                        fit(label);
                         if (ImGui::Button(label)) {
                             runtime_friends_join(f.name);
                             SetOpen(false);
                         }
                     }
-                    ImGui::SameLine();
                     // Spectator build: the friend's live race (else their newest shared race), then each next race
                     // of theirs by itself until Stop spectating.
                     char followed[32] = "";
-                    if (runtime_spectate_following(followed, sizeof followed) && !std::strcmp(followed, f.name)) {
-                        if (ImGui::Button(BbSettings::MenuText("Stop spectating", "Не смотреть"))) runtime_spectate_stop();
-                    } else if (ImGui::Button(BbSettings::MenuText("Spectate (beta)", "Смотреть (бета)"))) {
-                        runtime_spectate_watch(f.name);
+                    const bool watching = runtime_spectate_following(followed, sizeof followed) && !std::strcmp(followed, f.name);
+                    const char* watch = watching ? BbSettings::MenuText("Stop spectating", "Не смотреть")
+                                                 : BbSettings::MenuText("Spectate (beta)", "Смотреть (бета)");
+                    fit(watch);
+                    if (ImGui::Button(watch)) {
+                        if (watching) runtime_spectate_stop();
+                        else runtime_spectate_watch(f.name);
                     }
-                    ImGui::SameLine();
                 }
+                fit(confirm_remove == f.name ? BbSettings::MenuText("Sure? Remove", "Точно удалить?") : "\xE2\x9C\x95");
                 if (confirm_remove == f.name) {
                     if (ImGui::Button(BbSettings::MenuText("Sure? Remove", "Точно удалить?"))) {
                         act("remove", f.name);
@@ -1815,6 +2034,12 @@ void FriendsTab() {
                 else friends_table(true);
             }
             if (view.friend_count > online) {
+                bool offline_unread = false;
+                for (int i = 0; i < view.friend_count; ++i)
+                    if (!view.friends[i].online && UnreadFrom(inbox, view.friends[i].name)) offline_unread = true;
+                static bool had_unread = false;
+                if (offline_unread && !had_unread) ImGui::SetNextItemOpen(true);
+                had_unread = offline_unread;
                 std::snprintf(head, sizeof head, BbSettings::MenuText("Offline (%d)###friends_offline", "Не в сети (%d)###friends_offline"),
                               view.friend_count - online);
                 if (ImGui::CollapsingHeader(head)) friends_table(false);
@@ -1951,6 +2176,7 @@ void FriendsTab() {
         ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
+    PrivateConversation(view, inbox, clicked);
 }
 
 void Menu() {
@@ -2356,12 +2582,14 @@ void Menu() {
     }
     {
         // Always readable, whatever the menu's language.
-        static const char* languages[] = {"English", "Русский", "Español", "Français", "Português", "Deutsch",
+        static const char* languages[] = {"Auto", "English", "Русский", "Español", "Français", "Português", "Deutsch",
                                           "Italiano"};
-        int language = int(s.menu_language.load());
+        int language = s.automatic_menu_language ? 0 : 1 + int(s.menu_language.load());
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
         if (ImGui::Combo("Language / Idioma", &language, languages, int(std::size(languages)))) {
-            s.menu_language = BbSettings::MenuLanguage(std::clamp(language, 0, int(std::size(languages)) - 1));
+            s.automatic_menu_language = language == 0;
+            s.menu_language = language == 0 ? BbSettings::AutomaticMenuLanguage()
+                                            : BbSettings::MenuLanguage(language - 1);
             BbSettings::Save();
         }
     }
@@ -2697,6 +2925,28 @@ void Menu() {
             "С патчем 60 FPS игра идёт так быстро, как позволяет ПК. 60 — темп, для которого она "
             "сделана; на экране 144 Гц без G-Sync/FreeSync 72 делит частоту ровно (240 — то же "
             "на экране 240 Гц). Сразу."));
+        // Low latency (bbport_low_latency.h): only where the GPU's driver has it.
+        if (const int backend = s.low_latency_backend) {
+            const char* const modes[] = {BbSettings::MenuText("Off", "Выкл."), BbSettings::MenuText("On", "Вкл."),
+                                         BbSettings::MenuText("On + boost", "Вкл. + Boost")};
+            const int current = std::clamp(s.low_latency.load(), 0, 2);
+            const int count = backend == BbLatency::AntiLag ? 2 : 3;
+            if (ImGui::BeginCombo(BbSettings::MenuText("Low latency", "Низкая задержка"),
+                                  modes[std::min(current, count - 1)])) {
+                for (int i = 0; i < count; ++i) {
+                    if (ImGui::Selectable(modes[i], i == current)) {
+                        Store(s.low_latency, i, true);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            Hint(BbSettings::MenuText(
+                "The driver starts each frame just in time, so your controls reach the screen sooner when the GPU is the limit. Boost also keeps the GPU clocks high. NVIDIA Reflex or AMD Anti-Lag 2, as your GPU has it. Applies at once.",
+                "Драйвер начинает каждый кадр точно вовремя, и управление быстрее доходит до экрана, когда игру ограничивает видеокарта. Boost также держит высокие частоты видеокарты. NVIDIA Reflex или AMD Anti-Lag 2 — что есть у видеокарты. Сразу."));
+            if (const float ms = BbLatency::MeasuredMs(); ms > 0.0f) {
+                ImGui::TextDisabled("%s: %.1f ms", backend == BbLatency::AntiLag ? "AMD Anti-Lag 2" : "NVIDIA Reflex", ms);
+            }
+        }
         Checkbox(BbSettings::MenuText("Compile shaders in the background (experimental)",
                                       "Компилировать шейдеры в фоне (экспериментально)"),
                  s.async_pipelines);
@@ -3664,7 +3914,7 @@ void TeamLobbyList() {
         for (int oy = -1; oy <= 2; ++oy)
             dl->AddText(font, hint_size, ImVec2(hp.x + ox * 1.5f * s, hp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), hint);
     dl->AddText(font, hint_size, hp, IM_COL32(255, 220, 120, 255), hint);
-    // Tacho: the track draw. The host's hint (R2: 3 / 6 / 8 tracks, off), then the drawn tracks: the one up next
+    // Tacho: the track draw. The host's hint (R2: 3 / 6 / 8 / 10 tracks, off), then the drawn tracks: the one up next
     // marked, the ones raced dimmed.
     float y = hint_y + 30.0f;
     const auto outlined = [&](const ImVec2& p, float size, ImU32 color, const char* text) {
@@ -3679,9 +3929,9 @@ void TeamLobbyList() {
         outlined(at(84.0f, y), hint_size, IM_COL32(255, 220, 120, 255), draw_hint);
         y += 30.0f;
     }
-    char tracks[8][48];
+    char tracks[10][48];   // src/runtime_online_mode.c DRAW_MAX
     int next = 0;
-    const int drawn = runtime_online_team_draw(tracks, 8, &next);
+    const int drawn = std::min(runtime_online_team_draw(tracks, 10, &next), 10);
     if (drawn <= 0) return;
     y += 8.0f;
     char title[64];
@@ -3694,13 +3944,14 @@ void TeamLobbyList() {
     dl->AddConvexPolyFilled(bar, 4, IM_COL32(255, 140, 20, 255));
     outlined(at(80.0f + slant + 10.0f, y + 4.0f), 26.0f * s, IM_COL32(255, 255, 255, 255), title);
     y += bar_h + 6.0f;
+    const bool tight = drawn > 8;   // ten tracks in about the height of eight
     for (int i = 0; i < drawn; ++i) {
         char line[64];
         std::snprintf(line, sizeof line, "%s %d. %s", i == next ? ">" : " ", i + 1, tracks[i]);
         const ImU32 color = i == next ? IM_COL32(255, 150, 28, 255) : i < next ? IM_COL32(150, 160, 175, 255)
                                                                               : IM_COL32(255, 255, 255, 255);
-        outlined(at(96.0f, y), 26.0f * s, color, line);
-        y += 30.0f;
+        outlined(at(96.0f, y), (tight ? 22.0f : 26.0f) * s, color, line);
+        y += tight ? 25.0f : 30.0f;
     }
 }
 
@@ -4146,7 +4397,7 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
         if (down && !event.key.repeat && !quit_dialog_open &&
-            (event.key.key == SDLK_INSERT || (menu_open && event.key.key == SDLK_ESCAPE))) {
+            (event.key.key == SDLK_INSERT || (menu_open && !dm_dialog_open && event.key.key == SDLK_ESCAPE))) {
             SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
             return true;
         }

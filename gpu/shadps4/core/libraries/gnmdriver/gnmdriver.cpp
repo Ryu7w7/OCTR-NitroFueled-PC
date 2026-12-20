@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "bbport_low_latency.h"
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
@@ -2615,8 +2616,16 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
                                                  ccb_gpu_addrs, ccb_sizes_in_bytes);
 }
 
+static s32 SubmitDone();
+
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
+    const s32 result = SubmitDone();
+    BbLatency::GuestFrameDone(); // outside the submission lock: the driver may hold the game here
+    return result;
+}
+
+static s32 SubmitDone() {
     BbStats::submit_done_calls.fetch_add(1, std::memory_order_relaxed);
     BbTimeline::Note(BbTimeline::GuestSubmitDone, u64(frames_submitted) + 1);
     LOG_DEBUG(Lib_GnmDriver, "called");

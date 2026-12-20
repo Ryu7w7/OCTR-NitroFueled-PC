@@ -431,6 +431,7 @@ int runtime_net_peer_stats(char *out, size_t cap) {
     return peers;
 }
 
+static int home_tunnel;
 /* The server's NAT port (UDP 3074, BB_ONLINE_NAT_PORT); 0 when the tunnel is off
  * (BB_ONLINE_TUNNEL=0, offline, or the server's address does not resolve). */
 static int tunnel_server(struct sockaddr_in *out) {
@@ -447,6 +448,8 @@ static int tunnel_server(struct sockaddr_in *out) {
                 server.sin_family = AF_INET;
                 server.sin_addr.s_addr = server_ip;
                 server.sin_port = htons(net_server_nat_port());
+                const char *home = getenv("BB_HOME_TUNNEL");
+                home_tunnel = home && !strcmp(home, "1") && !net_bridge_active();
                 state = 1;
                 runtime_net_trace("Tunnel: through %s:%u for peers without a direct path%s",
                                   inet_ntoa(server.sin_addr), ntohs(server.sin_port),
@@ -682,9 +685,35 @@ int runtime_net_ping_view(PingPeer *out, int max) {
     return ping_view(now_ms(), out, max);
 }
 
+/* A tunneled home player's advertised address belongs to the server's LAN,
+ * not ours. Return only to the configured server, never to an unrelated
+ * device on our LAN or to a third-party relay. Its normal registration,
+ * destination expiry and per-sender limits still apply. */
+static int home_reply_path(VSocket *vs, const struct sockaddr_in *to, struct sockaddr_in *server) {
+    return vs->tunnel && tunnel_server(server) && home_tunnel &&
+           tun_home_reply(to->sin_addr.s_addr, ntohs(to->sin_port),
+                          server->sin_addr.s_addr, ntohs(server->sin_port), now_ms());
+}
+
+static int home_reply_send(VSocket *vs, const void *msg, size_t len, int flags,
+                           const struct sockaddr_in *to, const struct sockaddr_in *server) {
+    uint8_t wrapped[2048 + TUN_HEADER_LEN];
+    tunnel_keepalive(vs, server);
+    size_t n = tun_wrap(wrapped, sizeof wrapped, ping_enabled() ? TUN_FLAG_PING : 0,
+                        to->sin_addr.s_addr, ntohs(to->sin_port), msg, len);
+    if (!n) return -1;
+    int sent = net_sendto(vs->s, wrapped, n, flags, server);
+    return sent == (int)n ? (int)len : -1;
+}
+
 /* A ping packet the way the game's packets to that peer go: direct, and through the tunnel
  * while the direct path is not proven. */
 static void ping_send(VSocket *vs, const uint8_t *packet, size_t n, const struct sockaddr_in *to) {
+    struct sockaddr_in server;
+    if (home_reply_path(vs, to, &server)) {
+        if (n && n <= 2048) home_reply_send(vs, packet, n, 0, to, &server);
+        return;
+    }
     if (!bridge_skips_direct(vs, to)) net_sendto(vs->s, packet, n, 0, to);
     peer_copies(vs, packet, n, to);
 }
@@ -705,7 +734,7 @@ static void ping_after_send(VSocket *vs, const struct sockaddr_in *to) {
     if (from_server(to,&server) || tun_relay_index(to->sin_addr.s_addr,ntohs(to->sin_port))>=0) return;
     const int direct=catchup_direct_peer(to->sin_addr.s_addr);
     if (!tun_candidate(to->sin_addr.s_addr,server.sin_addr.s_addr) &&
-        !(direct && runtime_ai_catchup_discovery())) return;
+        !(direct && runtime_ai_catchup_discovery()) && !home_reply_path(vs, to, &server)) return;
     const uint64_t now = now_ms();
     if (direct && runtime_ai_catchup_discovery()) ping_on_capable(to->sin_addr.s_addr,ntohs(to->sin_port),now);
     ping_on_game_send(to->sin_addr.s_addr, ntohs(to->sin_port), now);
@@ -959,7 +988,13 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
     }
 
     int ret;
-    if (to && bridge_skips_direct(vs, &sin)) ret = (int)len; /* its copy goes through the tunnel below */
+    struct sockaddr_in home_server;
+    const int home = to && home_reply_path(vs, &sin, &home_server);
+    if (home) {
+        if (!msg || !len || len > 2048) return ORBIS_NET_EINVAL;
+        ret = home_reply_send(vs, msg, len, win_flags, &sin, &home_server);
+    }
+    else if (to && bridge_skips_direct(vs, &sin)) ret = (int)len; /* its copy goes through the tunnel below */
     else if (to) ret = net_sendto(vs->s, msg, len, win_flags, &sin);
     else ret = sendto(vs->s, (const char *)msg, (int)len, win_flags, NULL, 0);
     if (ret < 0) {
@@ -990,7 +1025,7 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
             }
             peer_stat(sin.sin_addr.s_addr, ntohs(sin.sin_port), 0, (unsigned)len, 0);
         }
-        peer_copies(vs, msg, len, &sin);
+        if (!home) peer_copies(vs, msg, len, &sin);
         ping_after_send(vs, &sin);
     }
     return ret;
@@ -1122,6 +1157,7 @@ next_datagram: /* after a tunnel control packet, which is not the game's */
             if (tun_on_offer(wrapped, (size_t)ret, now_ms())) goto next_datagram;
             /* The server's own NAT replies (0x15, 0x1F, 0x0B...) go to the game unchanged. */
             if (tun_unwrap(wrapped, (size_t)ret, &tflags, &ip, &port)) {
+                if (home_tunnel && ret <= TUN_HEADER_LEN) goto next_datagram;
                 via = 'T';
                 tun_on_tunnelled(ip, port, tflags, 0, now_ms());
                 if (tflags & TUN_FLAG_PING) ping_on_capable(ip, port, now_ms());

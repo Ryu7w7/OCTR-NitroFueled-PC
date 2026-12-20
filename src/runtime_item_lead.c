@@ -423,7 +423,9 @@ static void lead_item(void *component, int kind) {
     if (length > t->farthest) t->farthest = length;
 }
 
+void rr_release_departed_missile(void *component);
 static void ABI missile_update(void *component, void *a, void *b, void *c) {
+    if (runtime_public_match_active()) rr_release_departed_missile(component);
     original_missile(component, a, b, c);
     lead_item(component, MISSILE);
 }
@@ -492,7 +494,7 @@ static void timing_tick(int racing) {
         printf("Race timing: %s finished (%s): race clock here %.3f s, wall %lld ms (clock start + %lld), "
                "end of race %.3f, laps %d, last lap record %d, position %d, official %d\n",
                name ? name : "?", RR_AT(racer, 0xb0, uint8_t) ? "this PC" : "another PC", clock, wall,
-               RT.origin ? wall - RT.origin : -1, RR_AT(racer, 0x6c, float), count, times ? times[count - 1] : -1,
+               RT.origin ? wall - RT.origin : -1, RR_AT(racer, 0x6c, int32_t) / 8192.0, count, times ? times[count - 1] : -1,
                RR_AT(racer, 0x58, int32_t), RR_AT(racer, 0x64, int32_t));
         fflush(stdout);
     }
@@ -900,7 +902,14 @@ static void voice_karts_tick(int racing) {
     for (int i = 0; i < n; i++) {
         now[i].effects |= spawned_fx[i];
         /* the clock's slowdown outlasts its hit: its voice stays a while after it was last seen */
-        if (now[i].effects & RUNTIME_VOICE_CLOCK) clock_kart[i] = karts[i], clock_until[i] = t + kClockHold;
+        void *respawn = rr_component(karts[i], RR_D_RESPAWN_META);
+        int stage = respawn ? RR_AT(respawn, 0x5c, int32_t) : 0;
+        if (stage >= 1 && stage <= 5 && RR_AT(respawn, 0x58, uint32_t) <= 4) {
+            now[i].effects &= ~RUNTIME_VOICE_CLOCK;
+            spawned_fx[i] &= ~RUNTIME_VOICE_CLOCK;
+            clock_kart[i] = NULL;
+            clock_until[i] = 0;
+        } else if (now[i].effects & RUNTIME_VOICE_CLOCK) clock_kart[i] = karts[i], clock_until[i] = t + kClockHold;
         else if (clock_kart[i] == karts[i] && t < clock_until[i]) now[i].effects |= RUNTIME_VOICE_CLOCK;
         if (strcmp(told[i].name, now[i].name) || told[i].fx != now[i].effects) {
             if (told[i].name[0] && !strcmp(told[i].name, now[i].name))
@@ -913,7 +922,11 @@ static void voice_karts_tick(int racing) {
             told[i].fx = now[i].effects;
         }
     }
-    if (!racing) memset(spawned_fx, 0, sizeof spawned_fx);
+    if (!racing) {
+        memset(spawned_fx, 0, sizeof spawned_fx);
+        memset(clock_kart, 0, sizeof clock_kart);
+        memset(clock_until, 0, sizeof clock_until);
+    }
     if (!racing) memset(told, 0, sizeof told);
     pthread_mutex_lock(&voice_lock);
     memcpy(voice_karts, now, sizeof(now[0]) * (size_t)n);

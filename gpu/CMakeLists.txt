@@ -284,6 +284,19 @@ if (WIN32)
             OUTPUT_VARIABLE SACREDFIRE_RELEASE OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     endif()
     target_compile_definitions(sacredfire PRIVATE SACREDFIRE_RELEASE="${SACREDFIRE_RELEASE}")
+    # Compile the fleet mixer alone with its variant flag. The PCM is embedded
+    # in a COFF object and is never needed on disk at runtime.
+    set(OCTR_SOUND_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src")
+    # The sounds (bank.pcm) are not in the repository: without them bank.S is silence.
+    file(GLOB OCTR_SOUND_PCM "${OCTR_SOUND_DIR}/bank.pcm")
+    add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/octr-bank.obj"
+        COMMAND "${CMAKE_C_COMPILER}" -c bank.S -o "${CMAKE_CURRENT_BINARY_DIR}/octr-bank.obj"
+        WORKING_DIRECTORY "${OCTR_SOUND_DIR}"
+        DEPENDS "${OCTR_SOUND_DIR}/bank.S" ${OCTR_SOUND_PCM}
+        VERBATIM)
+    set_source_files_properties(../src/blower.c PROPERTIES COMPILE_DEFINITIONS FLEET
+        COMPILE_OPTIONS "$<$<C_COMPILER_ID:Clang>:-Wno-string-concatenation>")
+    target_sources(sacredfire PRIVATE ../src/blower.c "${CMAKE_CURRENT_BINARY_DIR}/octr-bank.obj")
     # The key of the port's encrypted content (src/runtime_content_crypt.c): 64 hex digits in a file kept out of
     # the repository (SACREDFIRE_CONTENT_KEY_FILE, else $OCTR_CONTENT_KEY_FILE, else octr-content.key beside the
     # checkout). In the exe as two halves, the key XOR a mask made at each configure, and the mask. Without
@@ -462,6 +475,16 @@ target_include_directories(camera-motion-test PRIVATE shim shadps4 ${SHADER_INCL
 target_compile_options(camera-motion-test PRIVATE -UNDEBUG -fPIC)
 target_link_libraries(camera-motion-test PRIVATE bbgpu)
 add_dependencies(camera-motion-test host_shaders)
+
+# Low latency on a real GPU, with the engine's device, presenter and swapchain in a small window.
+add_executable(low-latency-test EXCLUDE_FROM_ALL ../tests/test_low_latency.cpp ../tests/test_gpu_runtime_stubs.cpp
+               ../tests/test_gpu_runtime_zero.c)
+target_include_directories(low-latency-test PRIVATE shim shadps4 third_party/gcn/include)
+target_compile_options(low-latency-test PRIVATE -UNDEBUG)
+target_link_libraries(low-latency-test PRIVATE bbgpu)
+if (WIN32)
+    target_link_libraries(low-latency-test PRIVATE onecore bcrypt ws2_32 d3d11 dxgi d3dcompiler -pthread)
+endif()
 
 # bbport: FSR 4 benchmark outside the game (tools/fsr4_bench.cpp): ninja -C out/gpu fsr4-bench.
 add_executable(upscaler-support-test EXCLUDE_FROM_ALL ../tests/test_upscaler_support.cpp

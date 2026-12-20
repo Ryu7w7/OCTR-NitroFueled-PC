@@ -13,6 +13,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <unistd.h>
+#include "bbport_low_latency.h"
 #include "common/assert.h"
 #include "bbport_toggles.h"
 #include "bbport_settings.h"
@@ -385,7 +386,9 @@ void VideoOutDriver::Flip(const Request& req) {
     // Update HDR status before presenting, then present the frame (bbport: on the swap thread).
     if (BbD3d11::On()) {
         const u64 address = req.index >= 0 ? u64(req.port->buffer_slots[req.index].address_left) : 0;
-        RunPresenter([address, snapshot = req.snapshot] { BbD3d11::Present(address, snapshot); });
+        RunPresenter([address, snapshot = req.snapshot, id = req.present_id] {
+            BbD3d11::Present(address, snapshot, id);
+        });
     } else {
         RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr] {
             presenter->SetHDR(hdr);
@@ -834,6 +837,10 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         }
     }
 
+    const u64 present_id = BbLatency::FlipPrepared();
+    if (!BbD3d11::On()) {
+        frame->present_id = present_id;
+    }
     {
         std::scoped_lock lock{mutex};
         requests.push({
@@ -843,6 +850,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
             .index = index,
             .eop = is_eop,
             .snapshot = snapshot,
+            .present_id = present_id,
         });
     }
     request_cv.notify_one();
