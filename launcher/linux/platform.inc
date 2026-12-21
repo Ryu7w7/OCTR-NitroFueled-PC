@@ -345,19 +345,30 @@ std::string ShadPs4TrophyKey() {
     return JsonText(RunService(ServiceRequest("trophy_key")), "key");
 }
 AppIndicator* g_tray = nullptr;
+#if defined(BB_TRAY_GTK3)
+GtkMenu* g_tray_menu = nullptr;
+std::array<GtkWidget*, 3> g_tray_items{};
+#else
 GMenu* g_tray_menu = nullptr;
 GSimpleActionGroup* g_tray_actions = nullptr;
 GSimpleAction *g_tray_open = nullptr, *g_tray_game = nullptr, *g_tray_exit = nullptr;
-std::array<std::string, 3> g_tray_labels;
-bool g_tray_connected = false;
 DbusmenuServer* g_tray_dbusmenu = nullptr;
 std::array<DbusmenuMenuitem*, 3> g_tray_items{};
+#endif
+std::array<std::string, 3> g_tray_labels;
+bool g_tray_connected = false;
 void UpdateTray() {
     while (g_main_context_iteration(nullptr, false)) {}
     if (!g_tray) return;
     const std::array<std::string, 3> labels{TrayLauncherLabel(),
         g_app.game_running ? T("Cerrar el juego", "Quit game") : T("Iniciar juego", "Start game"),
         T("Salir del launcher", "Exit launcher")};
+#if defined(BB_TRAY_GTK3)
+    for (size_t i = 0; i < labels.size(); ++i)
+        if (labels[i] != g_tray_labels[i]) gtk_menu_item_set_label(GTK_MENU_ITEM(g_tray_items[i]), labels[i].c_str());
+    g_tray_labels = labels;
+    gtk_widget_set_sensitive(g_tray_items[1], g_app.game_running || TrayCanStart());
+#else
     if (labels != g_tray_labels) {
         g_menu_remove_all(g_tray_menu);
         const char* actions[] = {"indicator.open", "indicator.game", "indicator.exit"};
@@ -370,11 +381,20 @@ void UpdateTray() {
     g_simple_action_set_enabled(g_tray_game, g_app.game_running || TrayCanStart());
     dbusmenu_menuitem_property_set_bool(g_tray_items[1], DBUSMENU_MENUITEM_PROP_ENABLED,
                                       g_action_get_enabled(G_ACTION(g_tray_game)));
+#endif
 }
 void DestroyTray() {
     g_tray_connected = false;
     if (g_tray) app_indicator_set_status(g_tray, APP_INDICATOR_STATUS_PASSIVE);
     g_clear_object(&g_tray);
+#if defined(BB_TRAY_GTK3)
+    if (g_tray_menu) {
+        gtk_widget_destroy(GTK_WIDGET(g_tray_menu));
+        g_object_unref(g_tray_menu);
+        g_tray_menu = nullptr;
+    }
+    for (auto*& item : g_tray_items) item = nullptr;
+#else
     g_clear_object(&g_tray_dbusmenu);
     for (auto*& item : g_tray_items) g_clear_object(&item);
     g_clear_object(&g_tray_menu);
@@ -382,6 +402,7 @@ void DestroyTray() {
     g_clear_object(&g_tray_open);
     g_clear_object(&g_tray_game);
     g_clear_object(&g_tray_exit);
+#endif
     g_tray_labels = {};
 }
 bool EnsureTray() {
@@ -395,6 +416,10 @@ bool EnsureTray() {
     std::error_code error;
     if (!fs::is_regular_file(icon, error)) return false;
     const std::string id = "sacredfire_" + std::to_string(getpid());
+#if defined(BB_TRAY_GTK3)
+    // GTK3 Ayatana needs GTK initialised for its menu widgets; SDL owns the window.
+    if (!gtk_init_check(nullptr, nullptr)) return false;
+#endif
     g_tray = app_indicator_new(id.c_str(),
                               PathText(icon).c_str(), APP_INDICATOR_CATEGORY_APPLICATION_STATUS);
     if (!g_tray) return false;
@@ -408,6 +433,22 @@ bool EnsureTray() {
         if (connected && g_app.hwnd && (SDL_GetWindowFlags(g_app.hwnd) & SDL_WINDOW_MINIMIZED))
             SDL_HideWindow(g_app.hwnd);
     }), nullptr);
+#if defined(BB_TRAY_GTK3)
+    // The GTK3 library exports the GtkMenu as DBusMenu itself: no manual server.
+    g_tray_menu = GTK_MENU(gtk_menu_new());
+    g_object_ref_sink(g_tray_menu);   // own one reference: the indicator sinks and keeps its own
+    for (int i = 0; i < 3; ++i) {
+        g_tray_items[i] = gtk_menu_item_new_with_label("");
+        g_signal_connect(g_tray_items[i], "activate", G_CALLBACK(+[](GtkMenuItem*, gpointer data) {
+            TrayAction(GPOINTER_TO_INT(data));
+        }), GINT_TO_POINTER(i + 1));
+        gtk_menu_shell_append(GTK_MENU_SHELL(g_tray_menu), g_tray_items[i]);
+    }
+    gtk_widget_show_all(GTK_WIDGET(g_tray_menu));
+    app_indicator_set_menu(g_tray, g_tray_menu);
+    app_indicator_set_title(g_tray, Narrow(kLauncherName).c_str());
+    app_indicator_set_secondary_activate_target(g_tray, g_tray_items[0]);
+#else
     g_tray_menu = g_menu_new();
     g_tray_actions = g_simple_action_group_new();
     g_tray_open = g_simple_action_new("open", nullptr);
@@ -437,6 +478,7 @@ bool EnsureTray() {
     app_indicator_set_actions(g_tray, g_tray_actions);
     app_indicator_set_title(g_tray, Narrow(kLauncherName).c_str());
     app_indicator_set_secondary_activate_target(g_tray, "open");
+#endif
     UpdateTray();
     app_indicator_set_status(g_tray, APP_INDICATOR_STATUS_ACTIVE);
     return g_tray_connected;

@@ -27,11 +27,10 @@ bash launcher/bb-launcher.sh --play
 ```
 
 The standalone build needs a C++20 compiler, CMake, Ninja, pkg-config, SDL3 3.2 or newer,
-libpng, OpenSSL, FreeType, Ayatana AppIndicator GLib and libdbusmenu-glib. `packaging/ayatana-glib.nix` pins the GTK-free tray library for both Nix shells and CI. Python 3 runs the existing game preparation and Linux services.
+libpng, OpenSSL, FreeType, Ayatana AppIndicator (the GLib variant when available, otherwise the GTK3 one) and libdbusmenu-glib. `packaging/ayatana-glib.nix` pins the GTK-free tray library for both Nix shells and CI. Python 3 runs the existing game preparation and Linux services.
 Fontconfig discovers desktop fonts. `launcher/shell.nix` supplies the build dependencies.
 `build.sh` also builds the launcher; the AppImage includes its binary, art and runtime libraries.
-The UI and tray do not require GTK or libadwaita. Linux uses Ayatana AppIndicator GLib with GMenu/GAction; it does not load SDL's deprecated GTK tray backend.
-It also exports DBusMenu through libdbusmenu-glib for KDE and other hosts that do not support GMenu.
+The UI does not require GTK or libadwaita. Linux uses Ayatana AppIndicator: with the GLib variant it drives a GMenu/GAction tray and exports DBusMenu through libdbusmenu-glib for KDE and other hosts that do not support GMenu; when a distribution only packages the GTK3 variant (Arch, for example), the launcher builds a GtkMenu and the library exports it. Neither path loads SDL's deprecated GTK tray backend.
 Release packages start the shared native launcher.
 
 ## Data and compatibility
@@ -68,7 +67,7 @@ copied to the XDG icon directory so they remain available after an AppImage unmo
 | EOS bridge | Windows executable | Native POSIX executable; same bridge protocol and UI |
 | NVIDIA DLSS | NGX DLL on supported NVIDIA RTX hardware | Native NGX shared library on supported NVIDIA RTX hardware |
 | D3D11 game renderer | Experimental | Unavailable; use Vulkan |
-| Minimize to tray | Native notification icon | Ayatana GLib tray on desktops with a StatusNotifier/AppIndicator host |
+| Minimize to tray | Native notification icon | Ayatana tray (GLib or GTK3 variant) on desktops with a StatusNotifier/AppIndicator host |
 | MangoHud, Linux validation and environment options | Not shown | Linux settings section |
 
 Linux registers a per-user `discord-<app id>://` handler on startup, so an accepted invite can
