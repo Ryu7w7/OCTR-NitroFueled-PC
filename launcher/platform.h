@@ -32,7 +32,11 @@ inline constexpr auto kGpuTool = L"bb-gpu-capabilities.exe";
 inline constexpr unsigned kCancelKey = 0x01, kMenuKey = 0x152;
 #else
 #include <SDL3/SDL.h>
+#if defined(BB_TRAY_GTK3)
+#include <libayatana-appindicator/app-indicator.h>
+#else
 #include <ayatana-appindicator.h>
+#endif
 #include <libdbusmenu-glib/server.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
