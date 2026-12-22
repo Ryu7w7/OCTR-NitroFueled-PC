@@ -455,15 +455,18 @@ def _collector_of(state):
 
 def tee(state_path, source=None, sink=None):
     """Passes every line from `source` to `sink` as it comes, feeding a Collector; its state goes
-    to `state_path` at the end of the stream."""
+    to `state_path` at the end of the stream. The frame time lines only feed it, unless BB_PERF_LOG=1
+    (run.py's emit does the same)."""
     import sys
     source = source or sys.stdin.buffer
     sink = sink or sys.stdout.buffer
     c = Collector()
+    frame_times = os.environ.get('BB_PERF_LOG') == '1'
     for raw in iter(source.readline, b''):
         try:
-            sink.write(raw)
-            sink.flush()
+            if frame_times or not raw.startswith(b'Perf: frames '):
+                sink.write(raw)
+                sink.flush()
         except OSError:
             pass  # the launcher went away: keep reading so the game is never blocked
         try:

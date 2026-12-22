@@ -179,7 +179,7 @@ if [[ ${1:-} == --test ]]; then
     out/chat-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Isrc tests/test_room_player_points.c -o out/room-player-points-test
     out/room-player-points-test
-    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_save_items.c src/runtime_save_inventory.c -o out/save-items-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_save_items.c src/runtime_save_inventory.c -o out/save-items-test
     out/save-items-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_lap_times.c -o out/lap-times-test
     out/lap-times-test

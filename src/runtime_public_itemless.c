@@ -7218,21 +7218,36 @@ static int writable(void *p, size_t n) {
     return !mprotect(start,(unsigned char *)p+n-(unsigned char *)start,PROT_READ|PROT_WRITE|PROT_EXEC);
 #endif
 }
+/* The mask's metadata and the function that ends it. EU 1.21 code is
+ * 16 bytes earlier here, all but the function that one ends in (0xe3b5d0),
+ * which both games have at the same place. */
+static int mask_layout(const unsigned char *image,size_t shift) {
+    const unsigned char *get=image+0xf17b80-shift, *end=image+0xeb0fc0-shift;
+    int32_t meta,next;
+    memcpy(&meta,get+3,4);
+    memcpy(&next,end+20,4);
+    return !memcmp(get,"\x48\x8b\x05",3) && get[7]==0xc3 &&
+        meta==(int32_t)(0x2ad72a0-(0xf17b80-shift+7)) &&
+        !memcmp(end,"\x83\xbf\xa8\x00\x00\x00\x03\x74\x0f\xc7\x87\xa8\x00\x00\x00\x03\x00\x00\x00\xe9",20) &&
+        next==(int32_t)(0xe3b5d0-(0xeb0fc0-shift+24)) && end[24]==0xc3;
+}
 /* The movement callback has a 20-byte relocatable prefix. Check the
  * receiver, simulation clock and active-controller dispatch as well as
- * each metadata reference. EU 1.21 code is 16 bytes earlier here. */
+ * each metadata reference. EU 1.21 code is 16 bytes earlier here, all but
+ * the kart's accessor, which both games have at the same place. */
 static int motion_layout(const unsigned char *image,size_t shift) {
-    static const struct { size_t getter, meta; } types[]={
-        {0xe7f740,0x2ac9f88}, {0xeccf60,0x2ad7d38},
-        {0xed0ea0,0x2ad5c88}, {0xec9990,0x2ab14a8},
-        {0xe938d0,0x2ad70d8}, {0xe53d30,0x2ac4580}
+    static const struct { size_t getter, meta; int same; } types[]={
+        {0xe7f740,0x2ac9f88,0}, {0xeccf60,0x2ad7d38,0},
+        {0xed0ea0,0x2ad5c88,0}, {0xec9990,0x2ab14a8,0},
+        {0xe938d0,0x2ad70d8,0}, {0xe53d30,0x2ac4580,1}
     };
     for (unsigned i=0;i<sizeof types/sizeof *types;++i) {
-        const unsigned char *get=image+types[i].getter-shift;
+        const size_t at=types[i].getter-(types[i].same ? 0 : shift);
+        const unsigned char *get=image+at;
         int32_t rel;
         memcpy(&rel,get+3,4);
         if (memcmp(get,"\x48\x8b\x05",3) || get[7]!=0xc3 ||
-            rel!=(int32_t)(types[i].meta-(types[i].getter-shift+7))) return 0;
+            rel!=(int32_t)(types[i].meta-(at+7))) return 0;
     }
     const unsigned char *tick=image+0xe80810-shift;
     int32_t rel;
@@ -7459,19 +7474,11 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
         if (!memcmp(image + 0x3dbf90, "\x55\x48\x89\xe5", 4)) {
             enter_gate_image = image;
             native_dynamic_cast = (void *(ABI *)(void *, void *, int))(image + 0x3dbf90);
-            /* Validate the mask metadata target and native timeout before
-             * using either. USA and EU have different code offsets. */
-            const unsigned char *get=image+0xf17b80-shift;
-            int32_t rel;
-            memcpy(&rel,get+3,4);
-            unsigned char *end=image+0xeb0fc0-shift;
-            if (!memcmp(get,"\x48\x8b\x05",3) && get[7]==0xc3 &&
-                rel==(int32_t)(0x2ad72a0-(0xf17b80-shift+7)) &&
-                !memcmp(end,"\x83\xbf\xa8\x00\x00\x00\x03\x74\x0f\xc7\x87\xa8\x00\x00\x00\x03\x00\x00\x00\xe9\xf8\xa5\xf8\xff\xc3",25)) {
+            if (mask_layout(image,shift)) {
                 handoff_mask_meta=(void **)(image+0x2ad72a0);
                 handoff_entity_table=(void **)(image+0x2a92880);
                 handoff_component=native_dynamic_cast;
-                handoff_end_mask=(void (ABI *)(void *))end;
+                handoff_end_mask=(void (ABI *)(void *))(image+0xeb0fc0-shift);
                 puts("Matchmaking handoff mask: replica recovery enabled for live world entities");
             } else puts("Matchmaking handoff mask: unsupported native layout, recovery skipped");
         }

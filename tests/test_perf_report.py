@@ -1,9 +1,11 @@
 """The anonymous performance report (scripts/perf_report.py)."""
 from paths import ROOT  # noqa: F401  (puts scripts/ on the path)
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import perf_report
 
@@ -77,7 +79,8 @@ class PerfReportTests(unittest.TestCase):
             self.assertEqual(len(list(Path(d).glob('*.json'))), perf_report.KEEP)
 
     def test_tee_and_finish(self):
-        """run.sh's path: every line passed on unchanged, then the report kept (no consent: not sent)."""
+        """run.sh's path: every line passed on unchanged but the frame times (BB_PERF_LOG=1: those too), then the
+        report kept (no consent: not sent)."""
         import io
         lines = ("GPU: AMD Radeon RX 6600 (RADV NAVI23), 8176 MiB VRAM; radv Mesa 25.1, Vulkan 1.4.311\n"
                  "LOADING LEVEL: 'octane/t111_crash_cove/t111_crash_cove'\n"
@@ -86,8 +89,13 @@ class PerfReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             sink = io.BytesIO()
             state = Path(d) / 'state.json'
-            perf_report.tee(state, io.BytesIO(lines.encode()), sink)
+            with mock.patch.dict(os.environ, {'BB_PERF_LOG': '1'}):
+                perf_report.tee(state, io.BytesIO(lines.encode()), sink)
             self.assertEqual(sink.getvalue().decode(), lines)
+            sink = io.BytesIO()
+            with mock.patch.dict(os.environ, {'BB_PERF_LOG': ''}):
+                perf_report.tee(state, io.BytesIO(lines.encode()), sink)
+            self.assertEqual(sink.getvalue().decode(), lines[:lines.index('Perf: frames ')])
             ini = Path(d) / 'bbport.ini'
             ini.write_text('render_res=1080\n', encoding='utf-8')
             perf_report.finish(state, 0, ini, d, 'v0.7-test', 'CUSA13795', say=lambda _t: None)

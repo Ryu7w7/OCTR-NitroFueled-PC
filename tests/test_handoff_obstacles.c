@@ -212,11 +212,13 @@ static void lifetime(void) {
 int main(int argc,char **argv) {
     if (argc==2) {
         FILE *fp=fopen(argv[1],"rb");
-        Byte *image=malloc(0xf00000);
+        Byte *image=malloc(0xf20000);
         CHECK(fp && image && !fseek(fp,0x4000,SEEK_SET));
-        CHECK(fread(image,1,0xf00000,fp)==0xf00000); fclose(fp);
-        CHECK(motion_layout(image,0));
-        image[0xe80810]^=1; CHECK(!motion_layout(image,0)); free(image);
+        CHECK(fread(image,1,0xf20000,fp)==0xf20000); fclose(fp);
+        const size_t edition=motion_layout(image,0) ? 0 : 0x10;   /* the USA 1.21 game or the European one */
+        CHECK(motion_layout(image,edition) && mask_layout(image,edition));
+        image[0xe80810-edition]^=1; CHECK(!motion_layout(image,edition));
+        image[0xeb0fc0-edition]^=1; CHECK(!mask_layout(image,edition)); free(image);
     }
     continuity(30); continuity(60); continuity(144);
     guards(); timeout_before_notice(); lifetime();

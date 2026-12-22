@@ -50,6 +50,22 @@ sys.exit(int(codes[min(n, len(codes) - 1)]))
 '''
 
 
+class OnlineSettingsTests(unittest.TestCase):
+    def test_what_the_online_setup_sets_reaches_the_game(self):
+        # run.sh gets run.py's setup_online through scripts/online_config.py, which passes on only the names it knows
+        import ast
+        source = (ROOT / 'run.py').read_text(encoding='utf-8')
+        setup = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == 'setup_online')
+        names = {n.targets[0].slice.value for n in ast.walk(setup)
+                 if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Subscript)
+                 and getattr(n.targets[0].value, 'id', '') == 'env' and isinstance(n.targets[0].slice, ast.Constant)}
+        self.assertIn('BB_ONLINE_SERVER', names)
+        config = ast.parse((ROOT / 'scripts/online_config.py').read_text(encoding='utf-8'))
+        passed = next(ast.literal_eval(n.value) for n in config.body
+                      if isinstance(n, ast.Assign) and n.targets[0].id == 'EXPORT_KEYS')
+        self.assertEqual(names - set(passed), set())
+
+
 @unittest.skipIf(os.name == 'nt', 'the Linux launch')
 class RunTests(unittest.TestCase):
     def setUp(self):
