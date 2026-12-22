@@ -875,6 +875,11 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame, bool is_game_frame)
                          vk::Filter::eLinear);
         // bbport: the settings menu / FPS counter over the frame, at display resolution.
         const bool overlay = BbOverlay::Visible();
+        if (!overlay) {
+            // Until v0.9.9 only the pictures with something drawn over them were counted: the
+            // performance reports of both Vulkan engines covered scattered moments of a session.
+            BbOverlay::NotePlainPresent();
+        }
         const std::array post_barriers{
             vk::ImageMemoryBarrier{
                 .srcAccessMask = vk::AccessFlagBits::eTransferWrite,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-// bbport: the experimental Direct3D 11 engine (BB_D3D11=1, Windows). It takes the place of
+// bbport: the Direct3D 11 engine (BB_D3D11=1, Windows). It takes the place of
 // shadPS4's Vulkan presenter: no Vulkan instance is made. BbSignals (bbport_native_signals.h) runs
 // what the game's command buffers ask of a GPU, as with the native Vulkan renderer alone.
 //
@@ -23,6 +23,9 @@ void PatchImage(unsigned char* image, std::uint64_t size);
 /// (an HWND), and the menu. Stops the game when the PC has no Direct3D 11.
 void Start(void* window);
 
+/// The game crashed (probe.c fatal_exception): what the log needs to know of this engine.
+void NoteCrash();
+
 /// sceVideoOutAdjustColor.
 void SetGamma(float gamma);
 
@@ -38,6 +41,12 @@ void OnDrawUnsupported(const char* kind);
 /// The VideoOut buffer at `address` as the game flips it (VideoOutDriver::SubmitFlipInternal): a
 /// copy that Present shows, whatever the game draws there meanwhile. 0: none.
 std::uint32_t Snapshot(std::uint64_t address);
+
+/// The last picture taken by Snapshot, in the GPU's own count of those it has drawn; 0 when it keeps none.
+std::uint64_t PictureMark();
+
+/// Until the GPU has drawn that picture (BbSignals retires the game's frame then). One thread only.
+void WaitPicture(std::uint64_t mark);
 
 /// One picture on screen: the VideoOut buffer at `address` (its `snapshot`, when taken), 0 the
 /// last one again. On the swap thread (VideoOutDriver::RunPresenter).

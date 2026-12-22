@@ -219,7 +219,7 @@ target_sources(bbgpu PRIVATE third_party/imgui/imgui.cpp third_party/imgui/imgui
     third_party/imgui/imgui_tables.cpp third_party/imgui/imgui_widgets.cpp
     third_party/imgui/backends/imgui_impl_vulkan.cpp)
 if (WIN32)
-    # The experimental Direct3D 11 engine's menu (shim/bbport_d3d11.cpp).
+    # The Direct3D 11 engine's menu (shim/bbport_d3d11.cpp).
     target_sources(bbgpu PRIVATE third_party/imgui/backends/imgui_impl_dx11.cpp)
 endif()
 target_include_directories(bbgpu PRIVATE third_party/imgui third_party/imgui/backends)

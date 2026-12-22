@@ -12,14 +12,24 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
-#include <filesystem>
 #include <cstring>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <thread>
 #include <vector>
 
 #include "glue.h"
 #include "glyphs.h"
 #include "tiling.h"
+
+double g_detile_ms = 0;
+bool g_short_of_memory = false;
 
 namespace {
 
@@ -102,37 +112,156 @@ bool GetLayout(const TSharp& t, Layout* l) {
     return GuestReadable(t.base, l->total);
 }
 
-// Detiles one level of one slice into tightly packed rows.
-void DetileLevel(const TSharp& t, const Layout& l, u32 m, u32 s, u8* dst) {
+// Detiles the rows [first, end) (first a multiple of 8) of one level of one slice, tightly packed.
+void DetileLevel(const TSharp& t, const Layout& l, u32 m, u32 s, u8* dst, u32 first, u32 end) {
     const Mip& mp = l.mips[m];
     const u8* sb = (const u8*)t.base + mp.offset + s * mp.slice_bytes;
     const size_t row_bytes = (size_t)mp.ew * l.eb;
     if (l.macro) {
-        D3dTiling::DetileMacro(t.tiling_index, l.eb, sb, mp.slice_bytes, mp.row_e, l.macro_height, mp.ew, mp.eh, dst);
+        D3dTiling::DetileMacro(t.tiling_index, l.eb, sb, mp.slice_bytes, mp.row_e, l.macro_height, mp.ew, mp.eh, dst,
+                                first, end);
         return;
     }
     if (t.tiling_index == 8) {
-        for (u32 y = 0; y < mp.eh; y++) memcpy(dst + y * row_bytes, sb + (u64)y * mp.row_e * l.eb, row_bytes);
+        for (u32 y = first; y < end; y++) memcpy(dst + y * row_bytes, sb + (u64)y * mp.row_e * l.eb, row_bytes);
         return;
     }
-    D3dTiling::DetileMicro(l.eb, sb, mp.row_e, mp.ew, mp.eh, dst);
+    D3dTiling::DetileMicro(l.eb, sb, mp.row_e, mp.ew, mp.eh, dst, first, end);
+}
+
+// Large textures are detiled by a few threads at once. The draw that needs the texture waits for
+// all of them, so nothing of the game runs meanwhile that did not before.
+class Helpers {
+public:
+    /// Runs work(0) .. work(count - 1), on this thread too; returns when all are done.
+    void Run(u32 count, const std::function<void(u32)>& work) {
+        {
+            std::lock_guard lk(mutex);
+            Start();
+            job = &work;
+            next = 0;
+            total = count;
+            left = count;
+        }
+        wake.notify_all();
+        Take(work);
+        std::unique_lock lk(mutex);
+        done.wait(lk, [&] { return left == 0 && busy == 0; });
+        job = nullptr;
+    }
+
+private:
+    void Start() {
+        if (started) return;
+        started = true;
+        const u32 cores = std::thread::hardware_concurrency();
+        for (u32 i = 0; i < std::clamp(cores / 2, 1u, 4u) - (cores > 1 ? 0 : 1); i++)
+            std::thread([this] { Loop(); }).detach();
+    }
+    void Take(const std::function<void(u32)>& work) {
+        for (;;) {
+            u32 i;
+            {
+                std::lock_guard lk(mutex);
+                if (next >= total) return;
+                i = next++;
+            }
+            work(i);
+            std::lock_guard lk(mutex);
+            left--;
+        }
+    }
+    void Loop() {
+        std::unique_lock lk(mutex);
+        for (;;) {
+            wake.wait(lk, [&] { return job && next < total; });
+            const auto& work = *job;
+            busy++;
+            lk.unlock();
+            Take(work);
+            lk.lock();
+            busy--;
+            if (left == 0 && busy == 0) done.notify_one();
+        }
+    }
+    std::mutex mutex;
+    std::condition_variable wake, done;
+    const std::function<void(u32)>* job = nullptr;
+    u32 next = 0, total = 0, left = 0, busy = 0;
+    bool started = false;
+};
+
+// Memory for the detiled picture, kept from one texture to the next: fresh memory for each cost
+// more (page faults, zeroes nobody reads) than the detiling itself. The renderer's mutex is held.
+struct Scratch {
+    std::unique_ptr<u8[]> data;
+    size_t size = 0;
+    u8* Get(size_t bytes) {  // null: Windows has no memory for it
+        constexpr size_t kKeep = 32 << 20;
+        if (bytes > size || (size > kKeep && bytes <= kKeep)) {
+            data.reset();
+            size = std::max<size_t>(bytes, 4 << 20);
+            data.reset(new (std::nothrow) u8[size]);
+            if (!data) size = 0;
+        }
+        return data.get();
+    }
+};
+Scratch g_scratch;
+
+size_t DetiledBytes(const Layout& l) {
+    size_t total = 0;
+    for (u32 m = 0; m < l.levels; m++) total += (size_t)l.mips[m].ew * l.mips[m].eh * l.eb * l.slices;
+    return total;
+}
+
+/// False when Windows has no memory left for the detiled picture (PCs with 8 GB): the texture is left
+/// out and tried again later. Asked before anything of it is marked as read.
+bool RoomFor(const Layout& l) {
+    const size_t bytes = DetiledBytes(l);
+    if (!bytes || g_scratch.Get(bytes)) return true;
+    g_short_of_memory = true;
+    static u32 times = 0;
+    if (++times <= 10 || times % 1000 == 0)
+        LOG("gfx: no memory left for a texture of %zu KB: left out for now (%u so far)", bytes >> 10, times);
+    return false;
 }
 
 // All subresources (slice-major, mips inside: D3D11CalcSubresource order) into one buffer.
-void Detile(const TSharp& t, const Layout& l, std::vector<u8>& linear, std::vector<D3D11_SUBRESOURCE_DATA>& init) {
-    size_t total = 0;
-    for (u32 m = 0; m < l.levels; m++) total += (size_t)l.mips[m].ew * l.mips[m].eh * l.eb * l.slices;
-    linear.resize(total);
+void Detile(const TSharp& t, const Layout& l, std::vector<D3D11_SUBRESOURCE_DATA>& init) {
+    const auto t0 = std::chrono::steady_clock::now();
+    struct Part {
+        u32 m, s, first, end;
+        u8* dst;
+    };
+    static std::vector<Part> parts;
+    parts.clear();
+    const size_t total = DetiledBytes(l);
+    u8* const linear = g_scratch.Get(total);  // there since RoomFor
     init.resize((size_t)l.levels * l.slices);
+    constexpr size_t kPart = 128 << 10, kAlone = 384 << 10;
     size_t pos = 0;
     for (u32 s = 0; s < l.slices; s++) {
         for (u32 m = 0; m < l.levels; m++) {
             const Mip& mp = l.mips[m];
-            DetileLevel(t, l, m, s, linear.data() + pos);
-            init[(size_t)s * l.levels + m] = {linear.data() + pos, mp.ew * l.eb, mp.ew * mp.eh * l.eb};
-            pos += (size_t)mp.ew * mp.eh * l.eb;
+            const size_t row_bytes = (size_t)mp.ew * l.eb;
+            init[(size_t)s * l.levels + m] = {linear + pos, (UINT)row_bytes, (UINT)(row_bytes * mp.eh)};
+            const u32 rows = total <= kAlone ? mp.eh : std::max<u32>(8, (u32)(kPart / std::max<size_t>(row_bytes, 1)) & ~7u);
+            for (u32 y = 0; y < mp.eh; y += rows) parts.push_back({m, s, y, std::min(mp.eh, y + rows), linear + pos});
+            pos += row_bytes * mp.eh;
         }
     }
+    const auto work = [&](u32 i) {
+        const Part& p = parts[i];
+        DetileLevel(t, l, p.m, p.s, p.dst, p.first, p.end);
+    };
+    if (total <= kAlone) {
+        for (u32 i = 0; i < parts.size(); i++) work(i);
+    } else {
+        static Helpers* const helpers = new Helpers; // its threads outlive the renderer
+        helpers->Run((u32)parts.size(), work);
+    }
+    g_detile_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 // Debugging aid: CTR_DUMP_TEXTURES=1 saves uncompressed 32-bit textures (level 0) as BMP files
@@ -185,13 +314,12 @@ bool TextureSupported(const TSharp& t) {
 
 bool BuildTexture(ID3D11Device* dev, const TSharp& t, TextureObject* out) {
     Layout l;
-    if (!GetLayout(t, &l)) return false;
+    if (!GetLayout(t, &l) || !RoomFor(l)) return false;
     out->mem_base = t.base;
     out->mem_size = l.total;
     GuestResetWritten(out->mem_base, out->mem_size);  // later guest writes mark the copy stale
-    std::vector<u8> linear;
     std::vector<D3D11_SUBRESOURCE_DATA> init;
-    Detile(t, l, linear, init);
+    Detile(t, l, init);
     DumpTexture(t, l, init);
     out->fmt = l.fmt;
     if (l.eb == 4 && l.bw == 1 && l.slices == 1 && IsButtonAtlas(l.mips[0].ew, l.mips[0].eh, init[0].pSysMem)) {
@@ -245,11 +373,10 @@ bool BuildTexture(ID3D11Device* dev, const TSharp& t, TextureObject* out) {
 
 bool RefreshTexture(ID3D11DeviceContext* ctx, const TSharp& t, TextureObject* obj) {
     Layout l;
-    if (!obj->tex || !GetLayout(t, &l)) return false;
+    if (!obj->tex || !GetLayout(t, &l) || !RoomFor(l)) return false;
     GuestResetWritten(obj->mem_base, obj->mem_size);
-    static thread_local std::vector<u8> linear;
-    static thread_local std::vector<D3D11_SUBRESOURCE_DATA> init;
-    Detile(t, l, linear, init);
+    std::vector<D3D11_SUBRESOURCE_DATA> init;
+    Detile(t, l, init);
     u32 levels = std::min(obj->levels, l.levels);
     for (u32 s = 0; s < l.slices; s++)
         for (u32 m = 0; m < levels; m++) {

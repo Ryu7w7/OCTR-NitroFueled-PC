@@ -342,10 +342,16 @@ class Translator:
             if le is not None and le < b and (loop is None or k != loop[0]):
                 # iteration cap: bad data must never hang the GPU (TDR); a GS cannot use more
                 # iterations than it can emit vertices
+                split = self.ring.get("split_fur", False)
                 cap = self.ring.get("out_verts", 0) + 1 if self.kind == "gs" else 4096
+                limit = "(furPass == 0u ? 1u : 8u)" if split else f"{cap}u"
                 self.loop_id = getattr(self, "loop_id", 0) + 1
-                self.emit(f"[loop] for (uint li{self.loop_id}_ = 0u; li{self.loop_id}_ < {cap}u; li{self.loop_id}_++) {{")
+                self.emit(f"[loop] for (uint li{self.loop_id}_ = 0u; li{self.loop_id}_ < {limit}; li{self.loop_id}_++) {{")
                 self.ind += 1
+                if split:
+                    # Both invocations compute the first iteration so the accumulated
+                    # positions are identical. Only the first emits the solid surface.
+                    self.emit(f"bool emitLayer = (li{self.loop_id}_ == 0u) == (furPass == 0u);")
                 self.emit_range(k, le, (k, le + 1))
                 br = self.insts[le]
                 c = self.cond(br)
@@ -908,6 +914,8 @@ class Translator:
         if msg != 2 or self.kind != "gs":
             return  # GS_DONE, interrupts, ...
         guard = "if (ex) " if self.exec_written else ""
+        if self.ring.get("split_fur"):
+            guard += "if (emitLayer) "
         if op in (2, 3):
             self.emit(f"{guard}{{ gsv = copyvs(gso); stream.Append(gsv); }}")
         if op in (1, 3):
@@ -1316,8 +1324,12 @@ class Translator:
             out.append(ESOUT_STRUCT)
             out.append(VSOUT_STRUCT)
             out.append(self.ring["copy_fn"])
+            instance = ""
+            if self.ring.get("split_fur"):
+                out.append("[instance(2)]")
+                instance = "uint furPass : SV_GSInstanceID, "
             out.append(f"[maxvertexcount({self.ring['out_verts']})]")
-            out.append("void main(triangle ESOut IN[3], uint pid : SV_PrimitiveID, "
+            out.append("void main(triangle ESOut IN[3], uint pid : SV_PrimitiveID, " + instance +
                        "inout TriangleStream<VSOut> stream) {")
             out.append(f"    uint gso[{GSO_LEN}] = {{ {', '.join(['0u'] * GSO_LEN)} }};")
             # fxc wants the emitted struct initialised on every path (X4580)
@@ -1596,6 +1608,12 @@ def translate_gs(code, meta):
     copy_fn = copy.function_text(f"VSOut copyvs(uint gso[{GSO_LEN}])")
     ring = {"role": "gs", "max_vert": max_vert, "copy_fn": copy_fn,
             "out_verts": min(max_vert, 1024 // GS_OUT_SCALARS)}
+    # This GS emits one independent triangle per layer, up to 8 * 3 vertices.
+    # A 44-component interface fits only 23 in a single invocation. On AMD the
+    # overflow loses the base surface under the fur. Split at a strip boundary
+    # and keep the guest's 24-vertex ring stride for both invocations.
+    if not SWIZZLE_IN_SHADER and meta.get("name") == "Fur_460dc495_gs" and max_vert == 24:
+        ring.update(split_fur=True, out_verts=21)
     t = Translator("gs", gcn.decode(code, 0, glen), meta["gnm"], glen, ring=ring)
     return t.translate(), t
 

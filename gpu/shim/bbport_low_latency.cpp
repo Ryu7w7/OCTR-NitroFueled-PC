@@ -154,6 +154,7 @@ void ApplyMode(int mode) {
         info.version = Nv::Version<Nv::SleepMode>;
         info.low_latency = mode != 0;
         info.boost = mode == 2;
+        info.use_markers = true; // paced by Note's marks: 107 FPS where the driver's own guess gave 100
         ok = Nv::set_sleep_mode(Nv::d3d_device, &info) == 0;
         break;
     }
@@ -208,17 +209,39 @@ void Hold(u64 id) {
     }
 }
 
+/// The driver's times of one frame, in microseconds: its number, then every start and end in the order
+/// both APIs give them (game, submission, present, driver, queue, GPU).
+struct FrameTimes {
+    u64 id, sim_start, sim_end, submit_start, submit_end, present_start, present_end, driver_start, driver_end,
+        queue_start, queue_end, gpu_start, gpu_end;
+};
+
 /// The driver's own times of the last frames: from the game's start of a frame to the GPU's end of it.
-void Measure(double& total_ms, double& queue_ms, u32& count) {
-    const auto add = [&](u64 id, u64 sim_start, u64 queue_start, u64 gpu_start, u64 gpu_end) {
+/// BB_FRAME_TIMES=<file.csv> (a lab aid) writes every one of them.
+void Measure(double& total_ms, double& queue_ms, double& gpu_ms, double& before_ms, u32& count) {
+    const auto add = [&](const FrameTimes& f) {
         static u64 seen = 0; // the game's thread only
-        if (id <= seen || !sim_start || gpu_end <= sim_start || gpu_end - sim_start > 500'000) {
+        if (f.id <= seen || !f.sim_start || f.gpu_end <= f.sim_start || f.gpu_end - f.sim_start > 500'000) {
             return;
         }
-        seen = id;
-        total_ms += double(gpu_end - sim_start) / 1e3;
-        queue_ms += gpu_start > queue_start && queue_start ? double(gpu_start - queue_start) / 1e3 : 0.0;
+        seen = f.id;
+        total_ms += double(f.gpu_end - f.sim_start) / 1e3;
+        queue_ms += f.gpu_start > f.queue_start && f.queue_start ? double(f.gpu_start - f.queue_start) / 1e3 : 0.0;
+        gpu_ms += f.gpu_end > f.gpu_start && f.gpu_start ? double(f.gpu_end - f.gpu_start) / 1e3 : 0.0;
+        before_ms += f.submit_start && f.gpu_start > f.submit_start ? double(f.gpu_start - f.submit_start) / 1e3 : 0.0;
         ++count;
+        static std::FILE* const csv = [] {
+            const char* path = std::getenv("BB_FRAME_TIMES");
+            return path && *path ? std::fopen(path, "w") : nullptr;
+        }();
+        if (csv) {
+            const u64* const t = &f.id;
+            for (std::size_t i = 0; i < sizeof f / sizeof *t; ++i) {
+                std::fprintf(csv, i ? ",%llu" : "%llu", (unsigned long long)t[i]);
+            }
+            std::fputc('\n', csv);
+            std::fflush(csv);
+        }
     };
     switch (backend.load(std::memory_order_relaxed)) {
     case Reflex: {
@@ -239,8 +262,9 @@ void Measure(double& total_ms, double& queue_ms, u32& count) {
         }
         for (u32 i = 0; i < std::min<u32>(info.timingCount, u32(reports.size())); ++i) {
             const auto& r = reports[i];
-            add(r.presentID, r.simStartTimeUs, r.osRenderQueueStartTimeUs, r.gpuRenderStartTimeUs,
-                r.gpuRenderEndTimeUs);
+            add({r.presentID, r.simStartTimeUs, r.simEndTimeUs, r.renderSubmitStartTimeUs, r.renderSubmitEndTimeUs,
+                 r.presentStartTimeUs, r.presentEndTimeUs, r.driverStartTimeUs, r.driverEndTimeUs,
+                 r.osRenderQueueStartTimeUs, r.osRenderQueueEndTimeUs, r.gpuRenderStartTimeUs, r.gpuRenderEndTimeUs});
         }
         break;
     }
@@ -252,7 +276,8 @@ void Measure(double& total_ms, double& queue_ms, u32& count) {
             return;
         }
         for (const auto& r : info->frames) {
-            add(r.frame, r.sim_start, r.queue_start, r.gpu_start, r.gpu_end);
+            add({r.frame, r.sim_start, r.sim_end, r.submit_start, r.submit_end, r.present_start, r.present_end,
+                 r.driver_start, r.driver_end, r.queue_start, r.queue_end, r.gpu_start, r.gpu_end});
         }
         break;
     }
@@ -263,12 +288,12 @@ void Measure(double& total_ms, double& queue_ms, u32& count) {
 }
 
 void Report(Clock::time_point now) {
-    static double total = 0, queued = 0;
+    static double total = 0, queued = 0, gpu = 0, before = 0;
     static u32 count = 0;
     static Clock::time_point measured{};
     if (now - measured >= std::chrono::milliseconds(400)) { // the driver keeps the last 64 frames
         measured = now;
-        Measure(total, queued, count);
+        Measure(total, queued, gpu, before, count);
     }
     if (now - slept_report < std::chrono::seconds(10)) {
         return;
@@ -278,15 +303,16 @@ void Report(Clock::time_point now) {
         std::printf("Low latency: %s, held the game %.2f ms a frame (%llu frames)", ModeName(applied_mode),
                     double(slept_ns) / 1e6 / double(slept_frames), (unsigned long long)slept_frames);
         if (count) {
-            std::printf("; frame start to GPU end %.1f ms, %.1f ms of it waiting for the GPU (%u measured)",
-                        total / count, queued / count, count);
+            std::printf("; frame start to GPU end %.1f ms, %.1f ms of it waiting for the GPU (%u measured); "
+                        "first draw to GPU start %.1f ms, GPU start to end %.1f ms",
+                        total / count, queued / count, count, before / count, gpu / count);
         }
         std::printf("\n");
         std::fflush(stdout);
     }
     slept_report = now;
     slept_ns = slept_frames = 0;
-    total = queued = 0;
+    total = queued = gpu = before = 0;
     count = 0;
 }
 } // namespace
@@ -335,6 +361,10 @@ void GuestFrameDone() {
 
 u64 GuestFrame() {
     return guest_frame.load(std::memory_order_relaxed);
+}
+
+bool Active() {
+    return backend.load(std::memory_order_relaxed) != None && WantedMode() != 0;
 }
 
 u64 PreparingFrame() {

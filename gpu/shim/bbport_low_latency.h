@@ -24,6 +24,7 @@ void GuestFlip();        ///< a flip was handed over: the next commands belong t
 void GuestFlipRefused(); ///< the flip GuestFlip counted never reached the queue
 void GuestFrameDone();   ///< sceGnmSubmitDone: the driver's sleep, once a frame
 std::uint64_t GuestFrame(); ///< the frame the game is submitting
+bool Active();              ///< the mode is on and this GPU's driver offers it
 
 // The renderers.
 std::uint64_t PreparingFrame(); ///< the frame whose flip is prepared next

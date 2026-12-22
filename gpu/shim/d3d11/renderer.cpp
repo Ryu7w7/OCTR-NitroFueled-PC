@@ -24,6 +24,7 @@
 #include "glue.h"
 #include "glyphs.h"
 #include "texture.h"
+#include "../bbport_thread_cpu.h"
 #include "../renderdoc_app.h"
 
 FILE* g_log_mirror = nullptr;  // common.h LOG
@@ -188,7 +189,17 @@ double g_map_ms = 0, g_cb_ms = 0, g_issue_ms = 0;
 double g_shader_ms = 0, g_build_ms = 0, g_refresh_ms = 0, g_buffer_ms = 0, g_lock_ms = 0, g_worst_draw = 0;
 u64 g_builds = 0, g_build_bytes = 0, g_refresh_bytes = 0;
 double g_sec[9];  // per-section draw profile
-#define SECTION(n) do { double t_ = NowMs(); g_sec[n] += t_ - sec_t; sec_t = t_; } while (0)
+// The clock is read some twenty times per draw: 0.3 ms of a heavy frame. One frame in eight is timed.
+constexpr u64 kTimedEvery = 8;
+bool g_timed = false;
+u64 g_timed_frames = 0;
+// Lab aid, BB_D3D11_SLOW_DRAWS=<ms>: names every draw that takes longer, with where its time went.
+const double g_slow_ms = [] {
+    const char* env = std::getenv("BB_D3D11_SLOW_DRAWS");
+    return env ? atof(env) : 0.0;
+}();
+double g_one[9];  // this draw's sections
+#define SECTION(n) do { if (g_timed || g_slow_ms) { double t_ = NowMs(); if (g_timed) g_sec[n] += t_ - sec_t; g_one[n] += t_ - sec_t; sec_t = t_; } } while (0)
 
 // Read about twenty times per draw: the processor's counter, measured once against the system's.
 double NowMs() {
@@ -205,12 +216,18 @@ double NowMs() {
     return __rdtsc() * ms_per_tick;
 }
 extern double g_worst_draw_ms;
+void SlowDraw(double ms, const struct ShaderInfo* vs, const struct ShaderInfo* ps);
 struct DrawTimer {
     double t0 = NowMs();
+    const ShaderInfo *vs = nullptr, *ps = nullptr;
+    DrawTimer() {
+        if (g_slow_ms) memset(g_one, 0, sizeof(g_one));
+    }
     ~DrawTimer() {
         const double ms = NowMs() - t0;
         g_draw_ms += ms;
         g_worst_draw_ms = std::max(g_worst_draw_ms, ms);
+        if (g_slow_ms) SlowDraw(ms, vs, ps);
     }
 };
 double g_worst_draw_ms = 0;
@@ -550,6 +567,17 @@ bool CompileTranslation(ShaderInfo* info) {
     return true;
 }
 
+// The shaders the driver was given last, and the ones being drawn with: a crash inside the driver names
+// them in the log (GfxNoteCrash). Intel's compiler (igc64.dll) crashes on some laptops, always in the
+// same function, and which shader it has then is not known.
+struct Given {
+    std::atomic<const ShaderInfo*> info{nullptr};
+    std::atomic<bool> finished{false};
+};
+Given g_given[16];  // a power of two: g_given_next wraps
+std::atomic<u32> g_given_next{0};
+std::atomic<const ShaderInfo*> g_drawing[2]{};
+
 // Reads one shader and makes its object. Device methods are free threaded: the preload threads
 // do this for every shader, so that no draw waits for the driver's compiler.
 void LoadShader(ShaderInfo* info) {
@@ -572,12 +600,16 @@ void LoadShader(ShaderInfo* info) {
         info->bytecode.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         if (info->bytecode.empty() && !CompileTranslation(info)) return;  // no draw uses it
     }
+    Given& given = g_given[g_given_next.fetch_add(1) % std::size(g_given)];
+    given.finished = false;
+    given.info = info;
     HRESULT hr =
         info->kind == "gs"
             ? g_dev->CreateGeometryShader(info->bytecode.data(), info->bytecode.size(), nullptr, &info->gs)
         : info->vertex
             ? g_dev->CreateVertexShader(info->bytecode.data(), info->bytecode.size(), nullptr, &info->vs)
             : g_dev->CreatePixelShader(info->bytecode.data(), info->bytecode.size(), nullptr, &info->ps);
+    given.finished = true;
     if (FAILED(hr)) LOG("gfx: cannot create shader %s (0x%08lx)", info->name.c_str(), hr);
     info->cube_slots = CubeSlots(info->bytecode);
     if (SUCCEEDED(hr)) info->ready.store(true, std::memory_order_release);
@@ -613,6 +645,12 @@ void PreloadShaders() {
         LOG("gfx: %zu shaders, %zu of them in the order the game uses them", list.size(), ordered);
     }
     g_compile_t0 = NowMs();
+    // BB_D3D11_PRELOAD=0 (run.py, after Intel's shader compiler crashed in these threads): each shader is
+    // made when a draw first needs it, on the game's own thread.
+    if (const char* preload = std::getenv("BB_D3D11_PRELOAD"); preload && preload[0] == '0') {
+        LOG("gfx: no shader made ahead (BB_D3D11_PRELOAD=0)");
+        return;
+    }
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
     const unsigned threads = std::max(1u, std::min(4u, cores / 2 > 1 ? cores / 2 - 1 : 1u));
     running = threads;
@@ -628,7 +666,12 @@ void PreloadShaders() {
                     if (i >= list.size()) break;
                     info = list[i];
                 }
-                std::call_once(info->once, LoadShader, info);
+                try {
+                    std::call_once(info->once, LoadShader, info);
+                } catch (const std::exception& e) {  // no memory left: the draw that needs it tries again
+                    static std::atomic<int> told{0};
+                    if (told++ < 5) LOG("gfx: %s not made ahead: %s", info->name.c_str(), e.what());
+                }
             }
             if (--running == 0)
                 LOG("gfx: every shader ready after %.1f s (%d compiled here, %d failed)", (NowMs() - t0) / 1000.0,
@@ -662,9 +705,13 @@ ShaderInfo* ReadyOrQueue(ShaderInfo* info) {
     if (!info->used.exchange(true)) NoteFirstUse(info);
     if (info->ready.load(std::memory_order_acquire)) return info;
     const double t0 = NowMs();
-    g_draws_waiting++;
-    std::call_once(info->once, LoadShader, info);
-    g_draws_waiting--;
+    {
+        struct Waiting {  // also when it ends with an exception (Survive)
+            Waiting() { g_draws_waiting++; }
+            ~Waiting() { g_draws_waiting--; }
+        } waiting;
+        std::call_once(info->once, LoadShader, info);
+    }
     const double waited = NowMs() - t0;
     g_shader_ms += waited;
     static int told = 0;
@@ -690,10 +737,23 @@ ShaderInfo* GetShader(u64 handle, bool vertex) {
     if (!handle || !Readable(handle, SH_GNM + 8) || !Readable(Q(handle + SH_GNM), 16)) return nullptr;
     u32 size;
     u64 code = ShaderCode(handle, &size);
+    // a frame's draws share a few hundred programs: each is looked up and checked once per frame
+    struct ShaderMemo {
+        u64 code = 0, frame = ~0ull;
+        u32 size = 0;
+        ShaderInfo* info = nullptr;
+    };
+    static ShaderMemo memos[1024];
+    ShaderMemo& memo = memos[((code >> 8) ^ (code >> 18)) & 1023];
+    if (memo.code == code && memo.size == size && memo.frame == g_frame) return memo.info;
+    const auto keep = [&](ShaderInfo* ready) {
+        if (ready) memo = {code, g_frame, size, ready};
+        return ready;
+    };
     const u64 fingerprint = size && Readable(code, size) ? ProgramFingerprint(code, size) : 0;
     auto it = g_shader_by_code.find(code);
     if (it != g_shader_by_code.end()) {
-        if (it->second.fingerprint == fingerprint) return ReadyOrQueue(it->second.info);
+        if (it->second.fingerprint == fingerprint) return keep(ReadyOrQueue(it->second.info));
         static int replaced = 0;
         if (replaced++ < 40)
             LOG("gfx: another program at %llx now (%s before)", (unsigned long long)code,
@@ -710,7 +770,7 @@ ShaderInfo* GetShader(u64 handle, bool vertex) {
         LOG("gfx: no translated shader for code %llx size %u", (unsigned long long)code, size);
     }
     g_shader_by_code[code] = CachedProgram{info, fingerprint};
-    return ReadyOrQueue(info);
+    return keep(ReadyOrQueue(info));
 }
 
 // ------------------------------------------------------------------ surfaces
@@ -1112,7 +1172,7 @@ void NoteMapFailure(const char* what, HRESULT result) {
 }
 
 bool Upload(ComPtr<ID3D11Buffer>& ring, u32& pos, u32 cap, const void* src, u32 size, u32* offset) {
-    if (size > cap) return false;
+    if (!ring || size > cap) return false;
     D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
     pos = (pos + 255) & ~255u;
     if (pos + size > cap) {
@@ -1120,9 +1180,9 @@ bool Upload(ComPtr<ID3D11Buffer>& ring, u32& pos, u32 cap, const void* src, u32 
         mode = D3D11_MAP_WRITE_DISCARD;
     }
     D3D11_MAPPED_SUBRESOURCE m;
-    double t0 = NowMs();
+    const double t0 = g_timed ? NowMs() : 0;
     HRESULT mhr = g_ctx->Map(ring.Get(), 0, mode, 0, &m);
-    g_map_ms += NowMs() - t0;
+    if (g_timed) g_map_ms += NowMs() - t0;
     if (FAILED(mhr)) {
         NoteMapFailure("geometry ring", mhr);
         return false;
@@ -1183,6 +1243,21 @@ struct CbPending {
 CbPending g_cb_pending[64];
 int g_cb_pendings = 0;
 
+void SlowDraw(double ms, const ShaderInfo* vs, const ShaderInfo* ps) {
+    // how many draws each pair of shaders has made before: a first one waits for the driver's compiler
+    static std::unordered_map<u64, u32> made;
+    const u64 pair = (u64)vs * 0x9E3779B97F4A7C15ull ^ (u64)g_bound.ps;
+    const u32 before = made[pair]++;
+    if (!before && vs && ps)
+        LOG("gfx: first draw at frame %llu: %s / %s", (unsigned long long)g_frame, vs->name.c_str(), ps->name.c_str());
+    if (ms < g_slow_ms) return;
+    double named = 0;
+    for (double part : g_one) named += part;
+    LOG("gfx: slow draw %.1f ms at frame %llu: %s / %s, drawn %u times before; shader %.1f targets %.1f state %.1f cb+tex %.1f layout %.1f vb %.1f, the call %.1f",
+        ms, (unsigned long long)g_frame, vs ? vs->name.c_str() : "?", ps ? ps->name.c_str() : "-", before, g_one[0], g_one[1], g_one[2], g_one[6] + g_one[7],
+        g_one[4], g_one[5] + g_one[3] + g_one[8], ms - named);
+}
+
 // The record of what is bound no longer holds: everything is set again by the next draw.
 void ForgetBound() {
     static ID3D11ShaderResourceView* const no_views[16] = {};
@@ -1242,8 +1317,9 @@ void CbFlush() {
     bool any = false;
     for (int i = 0; i < g_cb_pendings; i++) {
         const CbPending& p = g_cb_pending[i];
-        const CbCopy& c = g_cb_copy[p.stage][p.slot];
+        CbCopy& c = g_cb_copy[p.stage][p.slot];
         changed[i] = c.generation != g_cb_generation || c.size != p.size || memcmp(c.data.data(), p.data, p.size) != 0;
+        if (changed[i]) c.data.reserve(p.size);  // here: it can fail, and the ring would stay mapped
         any |= changed[i];
     }
     if (!any) {
@@ -1286,7 +1362,7 @@ void CbFlush() {
 }
 
 void UpdateCBuffers(int stage, u64 shader, const ShaderInfo* si) {
-    struct T { double t0 = NowMs(); ~T() { g_cb_ms += NowMs() - t0; } } timer;
+    struct T { double t0 = g_timed ? NowMs() : 0; ~T() { if (g_timed) g_cb_ms += NowMs() - t0; } } timer;
     if (CbRingReady()) {
         u64 hdr = Q(shader + SH_HEADER);
         if (!Readable(hdr, HDR_CB_INDEX + 0x18)) return;
@@ -1356,7 +1432,7 @@ void UpdateCBuffers(int stage, u64 shader, const ShaderInfo* si) {
             bd.Usage = D3D11_USAGE_DYNAMIC;
             bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
             bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            g_dev->CreateBuffer(&bd, nullptr, &cb);
+            if (FAILED(g_dev->CreateBuffer(&bd, nullptr, &cb))) continue;  // a lost device: Present stops the game
         }
         D3D11_MAPPED_SUBRESOURCE m;
         if (SUCCEEDED(g_ctx->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -1425,7 +1501,7 @@ void WriteInfoCB(int stage, const u32* swz, const u32* vin) {
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        g_dev->CreateBuffer(&bd, nullptr, &cb);
+        if (FAILED(g_dev->CreateBuffer(&bd, nullptr, &cb))) return;
     }
     D3D11_MAPPED_SUBRESOURCE m;
     if (SUCCEEDED(g_ctx->Map(cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
@@ -1522,14 +1598,14 @@ struct TextureMemo {
     u32 swz;
     float scale;
 };
-TextureMemo g_texture_memo[1024];
+TextureMemo g_texture_memo[4096];
 
 const TextureMemo& ResolveTexture(const u32* tsharp, int dims) {
     u64 w[3];
     memcpy(w, tsharp, sizeof(w));
     u64 h = ((w[0] * 0x9E3779B97F4A7C15ull) ^ w[1]) * 0x9E3779B97F4A7C15ull;
     h = (h ^ w[2] ^ (u64)dims) * 0x9E3779B97F4A7C15ull;
-    TextureMemo& m = g_texture_memo[h >> 54];
+    TextureMemo& m = g_texture_memo[h >> 52];
     if (m.frame == g_frame && m.surfaces == g_surface_generation && m.dims == dims && memcmp(m.words, w, sizeof(w)) == 0)
         return m;
     m.srv = GetTexture(tsharp, dims);
@@ -1680,10 +1756,10 @@ struct BufferMemo {
     UINT bind = 0;
     ID3D11Buffer* buffer = nullptr;
 };
-BufferMemo g_buffer_memo[512];
+BufferMemo g_buffer_memo[4096];
 
 ID3D11Buffer* CachedBuffer(u64 addr, u32 size, UINT bind) {
-    BufferMemo& m = g_buffer_memo[((addr >> 8) ^ (addr >> 20) ^ bind) & 511];
+    BufferMemo& m = g_buffer_memo[((addr >> 4) ^ (addr >> 16) ^ bind * 1031) & 4095];
     if (m.frame == g_frame && m.addr == addr && m.size == size && m.bind == bind) return m.buffer;
     m.buffer = CachedBufferChecked(addr, size, bind);
     m.addr = addr;
@@ -1702,7 +1778,20 @@ struct SmallBuffer {
     u32 size = 0, frames_same = 0;
 };
 SmallBuffer g_small_buffers[8192];
+u32 g_frame_draws = 0;  // since the game's last flip
 u64 g_vb_cached = 0, g_vb_uploads = 0, g_vb_ring_bytes = 0, g_ib_cached = 0, g_ib_uploads = 0, g_ib_ring_bytes = 0;
+
+u64 ContentHash(const u8* p, size_t n) {
+    u64 h = n * 0x9E3779B97F4A7C15ull;
+    for (; n >= 8; p += 8, n -= 8) {
+        u64 v;
+        memcpy(&v, p, 8);
+        h = (h ^ v) * 0x9FB21C651E98DF25ull;
+        h ^= h >> 32;
+    }
+    for (; n; p++, n--) h = (h ^ *p) * 0x100000001B3ull;
+    return h;
+}
 
 bool KeepOnGpu(u64 addr, u32 size) {
     constexpr u32 kFramesSame = 4;
@@ -1716,7 +1805,7 @@ bool KeepOnGpu(u64 addr, u32 size) {
     if (b.addr != addr || b.size != size) {
         b.addr = addr;
         b.size = size;
-        b.hash = Fnv((const u8*)addr, size);
+        b.hash = ContentHash((const u8*)addr, size);
         b.frame = g_frame;
         b.frames_same = 1;
         return false;
@@ -1724,7 +1813,7 @@ bool KeepOnGpu(u64 addr, u32 size) {
     if (b.frames_same >= kFramesSame) return true;
     if (b.frame == g_frame) return false;
     b.frame = g_frame;
-    const u64 hash = Fnv((const u8*)addr, size);
+    const u64 hash = ContentHash((const u8*)addr, size);
     b.frames_same = hash == b.hash ? b.frames_same + 1 : 1;
     b.hash = hash;
     return b.frames_same >= kFramesSame;
@@ -1749,7 +1838,7 @@ void EvictBuffers() {
 // the video memory and then the system's. Past the budget (BB_D3D11_TEXTURE_MB, 1024 as the native
 // Vulkan renderer's) the ones unused longest go; those whose memory is gone go at once.
 void EvictTextures() {
-    static const u64 budget = [] {
+    static u64 budget = [] {
         const char* env = std::getenv("BB_D3D11_TEXTURE_MB");
         const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
         return (u64)(mb > 0 ? mb : 1024) << 20;
@@ -1772,6 +1861,13 @@ void EvictTextures() {
         total += t.mem_size;
         if (idle) old.emplace_back(t.used_frame, it->first);
         ++it;
+    }
+    if (std::exchange(g_short_of_memory, false)) {
+        const u64 less = std::max<u64>(std::min(budget, total) / 4 * 3, 256ull << 20);
+        if (less < budget) {
+            budget = less;
+            LOG("gfx: Windows ran out of memory: textures kept under %llu MiB from now on", (unsigned long long)(budget >> 20));
+        }
     }
     if (total > budget) {
         std::sort(old.begin(), old.end());
@@ -1813,36 +1909,43 @@ void FillVertexBuffers(u64 ctx, const bool* used_slots, VbBinding* vbs) {
 // made once per pair, as the native Vulkan renderer does.
 struct LayoutMemo {
     u64 vs = 0;
+    const ShaderInfo* info = nullptr;  // the program there: another one can come at the same address
     u64 formats[16] = {};
+    u32 slots = 0;  // the first slots only: the ones after them were not looked at
     ID3D11InputLayout* layout = nullptr;
     bool used[16] = {};
     u32 vin[32] = {};
-    std::string inputs;  // where each input comes from, for a frame capture
 };
-LayoutMemo g_layout_memo[512];
+constexpr u32 kLayoutWays = 4;
+LayoutMemo g_layout_memo[1024][kLayoutWays];
+u32 g_layout_next = 0;
+u64 g_layout_misses = 0;
 
 ID3D11InputLayout* GetLayout(u64 ctx, u64 vs, const ShaderInfo* si, VbBinding* vbs, bool* used_slots,
                              u32* vin_modes) {
     u64 formats[16];
     memcpy(formats, (const void*)(ctx + CTX_VERTEX_FORMATS), sizeof(formats));
-    u64 memo_hash = vs;
-    for (u64 f : formats) memo_hash = (memo_hash ^ f) * 0x100000001B3ull;
-    LayoutMemo& memo = g_layout_memo[(memo_hash ^ memo_hash >> 29) & 511];
-    if (memo.vs == vs && memcmp(memo.formats, formats, sizeof(formats)) == 0) {
+    u64 memo_hash = (vs ^ formats[0] * 0x9E3779B97F4A7C15ull) * 0x9FB21C651E98DF25ull;
+    LayoutMemo* const ways = g_layout_memo[memo_hash >> 54];
+    for (u32 way = 0; way < kLayoutWays && !g_capture; way++) {
+        LayoutMemo& memo = ways[way];
+        if (memo.vs != vs || memo.info != si || memcmp(memo.formats, formats, memo.slots * sizeof(u64)) != 0) continue;
         memcpy(used_slots, memo.used, sizeof(memo.used));
         memcpy(vin_modes, memo.vin, sizeof(memo.vin));
         FillVertexBuffers(ctx, used_slots, vbs);
-        if (g_capture) LOG("    inputs%s", memo.inputs.c_str());
         return memo.layout;
     }
+    g_layout_misses++;
     u64 hdr = Q(vs + SH_HEADER);
     if (!Readable(hdr, HDR_INPUT_ELEMENTS + 0x18)) return nullptr;
     s32 nin = R<s32>(hdr + HDR_INPUT_ELEMENTS);
     u64 ins = Q(hdr + HDR_INPUT_ELEMENTS + 0x10);
     if (nin < 0 || !ins || !Readable(ins, (u64)nin * 12)) nin = 0;
-    std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
-    std::string inputs;
+    static std::vector<D3D11_INPUT_ELEMENT_DESC> descs;
+    descs.clear();
+    std::string inputs;  // where each input comes from, for a frame capture
     u64 key = (u64)si * 0x9E3779B97F4A7C15ull;
+    u32 slots = 1;  // looked at to find every input
     for (auto [sem, size] : si->inputs) {
         u32 usage = 0xFF, uidx = 0xFF;
         for (s32 k = 0; k < nin; k++) {
@@ -1867,6 +1970,7 @@ ID3D11InputLayout* GetLayout(u64 ctx, u64 vs, const ShaderInfo* si, VbBinding* v
                     d.InputSlot = slot;
                     d.AlignedByteOffset = R<u16>(el + k * 12 + 8);
                     used_slots[slot] = true;
+                    slots = std::max(slots, (u32)slot + 1);
                     slot = 16;
                     break;
                 }
@@ -1874,10 +1978,11 @@ ID3D11InputLayout* GetLayout(u64 ctx, u64 vs, const ShaderInfo* si, VbBinding* v
         }
         if (d.InputSlot == 15) {
             used_slots[15] = true;
+            if (usage != 0xFF) slots = 16;
             d.AlignedByteOffset = usage == 4 ? 16 : 0;
         }
         descs.push_back(d);
-        {
+        if (g_capture) {
             char b[64];
             if (d.InputSlot == 15) snprintf(b, sizeof(b), " a%u:NONE(usage %u.%u)", (unsigned)sem, usage, uidx);
             else snprintf(b, sizeof(b), " a%u:s%u+%u/f%d", (unsigned)sem, d.InputSlot, d.AlignedByteOffset, (int)d.Format);
@@ -1899,12 +2004,14 @@ ID3D11InputLayout* GetLayout(u64 ctx, u64 vs, const ShaderInfo* si, VbBinding* v
             DrainDebugMessages();
         }
     }
+    LayoutMemo& memo = ways[g_layout_next++ % kLayoutWays];
     memo.vs = vs;
+    memo.info = si;
+    memo.slots = slots;
     memcpy(memo.formats, formats, sizeof(formats));
     memo.layout = l.Get();
     memcpy(memo.used, used_slots, sizeof(memo.used));
     memcpy(memo.vin, vin_modes, sizeof(memo.vin));
-    memo.inputs = inputs;
     if (g_capture) LOG("    inputs%s", inputs.c_str());
     return l.Get();
 }
@@ -2122,13 +2229,143 @@ void SaveScreenshot(const char* path) {
 
 }  // namespace
 
+// Lab aid, BB_D3D11_GPU_TIMES=1: the GPU's time by what it draws to, every 5 s, to set beside the
+// native Vulkan renderer's own line.
+class GpuTimes {
+public:
+    static bool On() {
+        static const bool on = std::getenv("BB_D3D11_GPU_TIMES") != nullptr;
+        return on;
+    }
+    void Mark(const char* what) {  // what is drawn from here on
+        Frame& f = frames[at];
+        if (!f.open) {
+            if (!f.disjoint) {
+                const D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+                g_dev->CreateQuery(&d, &f.disjoint);
+            }
+            g_ctx->Begin(f.disjoint.Get());
+            f.open = true;
+            f.used = 0;
+        }
+        if (f.used == f.marks.size()) {
+            f.marks.emplace_back();
+            const D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP, 0};
+            g_dev->CreateQuery(&d, &f.marks.back().query);
+        }
+        Mark_& m = f.marks[f.used++];
+        g_ctx->End(m.query.Get());
+        m.what = what;
+        m.draws = 0;
+    }
+    void Draw() {
+        Frame& f = frames[at];
+        if (f.open && f.used) f.marks[f.used - 1].draws++;
+    }
+    void EndFrame() {
+        if (!frames[at].open) return;
+        Mark("");
+        g_ctx->End(frames[at].disjoint.Get());
+        frames[at].open = false;
+        at = (at + 1) % kFrames;
+        Read(frames[at]);
+        frames_read++;
+        if (NowMs() - reported < 5000) return;
+        std::vector<std::pair<std::string, Sum>> v(sums.begin(), sums.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ms > b.second.ms; });
+        std::string line;
+        double all = 0;
+        for (const auto& [name, s] : v) all += s.ms;
+        for (size_t i = 0; i < v.size() && i < 14; i++) {
+            char b[200];
+            snprintf(b, sizeof(b), "; %s %.2f ms (%.1f passes, %.0f draws)", v[i].first.c_str(), v[i].second.ms / frames_read,
+                     v[i].second.passes / frames_read, v[i].second.draws / frames_read);
+            line += b;
+        }
+        LOG("gfx: GPU per frame %.2f ms%s", all / frames_read, line.c_str());
+        sums.clear();
+        frames_read = 0;
+        reported = NowMs();
+    }
+
+private:
+    struct Mark_ {
+        ComPtr<ID3D11Query> query;
+        std::string what;
+        u32 draws = 0;
+    };
+    struct Frame {
+        ComPtr<ID3D11Query> disjoint;
+        std::vector<Mark_> marks;
+        size_t used = 0;
+        bool open = false;
+    };
+    struct Sum {
+        double ms = 0, passes = 0, draws = 0;
+    };
+    void Read(Frame& f) {
+        if (!f.disjoint || f.used < 2) return;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+        while (g_ctx->GetData(f.disjoint.Get(), &dj, sizeof dj, 0) == S_FALSE) {
+        }
+        UINT64 before = 0;
+        for (size_t i = 0; i < f.used; i++) {
+            UINT64 t = 0;
+            while (g_ctx->GetData(f.marks[i].query.Get(), &t, sizeof t, 0) == S_FALSE) {
+            }
+            if (i && !dj.Disjoint && dj.Frequency) {
+                Sum& s = sums[f.marks[i - 1].what];
+                s.ms += double(t - before) * 1000.0 / double(dj.Frequency);
+                s.passes++;
+                s.draws += f.marks[i - 1].draws;
+            }
+            before = t;
+        }
+        f.used = 0;
+    }
+    static constexpr int kFrames = 8;
+    Frame frames[kFrames];
+    int at = 0;
+    std::unordered_map<std::string, Sum> sums;
+    double frames_read = 0, reported = 0;
+};
+GpuTimes g_gpu_times;
+
+// The game's code cannot take a C++ exception of ours: one that reached it ended the game (code
+// 541541187). Nearly always Windows has no memory left (std::bad_alloc, on PCs with 8 GB): what was
+// being drawn is left out instead, and textures unused for long make room (EvictTextures).
+template <typename F>
+void Survive(const char* what, bool holds_mutex, F&& work) {
+    try {
+        work();
+        return;
+    } catch (const std::exception& e) {
+        static std::atomic<u32> failures{0};
+        if (const u32 n = ++failures; n <= 10 || n % 1000 == 0) LOG("gfx: %s left out: %s (%u so far)", what, e.what(), n);
+    }
+    std::unique_lock lk(g_mutex, std::defer_lock);
+    if (!holds_mutex) lk.lock();
+    g_short_of_memory = true;
+    g_cb_pendings = 0;  // they point into the draw that ended
+    if (g_ctx) ForgetBound();
+}
+
+static void DrawNow(u32 count, u64 index_addr, bool indexed);
+
 void GfxDraw(u32 count, u64 index_addr, bool indexed) {
-    const double lock_start = NowMs();
-    std::lock_guard lk(g_mutex);
-    g_lock_ms += NowMs() - lock_start;
+    Survive("a draw", false, [&] { DrawNow(count, index_addr, indexed); });
+}
+
+static void DrawNow(u32 count, u64 index_addr, bool indexed) {
+    std::unique_lock lk(g_mutex, std::try_to_lock);
+    if (!lk) {
+        const double lock_start = NowMs();
+        lk.lock();
+        g_lock_ms += NowMs() - lock_start;
+    }
     if (!Init()) return;
     DrawTimer timer;
-    double sec_t = NowMs();
+    double sec_t = timer.t0;
     g_stats.draws++;
     g_cb_pendings = 0;
     u64 dev = Q(g_image_base + kDeviceGlobal);
@@ -2138,6 +2375,8 @@ void GfxDraw(u32 count, u64 index_addr, bool indexed) {
     ShaderInfo* vs = GetShader(vsh, true);
     ShaderInfo* ps = psh ? GetShader(psh, false) : nullptr;
     if (ps && ps->video) g_video_ms = (u64)GetTickCount64();
+    timer.vs = vs, timer.ps = ps;
+    g_drawing[0].store(vs, std::memory_order_relaxed), g_drawing[1].store(ps, std::memory_order_relaxed);
     // an export shader runs in front of a geometry shader (with its embedded copy VS)
     u64 gsh = vs && vs->kind == "es" ? Q(ctx + CTX_GS) : 0;
     ShaderInfo* gs = gsh ? GetShader(gsh, false) : nullptr;
@@ -2219,6 +2458,15 @@ void GfxDraw(u32 count, u64 index_addr, bool indexed) {
         g_ctx->VSSetShaderResources(0, 16, none);
         memset(g_bound.srv, 0, sizeof(g_bound.srv));
         g_ctx->OMSetRenderTargets(nrt, rtv, dsv);
+        if (GpuTimes::On()) {
+            const Surface* first = nullptr;
+            for (int i = 0; i < 8 && !first; i++)
+                if (rtv[i]) first = GetColorTarget(Q(ctx + CTX_COLOR_TARGETS + i * 8));
+            char what[96];
+            snprintf(what, sizeof(what), "%ux%u f%d x%u%s", first ? first->w : depth->w, first ? first->h : depth->h,
+                     first ? (int)first->fmt : (int)depth->fmt, nrt, dsv ? (depth_sampled ? " depth read" : " depth") : "");
+            g_gpu_times.Mark(what);
+        }
         memcpy(g_bound.rtv, rtv, sizeof(rtv));
         g_bound.nrt = nrt;
         g_bound.dsv = dsv;
@@ -2277,10 +2525,10 @@ void GfxDraw(u32 count, u64 index_addr, bool indexed) {
     SECTION(2);
     // shaders, constants, textures
     if (vs->vs.Get() != g_bound.vs) g_ctx->VSSetShader(g_bound.vs = vs->vs.Get(), nullptr, 0);
-    ID3D11PixelShader* const pixel_shader = ps ? ps->ps.Get() : nullptr;
-    if (pixel_shader != g_bound.ps) g_ctx->PSSetShader(g_bound.ps = pixel_shader, nullptr, 0);
     ID3D11GeometryShader* const geometry_shader = gs ? gs->gs.Get() : nullptr;
     if (geometry_shader != g_bound.gs) g_ctx->GSSetShader(g_bound.gs = geometry_shader, nullptr, 0);
+    ID3D11PixelShader* const pixel_shader = ps ? ps->ps.Get() : nullptr;
+    if (pixel_shader != g_bound.ps) g_ctx->PSSetShader(g_bound.ps = pixel_shader, nullptr, 0);
     SECTION(6);
     if (gs) UpdateCBuffers(2, gsh, gs);
     UpdateCBuffers(0, vsh, vs);
@@ -2393,8 +2641,7 @@ void GfxDraw(u32 count, u64 index_addr, bool indexed) {
         g_bound.ib_format = format;
         g_bound.ib_offset = offset;
     };
-    double ti = NowMs();
-    struct IssueT { double t0; ~IssueT() { g_issue_ms += NowMs() - t0; } } issue{ti};
+    struct IssueT { double t0; ~IssueT() { if (g_timed) g_issue_ms += NowMs() - t0; } } issue{g_timed ? NowMs() : 0};
     UINT re_count = count, re_start = 0;  // the call made, for F11's pixel counts below
     bool re_indexed = indexed;
     if (g_capture_by_flip && RenderDoc()) {  // the draw named in RenderDoc's event list
@@ -2439,6 +2686,23 @@ void GfxDraw(u32 count, u64 index_addr, bool indexed) {
         g_ctx->Draw(count, 0);
     }
     g_stats.drawn++;
+    if (GpuTimes::On()) g_gpu_times.Draw();
+    // The driver hands the GPU a frame's commands when it has gathered enough of them, 8 to 20 ms
+    // after the first. With low latency on the GPU has nothing else to do by then: sent every 250
+    // draws, it starts 2 ms after the first one. Each time costs the processor some 0.3 ms, for
+    // nothing while the GPU is behind anyway, so not with low latency off.
+    // BB_D3D11_FLUSH=<first>,<every>: at which draw of a frame, and every how many after it (0: not).
+    static const std::pair<u32, u32> flush_at = [] {
+        u32 first = 250, every = 250;
+        if (const char* env = std::getenv("BB_D3D11_FLUSH")) std::sscanf(env, "%u,%u", &first, &every);
+        return std::pair(first, every);
+    }();
+    g_frame_draws++;
+    if (flush_at.first && (g_frame_draws == flush_at.first ||
+                           (flush_at.second && g_frame_draws > flush_at.first &&
+                            (g_frame_draws - flush_at.first) % flush_at.second == 0)) &&
+        GuestLowLatency())
+        g_ctx->Flush();
     // F11's capture: how many pixels the draw makes, then without the depth test, then without the
     // pixel shader. What a missing object is lost to: depth, a pixel shader that kills every pixel,
     // or geometry that never reaches the screen. The draw is made again (no colour written), in the
@@ -2696,7 +2960,7 @@ SYSV u64 CopyTextureHook(u64 ctx, const u32* src, const u32* dst, const s32* p) 
         const float ratio = ks / ds->scale;
         const float cb[4] = {ratio, ratio, sx * ks - ox * ratio, s_top * ks - oy * ratio};
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(g_ctx->Map(g_copy_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        if (g_copy_cb && SUCCEEDED(g_ctx->Map(g_copy_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
             memcpy(m.pData, cb, sizeof(cb));
             g_ctx->Unmap(g_copy_cb.Get(), 0);
         }
@@ -2730,12 +2994,12 @@ SYSV u64 CopyTextureHook(u64 ctx, const u32* src, const u32* dst, const s32* p) 
 }  // namespace
 
 SYSV bool GfxClearHook(u64 ctx, u32 flags, const float* color, u32 stencil, float depth) {
-    ClearHook(ctx, flags, color, stencil, depth);
+    Survive("a clear", false, [&] { ClearHook(ctx, flags, color, stencil, depth); });
     return true;
 }
 
 SYSV bool GfxCopyHook(u64 ctx, const u32* src, const u32* dst, const s32* p) {
-    CopyTextureHook(ctx, src, dst, p);
+    Survive("a copy", false, [&] { CopyTextureHook(ctx, src, dst, p); });
     return true;
 }
 
@@ -2747,6 +3011,19 @@ void GfxStart(ID3D11Device* device, ID3D11DeviceContext* context, IDXGISwapChain
     swap_chain->QueryInterface(IID_PPV_ARGS(&g_swap));
     g_ctx = context;
     g_dev = device; // last: the swap thread may be presenting already
+}
+
+void GfxNoteCrash() {
+    std::fprintf(stderr, "D3D11: shaders at the crash: drawing");
+    for (const auto& shader : g_drawing)
+        if (const ShaderInfo* s = shader.load()) std::fprintf(stderr, " %s", s->name.c_str());
+    std::fprintf(stderr, "; given to the driver last:");
+    const u32 next = g_given_next.load();
+    for (u32 back = 1; back <= std::size(g_given); back++) {
+        const Given& g = g_given[(next - back) % std::size(g_given)];
+        if (const ShaderInfo* s = g.info.load()) std::fprintf(stderr, " %s%s", s->name.c_str(), g.finished ? "" : "*");
+    }
+    std::fprintf(stderr, " (* not finished)\n");  // scripts/perf_report.py reads this line
 }
 
 void GfxForgetState() {
@@ -2993,8 +3270,18 @@ constexpr u32 kSnapshots = 6;  // flips the game may have submitted ahead of the
 Snapshot g_snapshots[kSnapshots];
 u32 g_next_snapshot = 0;
 
+static u32 SnapshotNow(u64 addr);
+
 u32 GfxSnapshot(u64 addr) {
+    u32 snapshot = 0;
+    Survive("a flip's copy", false, [&] { snapshot = SnapshotNow(addr); });
+    return snapshot;
+}
+
+static u32 SnapshotNow(u64 addr) {
     std::lock_guard lk(g_mutex);
+    g_frame_draws = 0;
+    if (GpuTimes::On() && g_dev) g_gpu_times.EndFrame();
     if (g_capture_by_flip) {  // F11: the frame drawn since the last flip, done
         g_capture = g_capture_by_flip = false;
         if (RENDERDOC_API_1_1_2* rd = RenderDoc()) {
@@ -3097,7 +3384,14 @@ void GfxTrapFinal(ID3D11Texture2D* back_buffer) {
     RecordFrame(view.Get());
 }
 
+static void PresentNow(u64 addr, ID3D11RenderTargetView* target, u32 snapshot);
+
 void GfxPresent(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
+    Survive("a picture", true, [&] { PresentNow(addr, target, snapshot); });
+    g_swap_rtv.Reset();  // held, it would keep the window's pictures from being resized
+}
+
+static void PresentNow(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
     if (!Init()) return;
     g_swap_rtv = target;
     static const bool trace_init = [] {
@@ -3123,6 +3417,8 @@ void GfxPresent(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
         g_trace.clear();
     }
     g_frame++;
+    g_timed = g_frame % kTimedEvery == 0;
+    if (g_timed) g_timed_frames++;
     static bool removed_logged = false;
     if (HRESULT rr = g_dev->GetDeviceRemovedReason(); rr != S_OK && !removed_logged) {
         removed_logged = true;
@@ -3134,25 +3430,33 @@ void GfxPresent(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
     if (now - last > 2000) {
         double secs = (now - last) / 1000.0;
         u64 nf = std::max<u64>(1, g_frame - last_frame);
+        const u64 tf = std::max<u64>(1, g_timed_frames);
         LOG("gfx: %.1f fps, %.0f draws/frame, %.1f ms/frame in GfxDraw (cb %.1f, vb/ib map %.1f, issue %.1f), "
             "present %.1f",
             (g_frame - last_frame) / secs, double(g_stats.draws - last_draws) / nf, g_draw_ms / nf,
-            g_cb_ms / nf, g_map_ms / nf, g_issue_ms / nf, g_present_us.exchange(0) / 1000.0 / nf);
+            g_cb_ms / tf, g_map_ms / tf, g_issue_ms / tf, g_present_us.exchange(0) / 1000.0 / nf);
         LOG("gfx: sections ms/frame: shader %.1f targets %.1f state %.1f layout %.1f geometry %.1f vb %.1f setshader %.1f cb+tex %.1f constants %.1f",
-            g_sec[0] / nf, g_sec[1] / nf, g_sec[2] / nf, g_sec[3] / nf, g_sec[4] / nf, g_sec[5] / nf,
-            g_sec[6] / nf, g_sec[7] / nf, g_sec[8] / nf);
+            g_sec[0] / tf, g_sec[1] / tf, g_sec[2] / tf, g_sec[3] / tf, g_sec[4] / tf, g_sec[5] / tf,
+            g_sec[6] / tf, g_sec[7] / tf, g_sec[8] / tf);
         memset(g_sec, 0, sizeof(g_sec));
+        g_timed_frames = 0;
         LOG("gfx: streams per frame: %.0f vertex on the GPU, %.0f uploaded (%.0f KB), %.0f index on the GPU, %.0f uploaded (%.0f KB)",
             g_vb_cached / (double)std::max<u64>(g_frame - last_frame, 1), g_vb_uploads / (double)std::max<u64>(g_frame - last_frame, 1),
             g_vb_ring_bytes / 1024.0 / std::max<u64>(g_frame - last_frame, 1), g_ib_cached / (double)std::max<u64>(g_frame - last_frame, 1),
             g_ib_uploads / (double)std::max<u64>(g_frame - last_frame, 1), g_ib_ring_bytes / 1024.0 / std::max<u64>(g_frame - last_frame, 1));
         g_vb_cached = g_vb_uploads = g_vb_ring_bytes = g_ib_cached = g_ib_uploads = g_ib_ring_bytes = 0;
-        LOG("gfx: stalls over %.1f s: lock %.1f ms, shaders %.1f, %llu textures built %.1f ms (%llu KB), refreshed %.1f ms (%llu KB), buffers %.1f; worst draw %.1f ms",
+        LOG("gfx: stalls over %.1f s: lock %.1f ms, shaders %.1f, %llu textures built %.1f ms (%llu KB), refreshed %.1f ms (%llu KB), buffers %.1f; worst draw %.1f ms; %llu layouts matched; detiling %.1f ms",
             secs, g_lock_ms, g_shader_ms, (unsigned long long)g_builds, g_build_ms, (unsigned long long)(g_build_bytes >> 10),
-            g_refresh_ms, (unsigned long long)(g_refresh_bytes >> 10), g_buffer_ms, g_worst_draw_ms);
+            g_refresh_ms, (unsigned long long)(g_refresh_bytes >> 10), g_buffer_ms, g_worst_draw_ms,
+            (unsigned long long)std::exchange(g_layout_misses, 0), std::exchange(g_detile_ms, 0.0));
         g_lock_ms = g_shader_ms = g_build_ms = g_refresh_ms = g_buffer_ms = g_worst_draw_ms = 0;
         g_builds = g_build_bytes = g_refresh_bytes = 0;
         g_cb_ms = g_map_ms = g_issue_ms = 0;
+        static int reports = 0;
+        if (++reports % 5 == 0) {
+            const std::string threads = BbCpu::Report();
+            LOG("gfx: CPU per thread (%% of one core): %s", threads.c_str());
+        }
         last = now;
         last_frame = g_frame;
         last_draws = g_stats.draws;
@@ -3244,7 +3548,7 @@ void GfxPresent(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
         {
             const float constants[4] = {g_game_gamma.load(std::memory_order_relaxed), 0, 0, 0};
             D3D11_MAPPED_SUBRESOURCE m;
-            if (SUCCEEDED(g_ctx->Map(g_copy_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            if (g_copy_cb && SUCCEEDED(g_ctx->Map(g_copy_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
                 memcpy(m.pData, constants, sizeof(constants));
                 g_ctx->Unmap(g_copy_cb.Get(), 0);
             }
@@ -3274,6 +3578,5 @@ void GfxPresent(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
         snprintf(path, sizeof(path), "shot_%05llu.bmp", (unsigned long long)g_frame);
         SaveScreenshot(path);
     }
-    g_swap_rtv.Reset();
 }
 

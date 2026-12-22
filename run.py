@@ -36,6 +36,7 @@ RESTART_CODE = 75  # the game asks to be started again (in-game "Apply and resta
 RANGE_TAKEN_CODE = 25  # a program took part of the PS4 address range, a different place each start
 RANGE_TAKEN_TRIES = 8
 START_FAULT_CODE = 3  # a fault the game could not go on from (probe.c)
+GPU_LOST_CODE = 23
 START_FAULT_SECONDS = 45  # the title screen comes later than this
 START_FAULT_TRIES = 2
 # The longest folder the port works from: the engine and its GPU library open files up to 88 characters past it
@@ -162,6 +163,11 @@ class ScriptLines:
 
 
 def emit(text):
+    if PERF:  # before the lines that stay out of the log: the report's frame times are among them
+        try:
+            PERF.feed(text)
+        except Exception:
+            pass
     if ((text.startswith('Guest write check:') and os.environ.get('BB_GUEST_WRITE_TRACE') != '1') or
         (text.startswith('Perf: frames ') and os.environ.get('BB_PERF_LOG') != '1') or
         (text.startswith('Presenter: per second:') and os.environ.get('BB_PRESENTER_TRACE') != '1') or
@@ -176,11 +182,6 @@ def emit(text):
         try:
             LOG.write(LOG_LIMIT(text))
             LOG.flush()
-        except Exception:
-            pass
-    if PERF:
-        try:
-            PERF.feed(text)
         except Exception:
             pass
     for line in text.splitlines():
@@ -222,10 +223,30 @@ def run_python(script, *args, capture=False, check=True):
     return result if capture else None
 
 
-def retry_failed_start(code, seconds, tries):
+def retry_failed_start(code, seconds, tries, d3d11=False):
     """Whether to start the game again because it stopped on a fault while starting. Two such faults
-    (a global object not there yet) are races: the same PCs start the next time."""
-    return code == START_FAULT_CODE and seconds < START_FAULT_SECONDS and tries < START_FAULT_TRIES
+    (a global object not there yet) are races: the same PCs start the next time. With DirectX 11 also
+    when the GPU was lost then, which ended as such a fault up to v0.9.9."""
+    return (code in ((START_FAULT_CODE, GPU_LOST_CODE) if d3d11 else (START_FAULT_CODE,)) and
+            seconds < START_FAULT_SECONDS and tries < START_FAULT_TRIES)
+
+
+def d3d11_on_demand(out):
+    """The file that says to make each DirectX 11 shader when it is first needed, none ahead."""
+    return out / 'd3d11-on-demand.txt'
+
+
+def d3d11_note_compiler(out, fault, driver):
+    """Intel's shader compiler (igc64.dll) crashes on some laptops while the engine makes every shader
+    ahead, at every start: from then on none is made ahead there, until the driver changes. Whether
+    that is what just happened."""
+    note = d3d11_on_demand(out)
+    if ((fault or {}).get('where') or '').startswith('igc64'):
+        note.write_text(driver or '', encoding='utf-8')
+        return True
+    if driver and note.is_file() and note.read_text(encoding='utf-8') != driver:
+        note.unlink()
+    return False
 
 
 def retry_taken_range(code, tries):
@@ -1593,9 +1614,13 @@ def launch(args, restarted=False):
                 if (shaders / 'shaders.idx').is_file():
                     env.setdefault('BB_D3D11_SHADERS', str(shaders))
                     env.setdefault('BB_D3D11_ORDER', str(D3D11_ORDER))  # what the game compiles first
-                    say('Direct3D 11 (experimental)')
+                    say('Direct3D 11')
+                    if d3d11_on_demand(out).is_file():
+                        env.setdefault('BB_D3D11_PRELOAD', '0')
+                        say('Direct3D 11: shaders are made as the game needs them (the graphics driver '
+                            'crashed making them ahead; a newer driver may not)')
                 else:
-                    say('Direct3D 11 (experimental): no shaders in out/d3d11-shaders, so no picture of the game')
+                    say('Direct3D 11: no shaders in out/d3d11-shaders, so no picture of the game')
             if (ini_value(config, 'renderer') or 'shadps4') == 'native' and 'BB_NATIVE_VK' not in env:
                 if not native_shaders.supported(title_id, app_version):
                     say(f'Native Vulkan: only the USA or EU 1.21 game (CUSA13795, CUSA14876) for now; this is {title_id} '
@@ -1749,7 +1774,12 @@ def launch(args, restarted=False):
                 say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} '
                     f'(the memory the game needs was taken: try {range_tries + 1} of {RANGE_TAKEN_TRIES + 1})')
                 continue
-            if retry_failed_start(code, time.monotonic() - start_time, start_tries):
+            d3d11 = env.get('BB_D3D11') == '1'
+            if d3d11 and PERF and d3d11_note_compiler(out, PERF.fault, PERF.gpu.get('driver')):
+                env['BB_D3D11_PRELOAD'] = '0'
+                say('Direct3D 11: the graphics driver crashed making a shader; from now on they are made as '
+                    'the game needs them')
+            if retry_failed_start(code, time.monotonic() - start_time, start_tries, d3d11):
                 start_tries += 1
                 finish_perf_report(env, config, data, version, title_id, code)  # each failed start is counted
                 PERF = perf_report.Collector()
@@ -1764,7 +1794,10 @@ def launch(args, restarted=False):
                     say('--- Another program keeps taking the memory the game needs (see the "Module from '
                         'outside" lines above): close overlays and tuning tools, and exclude the game folder '
                         'from your antivirus.')
-                if code == UNSUPPORTED_GPU_CODE:
+                if code == UNSUPPORTED_GPU_CODE and env.get('BB_D3D11') == '1':
+                    say('--- DirectX 11 could not start on this PC (the STOP line above says why). Update the '
+                        'graphics driver, or choose another graphics engine in the launcher.')
+                elif code == UNSUPPORTED_GPU_CODE:
                     say('--- This GPU or its driver lacks what the game needs from Vulkan (version 1.3 and '
                         'sparse buffers; the STOP line above says which). Update the graphics driver; if it '
                         'is already the latest, the GPU is too old for this system.')

@@ -3568,7 +3568,7 @@ void GraphicsSettings() {
         static constexpr Choice kRenderer[] = {{"Vulkan (shadPS4)", "Vulkan (shadPS4)", "shadps4"},
                                                {"Vulkan nativo", "Native Vulkan", "native"},
                                                #ifdef _WIN32
-                                               {"DirectX 11 (experimental)", "DirectX 11 (experimental)", "d3d11"},
+                                               {"DirectX 11", "DirectX 11", "d3d11"},
 #endif
         };
         if (GameChoiceCombo(T("Motor gráfico", "Graphics engine"), "renderer", kRenderer, "shadps4", 16.0f)) SaveGameIni();

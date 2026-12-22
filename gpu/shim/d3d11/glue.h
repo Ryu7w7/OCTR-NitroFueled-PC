@@ -19,6 +19,7 @@ unsigned ConfigGeneration();
 
 /// The range is the game's image or mapped guest memory.
 bool GuestReadable(u64 addr, u64 size);
+bool GuestLowLatency(); // the low latency mode is on (bbport_low_latency.h)
 /// The game wrote the range since GuestResetWritten; `reset` watches it again.
 bool GuestWrittenSince(u64 addr, u64 size, bool reset);
 void GuestResetWritten(u64 addr, u64 size);

@@ -136,6 +136,14 @@ struct MacroTiling {
 /// index[y * 8 + x]) into rows of `dst` (row_bytes apart), clipped to w x h.
 template <u32 EB>
 void CopyMicroTile(const u8* tile, const u8* index, u8* dst, std::size_t row_bytes, u32 w, u32 h) {
+    if (w == 8 && h == 8) { // nearly all of them: fixed counts, unrolled
+        for (u32 y = 0; y < 8; ++y, dst += row_bytes, index += 8) {
+            for (u32 x = 0; x < 8; ++x) {
+                std::memcpy(dst + x * EB, tile + u32(index[x]) * EB, EB);
+            }
+        }
+        return;
+    }
     for (u32 y = 0; y < h; ++y) {
         u8* d = dst + y * row_bytes;
         const u8* ix = index + y * 8;
@@ -182,7 +190,8 @@ void MacroSize(std::uint32_t tiling, std::uint32_t pitch, std::uint32_t height, 
 }
 
 void DetileMacro(std::uint32_t tiling, std::uint32_t eb, const std::uint8_t* src, std::uint64_t slice_bytes,
-                 std::uint32_t row, std::uint32_t rows, std::uint32_t width, std::uint32_t height, std::uint8_t* dst) {
+                 std::uint32_t row, std::uint32_t rows, std::uint32_t width, std::uint32_t height, std::uint8_t* dst,
+                 std::uint32_t first, std::uint32_t end) {
     const MacroTiling mt(tiling, eb);
     const std::size_t row_bytes = std::size_t(width) * eb;
     // A micro tile of at most 256 bytes and no tile split lies whole inside one 256-byte pipe
@@ -195,7 +204,7 @@ void DetileMacro(std::uint32_t tiling, std::uint32_t eb, const std::uint8_t* src
                 index[y * 8 + x] = u8(mt.PixelIndex(x, y));
             }
         }
-        for (u32 ty = 0; ty * 8 < height; ++ty) {
+        for (u32 ty = first / 8; ty * 8 < end; ++ty) {
             for (u32 tx = 0; tx * 8 < width; ++tx) {
                 const u64 base = mt.Address(tx * 8, ty * 8, row, rows);
                 if (base + micro_bytes <= slice_bytes) {
@@ -207,7 +216,7 @@ void DetileMacro(std::uint32_t tiling, std::uint32_t eb, const std::uint8_t* src
         }
         return;
     }
-    for (u32 y = 0; y < height; ++y) {
+    for (u32 y = first; y < end; ++y) {
         for (u32 x = 0; x < width; ++x) {
             const u64 off = mt.Address(x, y, row, rows);
             if (off + eb <= slice_bytes) {
@@ -218,7 +227,7 @@ void DetileMacro(std::uint32_t tiling, std::uint32_t eb, const std::uint8_t* src
 }
 
 void DetileMicro(std::uint32_t eb, const std::uint8_t* src, std::uint32_t row, std::uint32_t width,
-                 std::uint32_t height, std::uint8_t* dst) {
+                 std::uint32_t height, std::uint8_t* dst, std::uint32_t first, std::uint32_t end) {
     static const std::array<u8, 64> morton = [] {
         std::array<u8, 64> m{};
         for (u32 y = 0; y < 8; ++y) {
@@ -229,7 +238,7 @@ void DetileMicro(std::uint32_t eb, const std::uint8_t* src, std::uint32_t row, s
         return m;
     }();
     const std::size_t row_bytes = std::size_t(width) * eb;
-    for (u32 ty = 0; ty * 8 < height; ++ty) {
+    for (u32 ty = first / 8; ty * 8 < end; ++ty) {
         const u64 tile_row = u64(ty) * (row >> 3);
         for (u32 tx = 0; tx * 8 < width; ++tx) {
             CopyMicroTileAny(eb, src + (tile_row + tx) * 64 * eb, morton.data(),

@@ -4709,6 +4709,10 @@ static void BuildFrame(u32 width, u32 height, float ms, void (*backend_new_frame
     ImGui::Render();
 }
 
+void NotePlainPresent() {
+    NotePresent();
+}
+
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
     const float ms = NotePresent();
     if (!Visible()) {

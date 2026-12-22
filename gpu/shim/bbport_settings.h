@@ -146,8 +146,9 @@ struct Values {
     std::atomic<bool> show_fps{false};
     /// show_ping: the round trip to the players in the online room, under the FPS counter.
     std::atomic<bool> show_ping{false};
-    /// low_latency: 0 off, 1 on, 2 on + boost (bbport_low_latency.h): NVIDIA Reflex, AMD Anti-Lag 2.
-    std::atomic<int> low_latency{1};
+    /// low_latency: 0 off (the default), 1 on, 2 on + boost (bbport_low_latency.h): NVIDIA Reflex, AMD
+    /// Anti-Lag 2.
+    std::atomic<int> low_latency{0};
     std::atomic<int> low_latency_backend{0}; ///< BbLatency::Backend in use, 0: the GPU has none
     /// room_closed: the player's own group / private rooms take invited players only (src/runtime_party_room.h).
     std::atomic<bool> room_closed{false};

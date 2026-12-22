@@ -17,6 +17,9 @@ struct TextureObject {
     bool button_atlas = false;  // the font's button glyphs (see glyphs.h)
 };
 
+extern double g_detile_ms;  // spent detiling since the last performance line
+extern bool g_short_of_memory;  // Windows had no memory for something: the renderer frees some textures
+
 bool TextureSupported(const TSharp& t);
 // Detiles the texture memory described by `t` and creates a D3D11 texture (top mip level).
 bool BuildTexture(ID3D11Device* dev, const TSharp& t, TextureObject* out);
