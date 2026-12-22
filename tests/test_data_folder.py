@@ -4,6 +4,7 @@ from paths import ROOT  # noqa: F401
 import json
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import data_folder as df
@@ -53,6 +54,49 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(df.split(top / 'app'), (top, top / 'data'))
             program(top / 'other')
             self.assertIsNone(df.split(top / 'other'))  # a source tree or an old folder is its own data folder
+
+
+class DroppedFilesTests(unittest.TestCase):
+    def test_files_a_new_version_no_longer_has_are_deleted(self):
+        with tempfile.TemporaryDirectory() as d:
+            app, data = Path(d) / 'app', Path(d) / 'data'
+            data.mkdir()
+
+            def version(*names):
+                for name in names:
+                    (app / name).parent.mkdir(parents=True, exist_ok=True)
+                    (app / name).write_text(name)
+                (app / 'files.txt').write_text('\n'.join((*names, 'files.txt')) + '\n')
+            quiet = {'log': lambda m: None}
+            version('run.py', 'scripts/a.py', 'scripts/old.py', 'art/old/x.png')
+            self.assertEqual(df.drop_dropped(app, data, **quiet), 0)     # the first time only notes the list
+            (app / 'scripts/__pycache__').mkdir()
+            (app / 'scripts/__pycache__/old.cpython-314.pyc').write_text('')
+            (app / 'scripts/__pycache__/a.cpython-314.pyc').write_text('')
+            (app / 'fsr4_shaders').mkdir()
+            (app / 'fsr4_shaders/mine.bin').write_text('mine')
+            version('run.py', 'scripts/A.py', 'scripts/new.py')
+            self.assertEqual(df.drop_dropped(app, data, **quiet), 2)
+            left = {p.relative_to(app).as_posix().lower() for p in app.rglob('*') if p.is_file()}
+            self.assertEqual(left, {'run.py', 'files.txt', 'scripts/a.py', 'scripts/new.py', 'fsr4_shaders/mine.bin',
+                                    'scripts/__pycache__/a.cpython-314.pyc'} | ({'scripts/a.py'}))
+            self.assertFalse((app / 'art').exists())
+            self.assertEqual(df.drop_dropped(app, data, **quiet), 0)
+
+    def test_a_list_never_reaches_outside_the_program(self):
+        with tempfile.TemporaryDirectory() as d:
+            app, data = Path(d) / 'app', Path(d) / 'data'
+            app.mkdir(), data.mkdir()
+            (Path(d) / 'save').write_text('mine')
+            (app / 'files.txt').write_text('run.py\n')
+            (data / df.LAST_FILE_LIST).write_text('../save\n/save\nC:/save\na\\..\\..\\save\nx/../../save\n')
+            self.assertEqual(df.drop_dropped(app, data, log=lambda m: None), 0)
+            self.assertTrue((Path(d) / 'save').is_file())
+            (app / 'files.txt').unlink()                    # an older package without a list: nothing is deleted
+            (app / 'run.py').write_text('')
+            (data / df.LAST_FILE_LIST).write_text('run.py\n')
+            self.assertEqual(df.drop_dropped(app, data, log=lambda m: None), 0)
+            self.assertTrue((app / 'run.py').is_file())
 
 
 class MigrationTests(unittest.TestCase):
@@ -121,6 +165,57 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual((data / 'user' / 'inner' / 'file').read_text(), 'newer')
         self.assertEqual((data / 'bbport.ini').read_text(), 'fps=60')
         self.assertEqual((self.top / 'bbport.ini').read_text(), 'fps=144')   # left at the top, not lost
+
+    def held(self, *names):
+        """os.replace as Windows does while another program holds those files."""
+        real = df.os.replace
+
+        def replace(source, target):
+            if Path(source).name in names:
+                raise PermissionError(5, 'in use', str(source))
+            real(source, target)
+        return unittest.mock.patch.object(df.os, 'replace', replace)
+
+    def test_a_save_in_use_stops_the_move_and_nothing_is_lost(self):
+        data = self.top / 'data'
+        with self.held('user'), self.assertRaises(df.Busy) as raised:
+            df.migrate(self.top, self.top / 'app', data, log=lambda m: None, remove=self.remove, wait=0)
+        self.assertEqual(raised.exception.names, ['user'])
+        self.assertEqual((self.top / 'user' / 'inner' / 'file').read_text(), 'user')
+        self.assertFalse((data / 'user').exists())
+        self.assertTrue((data / 'mods' / 'inner' / 'file').is_file())   # the others went
+        self.assertEqual(self.removed, [])                              # the old program waits: the next start goes on
+        self.migrate()
+        self.assertEqual((data / 'user' / 'inner' / 'file').read_text(), 'user')
+        self.assertFalse((self.top / 'user').exists())
+        self.assertIn('run.py', self.removed)
+
+    def test_a_file_in_use_for_a_moment_is_tried_again(self):
+        real, tries = df.os.replace, []
+
+        def replace(source, target):
+            if Path(source).name == 'user' and len(tries) < 2:
+                tries.append(1)
+                raise PermissionError(5, 'in use', str(source))
+            real(source, target)
+        with unittest.mock.patch.object(df.os, 'replace', replace):
+            self.migrate()
+        self.assertEqual(len(tries), 2)
+        self.assertTrue((self.top / 'data' / 'user' / 'inner' / 'file').is_file())
+
+    def test_a_cache_in_use_does_not_stop_the_launcher(self):
+        with self.held('out'):
+            df.migrate(self.top, self.top / 'app', self.top / 'data', log=lambda m: None, remove=self.remove, wait=0)
+        self.assertTrue((self.top / 'out').is_dir())
+        self.assertIn('run.py', self.removed)
+
+    def test_the_old_bats_go_and_the_players_stay(self):
+        ours = '@echo off\ncd /d "%~dp0"\npython run.py %*\n'
+        (self.top / 'Jugar sin launcher.bat').write_text(ours)
+        (self.top / '1-Mergear actualizacion.bat').write_text('echo mine')   # the name, not the content
+        (self.top / 'Segunda instancia.bat').write_text(ours)
+        df.drop_old_bats(self.top, log=lambda m: None, remove=self.remove)
+        self.assertEqual(self.removed, ['Jugar sin launcher.bat'])
 
     def test_twice_changes_nothing_more(self):
         self.migrate()

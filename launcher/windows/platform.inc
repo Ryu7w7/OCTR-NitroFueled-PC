@@ -1098,7 +1098,22 @@ void PrepareData() {
     if (!a.python || !fs::is_regular_file(script, ec)) return;
     const std::wstring cmd = Quote(a.python->exe) + L" " + a.python->args + L"-X utf8 " + Quote(WidePath(script)) +
                              L" prepare --app " + Quote(WidePath(a.root)) + L" --data " + Quote(WidePath(a.data));
-    const Captured r = RunCaptured(a.python->exe, cmd, a.root, 120000);
+    Captured r = RunCaptured(a.python->exe, cmd, a.root, 120000);
+    // 3 (data_folder.py BUSY): something holds a file of the player's, still at the top. Opening now would start with
+    // new settings and a new save in data\, so it waits for the player (the settings are not read yet: both languages).
+    while (r.started && r.code == 3) {
+        const std::wstring text =
+            L"No se pudieron mover tus archivos a la carpeta nueva porque otro programa los está usando:\n" +
+            Widen(PortUpdate::LastLine(r.output)) +
+            L"\n\nNo se ha perdido nada. Cierra el juego y los programas que usen esta carpeta (OneDrive, el Explorador, "
+            L"el antivirus) y pulsa Reintentar.\n\n"
+            L"Your files could not be moved to the new folder because another program is using them. Nothing was lost. "
+            L"Close the game and the programs using this folder and press Retry.";
+        if (MessageBoxW(nullptr, text.c_str(), kLauncherName, MB_RETRYCANCEL | MB_ICONWARNING | MB_SETFOREGROUND) !=
+            IDRETRY)
+            ExitProcess(0);
+        r = RunCaptured(a.python->exe, cmd, a.root, 120000);
+    }
     if (!r.output.empty()) AddLog(r.output);
     if (!r.started || r.code != 0) AddLog("Data folder: could not prepare data\\ (see above).");
 }

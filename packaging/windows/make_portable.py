@@ -377,6 +377,10 @@ def main():
     (folder / 'licenses' / 'THIRD-PARTY.txt').write_bytes(
         third_party(dlls, python, bool(dlss_files)).encode('utf-8'))
 
+    # The program's own files: the next version deletes from app\\ the ones it no longer has (scripts/data_folder.py).
+    listed = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
+    (folder / 'files.txt').write_text('\n'.join(sorted({*listed, 'files.txt'})) + '\n', encoding='utf-8', newline='\n')
+
     archive = a.dist / f'{NAME}-windows.zip'
     archive.unlink(missing_ok=True)
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:

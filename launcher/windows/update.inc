@@ -90,10 +90,13 @@ void StartUpdateInstall() {
     if (g_update.worker.joinable()) g_update.worker.join();
     g_update.progress.cancel = false;
     g_update.stage = UpdateState::Downloading;
-    const fs::path root = TopFolder(a.root);   // the package holds the launcher and app\ (1.0.0)
-    const fs::path dir = UpdateDir();
+    // In the extended form: the package's deepest file has 123 characters, and with the update's own folder a port in
+    // a folder of more than 120 (OneDrive's Desktop, a ZIP's folder inside another) could not be updated.
+    const fs::path root = PortUpdate::LongPath(TopFolder(a.root));   // the package holds the launcher and app\ (1.0.0)
+    const fs::path work = UpdateDir();   // where Python runs: a working folder cannot be in that form
+    const fs::path dir = PortUpdate::LongPath(work);
     const Python python = *a.python;
-    g_update.worker = std::thread([release, root, dir, python] {
+    g_update.worker = std::thread([release, root, work, dir, python] {
         const fs::path zip = dir / Widen(release.asset_name);
         const fs::path staging = dir / L"staging";
         std::error_code ec;
@@ -108,7 +111,7 @@ void StartUpdateInstall() {
         const std::wstring cmd = Quote(python.exe) + L" " + python.args + L"-I -X utf8 -c " +
                                  Quote(L"import sys,zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])") +
                                  L" " + Quote(zip.wstring()) + L" " + Quote(staging.wstring());
-        const Captured r = RunCaptured(python.exe, cmd, dir, 600000);
+        const Captured r = RunCaptured(python.exe, cmd, work, 600000);
         const fs::path package = staging / PortUpdate::kPackageFolder;
         // 1.0.0's package: the program in app\ (its bin\ at the top only holds stand-ins for 0.9.9's updater)
         const fs::path bin = fs::is_regular_file(package / L"app" / L"run.py", ec) ? package / L"app" / L"bin"
@@ -118,7 +121,7 @@ void StartUpdateInstall() {
             !PortUpdate::ParseVersion(unpacked_version).valid) {
             fs::remove_all(staging, ec);
             UpdateFail(std::string(T("No se pudo descomprimir la actualización. ", "Could not unpack the update. ")) +
-                       Trim(r.output).substr(0, 300));
+                       PortUpdate::LastLine(r.output).substr(0, 400));   // a traceback's last line says why
             return;
         }
         if (g_app.game_running) {
@@ -157,7 +160,8 @@ void PollUpdate() {
 /// At start: the previous update's leftovers (the old launcher in rollback\ may still be running
 /// for a moment, so this retries in the background).
 void CleanupUpdate() {
-    for (const fs::path& dir : {UpdateDir(), TopFolder(g_app.root) / L"update"}) {  // and 0.9.9's, at the top
+    for (const fs::path& dir : {PortUpdate::LongPath(UpdateDir()),
+                                PortUpdate::LongPath(TopFolder(g_app.root) / L"update")}) {  // and 0.9.9's, at the top
         std::error_code ec;
         if (!fs::is_directory(dir, ec)) continue;
         std::thread([dir] {

@@ -385,6 +385,26 @@ std::vector<fs::path> PackageFiles(const fs::path& package) {
     return files;
 }
 
+fs::path LongPath(const fs::path& path) {
+    const std::wstring given = path.wstring();
+    if (given.rfind(L"\\\\?\\", 0) == 0) return path;
+    const DWORD need = GetFullPathNameW(given.c_str(), 0, nullptr, nullptr);
+    if (!need) return path;
+    std::wstring full(need, L'\0');
+    const DWORD got = GetFullPathNameW(given.c_str(), need, full.data(), nullptr);
+    if (!got || got >= need) return path;
+    full.resize(got);
+    if (full.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + full.substr(2));
+    return fs::path(L"\\\\?\\" + full);
+}
+
+std::string LastLine(const std::string& output) {
+    const size_t end = output.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos) return {};
+    const size_t before = output.find_last_of("\r\n", end);
+    return output.substr(before == std::string::npos ? 0 : before + 1, end - (before == std::string::npos ? 0 : before + 1) + 1);
+}
+
 std::string Install(const fs::path& package, const fs::path& port, const fs::path& rollback) {
     const std::vector<fs::path> files = PackageFiles(package);
     if (files.empty()) return "the package has no files";

@@ -141,6 +141,37 @@ static void InstallRoundTrip() {
     fs::remove_all(base);
 }
 
+static void LongFolders() {
+    CHECK(LastLine("Traceback (most recent call last):\r\n  File \"<string>\"\r\nOSError: [Errno 28] No space left\r\n\r\n") ==
+          "OSError: [Errno 28] No space left");
+    CHECK(LastLine("one line") == "one line");
+    CHECK(LastLine("\n \n").empty());
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    CHECK(LongPath(L"C:/a/b").wstring() == L"\\\\?\\C:\\a\\b");
+    CHECK(LongPath(LongPath(L"C:/a/b")) == LongPath(L"C:/a/b"));
+    CHECK(LongPath(L"\\\\server\\share\\x").wstring() == L"\\\\?\\UNC\\server\\share\\x");
+    // A port whose folder leaves the package's deepest files past 260 characters, installed and cleaned.
+    const fs::path base = LongPath(fs::path(tmp) / L"port-update-long");
+    fs::remove_all(base);
+    const fs::path port = base / std::wstring(100, L'x') / std::wstring(80, L'y'), dir = port / L"data" / L"update";
+    // This form takes no "/", as the names the package is read with.
+    const fs::path deep = fs::path(L"scripts/widescreen_data/ultrawide-21x9/payloads/2560/"
+                                   L"juicedomain_startscreen.pak/520.delta.json").make_preferred();
+    Write(dir / L"staging" / L"package" / deep, "new");
+    Write(port / deep, "old");
+    CHECK((port / deep).wstring().size() > 260);
+    CHECK(PackageFiles(dir / L"staging" / L"package").size() == 1);
+    CHECK(Install(dir / L"staging" / L"package", port, dir / L"rollback").empty());
+    CHECK(Read(port / deep) == "new");
+    CHECK(Read(dir / L"rollback" / deep) == "old");
+    std::error_code ec;
+    fs::remove_all(dir / L"staging", ec);
+    CHECK(!ec && !fs::exists(dir / L"staging"));
+    fs::remove_all(base, ec);
+    CHECK(!ec && !fs::exists(base));
+}
+
 // --live [download]: asks GitHub for the latest release (and downloads its ZIP into %TEMP%).
 static int Live(bool download) {
     std::string error;
@@ -177,6 +208,7 @@ int main(int argc, char** argv) {
     Releases();
     Protected();
     InstallRoundTrip();
+    LongFolders();
     if (failures) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

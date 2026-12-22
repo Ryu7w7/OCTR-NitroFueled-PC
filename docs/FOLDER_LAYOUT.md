@@ -13,7 +13,8 @@ Linux already keeps the two apart: the AppImage is the program and `~/.local/sha
 ## app\ (the program)
 
 `run.py`, `bin\` (sacredfire.exe and its DLLs), `python\`, `scripts\`, `tools\`, `lang\`, `art\`, `gpu\`, `third_party\`,
-`shaders\`, `eos\`, `licenses\`, `patches\` (the patches the port ships) and `bbport.default.ini`.
+`shaders\`, `eos\`, `licenses\`, `patches\` (the patches the port ships), `bbport.default.ini` and `files.txt` (the list of
+these files: the ones a new version no longer has are deleted at its first start).
 
 Nothing is written here while playing, apart from Python's bytecode cache. A player who adds FSR 4's model files puts
 them in `app\fsr4_shaders\`.
