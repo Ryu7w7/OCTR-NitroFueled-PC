@@ -49,9 +49,10 @@ def settings(port, renderer, extra):
 
 def run_once(port, game, replay, renderer, out, index, extra_ini, extra_env, timeout, seconds=0, data=None):
     data = data or out / f'data-{renderer}'
-    replays = data / 'user' / 'savedata' / '1' / 'CUSA13795' / 'RaceReplay'
-    replays.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(replay, replays / replay.name)
+    for title in ('CUSA13795', 'CUSA14876'):  # the American and the European game
+        replays = data / 'user' / 'savedata' / '1' / title / 'RaceReplay'
+        replays.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(replay, replays / replay.name)
     for old in data.glob('last_run*.log'):  # another run's marks
         old.unlink()
     (data / 'bbport.ini').write_text(settings(port, renderer, extra_ini), encoding='utf-8')
