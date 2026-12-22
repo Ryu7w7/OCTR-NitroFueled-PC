@@ -100,6 +100,34 @@ enum { RS_PRESENT = 1, RS_FINISHED = 2, RS_ON_GROUND = 4, RS_BOOSTING = 8, RS_DR
 #define RS_LAUNCH_MASK (3u << RS_LAUNCH_SHIFT)
 /* flags bit 14: the item button with nothing stored (a bubble up: it throws it) */
 #define RS_PRESSED (1u << 14)
+/* flags bit 15: the racer's finished laps as the game timed them, one bit a frame. For each lap a 1, then the 24 bits
+ * (highest first) of the race time at its end, in 1/8192 s: a frame only knows it to 1/60 s. 0 in older files. */
+#define RS_LAP_TIME (1u << 15)
+#define RR_LAP_BITS 24
+/* the reader of those bits; 1 when one more time is complete (*ticks) */
+struct rr_lap_reader { uint32_t value; uint8_t left; };
+static inline int rr_lap_read(struct rr_lap_reader *r, uint16_t flags, uint32_t *ticks) {
+    const uint32_t bit = !!(flags & RS_LAP_TIME);
+    if (!r->left) {
+        if (bit) r->left = RR_LAP_BITS, r->value = 0;
+        return 0;
+    }
+    r->value = r->value << 1 | bit;
+    if (--r->left) return 0;
+    *ticks = r->value;
+    return 1;
+}
+/* the writer: `laps` times are known (ends[]); the bit of this frame */
+struct rr_lap_writer { uint32_t word; uint8_t left, sent; };
+static inline uint16_t rr_lap_write(struct rr_lap_writer *w, const int32_t *ends, int laps) {
+    if (!w->left && w->sent < laps && w->sent < 16) {
+        const int32_t end = ends[w->sent++];
+        w->word = 1u << RR_LAP_BITS | (end > 0 && end < 1 << RR_LAP_BITS ? (uint32_t)end : 0);
+        w->left = RR_LAP_BITS + 1;
+    }
+    if (!w->left) return 0;
+    return w->word >> --w->left & 1 ? RS_LAP_TIME : 0;
+}
 
 struct rr_frame {
     float time;

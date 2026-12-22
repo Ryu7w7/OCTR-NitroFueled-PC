@@ -259,6 +259,34 @@ def gp_end_patches():
     return [(f'gp_end/{end}',None,meta)]
 
 
+# Nitro Fill Up after the Grand Prix, a tab of the Pit Stop: the game offers it when its network config allows it
+# (CNetworkConfig _nitroFillUpEnabled, +0x12) and no Grand Prix is on (0xfe6760). The RyuNET server sends no network
+# config, and without one, or with the game's own (off), the tab never showed. Four places read the flag, each on its
+# own: the menus' scripts (getFillUpEnabled_VSC -> 0xb39950), the tab (CGuiOctanePitstopTabFill's "is it shown?",
+# 0x1105500), the list of tabs, which opens the Pit Stop on it until it was seen (0x9c0630), and the purchase, which
+# otherwise does nothing (0xaa2b20: the event fillup_commit). With the server's date the first three go straight to
+# their Grand Prix check, so during the season the page stays off, and the purchase is always sent.
+FILL_UP_SITES=(    # address in the image, new bytes, signature, where in it
+    ('0x00f39968','eb10','48 85 c0 74 24 48 8b 80 30 01 00 00 80 78 12 00 74 17 e8','0x0'),
+    ('0x01505506','eb24','80 7f 18 00 74 20 48 8b 05 ?? ?? ?? ?? 48 8b 40 40 48 85 c0 74 13 48 8b 80 30 01 00 00 '
+                         '80 78 12 00 75 09 31 c0 c3','0x6'),
+    ('0x00dc07ee','e911010000','48 8b 05 ?? ?? ?? ?? 48 8b 40 40 48 85 c0 0f 84 42 ff ff ff 48 8b 80 30 01 00 00 '
+                               '80 78 12 00 0f 84 31 ff ff ff e9 ec 00 00 00','0x0'),
+    ('0x00ea2b34','eb19','48 8b 05 ?? ?? ?? ?? 41 89 f6 48 89 fb 48 8b 40 40 48 85 c0 74 12 48 8b 80 30 01 00 00 '
+                         '80 78 12 00 75 05 5b 41 5e 5d c3','0xd'))
+
+
+def fill_up_patches():
+    """The built-in patch element for Nitro Fill Up once the season is over (none without the server's date)."""
+    if not gp_end_patches():
+        return []
+    meta=ET.Element('Metadata',Name='Nitro Fill Up without a network config',AppVer=APP_VERSION,AppElf='eboot.bin')
+    lines=ET.SubElement(meta,'PatchList')
+    for address,value,signature,shift in FILL_UP_SITES:
+        ET.SubElement(lines,'Line',Type='bytes',Address=address,Value=value,Signature=signature,SignatureOffset=shift)
+    return [('gp_end/fill_up',None,meta)]
+
+
 def read_settings(path):
     """bbport.ini as a dict (key=value lines; # comments)."""
     settings={}
@@ -724,7 +752,7 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches()+gp_end_patches(),
+                            +theme_patches(settings)+end_race_patches()+gp_end_patches()+fill_up_patches(),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

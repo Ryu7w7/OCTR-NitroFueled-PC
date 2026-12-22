@@ -177,10 +177,20 @@ if [[ ${1:-} == --test ]]; then
     rm -rf out/ttrun-view && mkdir out/ttrun-view && out/ttrun-view-test out/ttrun-view
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_chat.c -o out/chat-test
     out/chat-test
+    "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Isrc tests/test_room_player_points.c -o out/room-player-points-test
+    out/room-player-points-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_save_items.c src/runtime_save_inventory.c -o out/save-items-test
+    out/save-items-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_lap_times.c -o out/lap-times-test
+    out/lap-times-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_name_colors.c -o out/name-colors-test
     out/name-colors-test
     "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread -Isrc tests/test_private_peer.c src/runtime_net_bridge.c src/runtime_net_eos.c -o out/private-peer-test
     out/private-peer-test
+    "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_floor_items.c -lm -o out/floor-items-test
+    out/floor-items-test
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_look_guard.c src/runtime_look_guard.c -o out/look-guard-test
+    out/look-guard-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_ranked.c -o out/ranked-test
     out/ranked-test
     "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread -Isrc tests/test_catchup_lan.c src/runtime_net_ping.c src/runtime_net_tunnel.c src/runtime_ai_catchup.c src/runtime_net_bridge.c src/runtime_net_eos.c -lm -o out/catchup-lan-test

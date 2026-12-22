@@ -76,9 +76,18 @@ int runtime_hero_guard_start(unsigned char *image, size_t size) {
      * RIP-relative operand), then mov r12,[rip+...] */
     static const unsigned char prologue[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
                                              0x48,0x81,0xec,0xd0,0x00,0x00,0x00,0x4c,0x8b,0x25};
-    static const unsigned char getter[] = {0x55,0x48,0x89,0xe5};
-    if (size < 0xc08300 || memcmp(image + 0xc08280, prologue, sizeof prologue) ||
-        memcmp(image + 0x9b9ec0, getter, sizeof getter)) {
+    /* call systemData; mov rax,[rax+0x10] (at 0xc082a6). Until 22/12 this looked for the usual prologue at
+     * 0x9b9ec0, which starts with mov rax,[rip+...]: the guard never went in on any game. The getter's address
+     * comes from the call itself. */
+    static const unsigned char table[] = {0x48,0x8b,0x40,0x10};
+    int32_t to = 0;
+    size_t getter = 0;
+    if (size >= 0xc08300) {
+        memcpy(&to, image + 0xc082a7, sizeof to);
+        getter = (size_t)(0xc082ab + (int64_t)to);
+    }
+    if (size < 0xc08300 || memcmp(image + 0xc08280, prologue, sizeof prologue) || image[0xc082a6] != 0xe8 ||
+        memcmp(image + 0xc082ab, table, sizeof table) || getter >= size) {
         puts("Hero guard: not this game's code; left out");
         return 1; /* not fatal */
     }
@@ -92,11 +101,12 @@ int runtime_hero_guard_start(unsigned char *image, size_t size) {
     memcpy(stub, image + 0xc08280, 18);
     jump(stub + 18, image + 0xc08280 + 18);
     native_hero_name = (HeroName)stub;
-    system_data = (SystemData)(image + 0x9b9ec0);
+    system_data = (SystemData)(image + getter);
     jump(image + 0xc08280, (void *)hero_name);
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif
+    puts("Hero guard: on");
     return 1;
 }
 

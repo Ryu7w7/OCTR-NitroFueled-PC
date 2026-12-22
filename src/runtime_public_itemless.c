@@ -202,7 +202,7 @@ static uint64_t promoted_room, promoted_guard_until;
 /* Only set by a confirmed Ranked vote recovery document. Cleared by the
  * release roster, a new room or a real exit. Access under mode_lock. */
 static uint64_t vote_recovery_room;
-static uint64_t vote_guard_until;
+static uint64_t vote_guard_until, vote_rows_until;
 static uint64_t vote_back_until, vote_listener_hint, vote_listener_until;
 /* The gameplay socket and the authenticated matchmaking seat are independent.
  * A native close can precede the replacement listener notice by a round trip.
@@ -212,7 +212,7 @@ static uint64_t vote_transport_until, vote_paused_at, vote_paused_host;
 static int vote_restore_screen;
 static uint64_t vote_restore_after;
 static int vote_locked_pick; /* 1..3, zero until native selection is final */
-static int vote_recovered, vote_raced;
+static int vote_recovered, vote_raced, vote_grid_committed;
 static int64_t vote_elapsed=-1;
 static uint64_t vote_epoch;
 /* Slot is a UI hint. A late entrant may have drawn a different third
@@ -226,7 +226,8 @@ static void forget_ballot_locked(void) {
     vote_listener_hint=vote_listener_until=vote_back_until=0;
     vote_transport_until=vote_paused_at=vote_paused_host=vote_restore_after=0;
     vote_restore_screen=0;
-    vote_locked_pick=vote_recovered=vote_raced=0;
+    vote_rows_until=0;
+    vote_locked_pick=vote_recovered=vote_raced=vote_grid_committed=0;
     vote_elapsed=-1;
     vote_result=vote_observed=(struct VoteResult){0};
     vote_observed_pick=0;
@@ -1218,7 +1219,9 @@ int runtime_matchmaking_view(int *elapsed, int *timeout, int *range, int *ranked
     *range=search_policy_at && now-search_policy_at<5000 ? search_range : 0;
     *ranked=search_is_ranked;
     if (!*ranked) *timeout=*range=0;
-    if (matchmaking_room && public_search_since) {
+    /* The casual search stopwatch can outlive the old peer. An admitted
+     * Ranked room owns both timer panels, even with no native owner. */
+    if (matchmaking_room && public_search_since && !same_ballot_locked(vote_seed)) {
         active=1;
         *elapsed=(int)((now >= public_search_since ? now-public_search_since : 0)/1000);
         *timeout=*range=*ranked=0;
@@ -1353,7 +1356,7 @@ static int ranked_clock_synced;
 static uint64_t grid_sample_seed;
 /* The display clock can coast through HTTP delays. Starting a race cannot.
  * Read the last measured server time, not the extrapolation used for UI. */
-int runtime_public_grid_ready(uint64_t seed,int humans,int minimum) {
+static int ranked_grid_gate(uint64_t seed,int humans,int minimum,int commit) {
     pthread_mutex_lock(&mode_lock);
     pthread_mutex_lock(&ranked_clock_lock);
     const uint64_t now=check_clock();
@@ -1363,9 +1366,18 @@ int runtime_public_grid_ready(uint64_t seed,int humans,int minimum) {
         minimum>0 && humans>=minimum && humans<=8 && ranked_clock_players==humans &&
         !outstanding_transfer_locked(vote_room,now) &&
         !room_left_reported && !queue_abort_pending && !local_race_quitting;
+    /* Native loading sends the same GUI close as a failed peer. Record
+     * permission on this ballot before the synchronous native callback. */
+    if (ok && commit) vote_grid_committed=1;
     pthread_mutex_unlock(&ranked_clock_lock);
     pthread_mutex_unlock(&mode_lock);
     return ok;
+}
+int runtime_public_grid_ready(uint64_t seed,int humans,int minimum) {
+    return ranked_grid_gate(seed,humans,minimum,0);
+}
+int runtime_public_grid_commit(uint64_t seed,int humans,int minimum) {
+    return ranked_grid_gate(seed,humans,minimum,1);
 }
 
 /* During transfer the local player list can still contain the old host,
@@ -2251,15 +2263,19 @@ static int handoff_mask_entities(void ***entities,uint16_t **ids) {
 
 /* The expiry poll already walks live slots on the game thread. Only the
  * handoff callbacks need the extra memory probes for replication targets. */
-static unsigned char *handoff_world_mask(unsigned char *entity,int from_record) {
-    if (!handoff_component || !entity || !handoff_mask_meta || !*handoff_mask_meta ||
-        (from_record && !runtime_host_readable(entity,0x3c)) || (entity[0x3b]&1)) return NULL;
+static int handoff_component_list(unsigned char *entity,int from_record) {
+    if (!entity || (from_record && !runtime_host_readable(entity,0x3c))) return 0;
     void *list=ptr(entity,0x18);
-    if ((uintptr_t)list<0x10000 || (from_record && !runtime_host_readable(list,0x28))) return NULL;
+    if ((uintptr_t)list<0x10000 || (from_record && !runtime_host_readable(list,0x28))) return 0;
     unsigned count=*(unsigned *)((char *)list+12);
     void **items=ptr(list,0x20);
-    if (!count || count>1024 || (uintptr_t)items<0x10000 ||
-        (from_record && !runtime_host_readable(items,count*sizeof *items))) return NULL;
+    return count && count<=1024 && (uintptr_t)items>=0x10000 &&
+        (!from_record || runtime_host_readable(items,count*sizeof *items));
+}
+
+static unsigned char *handoff_world_mask(unsigned char *entity,int from_record) {
+    if (!handoff_component || !handoff_mask_meta || !*handoff_mask_meta ||
+        !handoff_component_list(entity,from_record) || (entity[0x3b]&1)) return NULL;
     unsigned char *mask=handoff_component(entity,*handoff_mask_meta,0);
     if (!mask || ptr(mask,0x18)!=entity || *(int *)(mask+0x34)!=4 ||
         ptr(mask,0x50) || ptr(mask,0x58) || ptr(mask,0x60)) return NULL;
@@ -2372,6 +2388,221 @@ static void poll_handoff_masks(uint64_t room,uint64_t now) {
     if (!kept && now>mask_watch.scan_until) mask_watch.room=0;
 }
 
+/* 1.21 track movement. The movement message (0xe80810) uses only its second
+ * argument, the component. It reads the game's simulation delta, applies
+ * time modifiers, advances active controllers and updates the native body.
+ * Never integrate a separate position or restart a controller on migration.
+ *
+ * The low 12 ID bits index the game's 4096 CEntity slots (0xc04525).
+ * Publish native delivery across dispatcher threads. Only the game thread
+ * may make up a missing update, and only for a previously observed mover. */
+typedef void (ABI *MotionUpdate)(void *,void *);
+static MotionUpdate motion_update_original;
+static void **motion_clock, **motion_meta, **motion_item_meta, **motion_kart_meta;
+static void *motion_types[3]; /* first vtable entry of spline, rotation, bob */
+enum { MOTION_SLOTS=4096 };
+struct MotionStamp {
+    uintptr_t component;
+    uint64_t generation;
+    uint32_t id;
+    uint64_t update; /* low word: simulation frame. High word: source. */
+};
+static const uint64_t motion_local=UINT64_C(1)<<32;
+static const uint64_t motion_resumed=UINT64_C(2)<<32;
+static struct MotionStamp motion_stamp[MOTION_SLOTS];
+struct MotionSlot {
+    uintptr_t entity, component;
+    uint32_t id;
+    uint16_t slot, key;
+};
+static struct {
+    uint64_t room, generation;
+    void *race;
+    int count, reported;
+    uint32_t polled;
+    struct MotionSlot slots[MOTION_SLOTS];
+} motion_watch;
+
+static struct MotionStamp *motion_history(uint32_t id) {
+    return &motion_stamp[id & (MOTION_SLOTS-1)];
+}
+
+static void ABI motion_update(void *message,void *component) {
+    unsigned char *clock=motion_clock ? *motion_clock : NULL;
+    unsigned char *entity=component ? ptr(component,0x18) : NULL;
+    if (clock && entity && __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)) {
+        uint32_t frame=*(uint32_t *)(clock+0x10);
+        const uint32_t id=*(uint32_t *)(entity+0x88);
+        const uint64_t generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
+        struct MotionStamp *s=motion_history(id);
+        uintptr_t last=__atomic_load_n(&s->component,__ATOMIC_ACQUIRE);
+        if (last!=(uintptr_t)component || __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)!=id ||
+            __atomic_load_n(&s->generation,__ATOMIC_ACQUIRE)!=generation) {
+            __atomic_store_n(&s->update,frame,__ATOMIC_RELEASE);
+            __atomic_store_n(&s->id,id,__ATOMIC_RELEASE);
+            __atomic_store_n(&s->generation,generation,__ATOMIC_RELEASE);
+            __atomic_store_n(&s->component,(uintptr_t)component,__ATOMIC_RELEASE);
+        } else {
+            uint64_t prev=__atomic_load_n(&s->update,__ATOMIC_ACQUIRE);
+            for (;;) {
+                /* If the fallback won this frame, yield to normal dispatch
+                 * next frame. Never suppress ordinary native-only messages. */
+                if (prev==(motion_resumed|frame)) return;
+                int recovered=prev==(motion_local|frame);
+                uint64_t next=recovered ? motion_resumed|frame : frame;
+                if (__atomic_compare_exchange_n(&s->update,&prev,next,0,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
+                    if (recovered) return;
+                    break;
+                }
+            }
+        }
+    }
+    motion_update_original(message,component);
+}
+
+/* Check live controllers, including ones attached by the track's script.
+ * A trigger, a physics body or a replicated animation alone is not motion.
+ * The controller list belongs to this component, not the shared asset. */
+static int motion_controllers(unsigned char *component,int from_record) {
+    void *list=ptr(component,0x28);
+    if ((uintptr_t)list<0x10000 || (from_record && !runtime_host_readable(list,0x28))) return 0;
+    int count=*(int *)((char *)list+12);
+    void **items=ptr(list,0x20);
+    /* Scripted movers can be between cycles when a peer drops. Preserve
+     * their lifetime but let the script supply the next controller. */
+    if (!count) return from_record;
+    if (count<0 || count>64 || (uintptr_t)items<0x10000 ||
+        (from_record && !runtime_host_readable(items,count*sizeof *items))) return 0;
+    int running=0;
+    for (int i=0;i<count;++i) {
+        unsigned char *controller=items[i];
+        if ((uintptr_t)controller<0x10000 || (from_record && !runtime_host_readable(controller,0x1c))) return 0;
+        void *vt=ptr(controller,0);
+        if ((uintptr_t)vt<0x10000 || (from_record && !runtime_host_readable(vt,8))) return 0;
+        void *type=ptr(vt,0);
+        if (!type || (type!=motion_types[0] && type!=motion_types[1] && type!=motion_types[2])) return 0;
+        /* State 2 still needs the normal completion callback at 0xe80df0. */
+        int state=*(int *)(controller+0x18);
+        if (state==0 || state==2) running=1;
+    }
+    return from_record || running;
+}
+
+static unsigned char *motion_component(unsigned char *entity,int from_record) {
+    if (!motion_meta || !*motion_meta || !handoff_component || !handoff_component_list(entity,from_record)) return NULL;
+    unsigned char *c=handoff_component(entity,*motion_meta,0);
+    if ((uintptr_t)c<0x10000 || (from_record && !runtime_host_readable(c,0x30)) ||
+        ptr(c,0x18)!=entity || (c[0x20]&0x18)) return NULL;
+    if (!motion_item_meta || !*motion_item_meta || !motion_kart_meta || !*motion_kart_meta ||
+        handoff_component(entity,*motion_item_meta,0) || handoff_component(entity,*motion_kart_meta,0)) return NULL;
+    return c;
+}
+
+/* Records include arbitrary objects. Resolve only active entity slots
+ * before calling the component getter. */
+static int motion_record(void *target) {
+    if (!motion_meta || !target) return 0;
+    void **entities;
+    uint16_t *ids;
+    const int n=handoff_mask_entities(&entities,&ids);
+    for (int i=0;i<n;++i) {
+        if (!(ids[i]&0x8000) || entities[i]!=target) continue;
+        unsigned char *component=motion_component(target,1);
+        return component && motion_controllers(component,1);
+    }
+    return 0;
+}
+
+/* Honor script disable, removal, entity disable and intentional controller
+ * pauses. Never balance the game's counted disable stack by hand. */
+static int motion_active(unsigned char *entity,unsigned char *component) {
+    return (entity[0x39]&1) && (component[0x20]&0x59)==0x41 &&
+        !(*(uint32_t *)(component+0x20)&0x7f80) && motion_controllers(component,0);
+}
+
+static void watch_track_motion(uint64_t room,void *race) {
+    unsigned char *clock=motion_clock ? *motion_clock : NULL;
+    if (!clock || !motion_update_original || !room || !race) return;
+    const uint32_t frame=*(uint32_t *)(clock+0x10);
+    void **entities;
+    uint16_t *ids;
+    const int n=handoff_mask_entities(&entities,&ids);
+    motion_watch.count=0;
+    motion_watch.reported=0;
+    motion_watch.room=room;
+    motion_watch.race=race;
+    motion_watch.generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
+    motion_watch.polled=frame-1;
+    for (int i=0;i<n;++i) {
+        unsigned char *entity=entities[i];
+        if (!(ids[i]&0x8000) || !entity) continue;
+        unsigned char *component=motion_component(entity,0);
+        if (!component) continue;
+        const uint32_t id=*(uint32_t *)(entity+0x88);
+        struct MotionStamp *s=motion_history(id);
+        unsigned char *driver=NULL;
+        /* A timeout can be reported many frames after delivery stops.
+         * Match the live identity and session instead of a frame cutoff. */
+        if (__atomic_load_n(&s->component,__ATOMIC_ACQUIRE)!=(uintptr_t)component ||
+            __atomic_load_n(&s->generation,__ATOMIC_ACQUIRE)!=motion_watch.generation ||
+            __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)!=id ||
+            !motion_active(entity,component) || racer_of_entity(entity,&driver)) continue;
+        motion_watch.slots[motion_watch.count++]=(struct MotionSlot){
+            (uintptr_t)entity,(uintptr_t)component,id,(uint16_t)i,ids[i]};
+    }
+    fprintf(stderr,"Matchmaking track motion: watching %d active movers at host loss\n",motion_watch.count);
+}
+
+static void poll_track_motion(uint64_t room) {
+    if (!motion_watch.count) return;
+    void *net=network_manager ? *network_manager : NULL;
+    unsigned char *clock=motion_clock ? *motion_clock : NULL;
+    if (!room || room!=motion_watch.room || !clock || !net || ptr(net,0x78)!=motion_watch.race ||
+        motion_watch.generation!=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE) ||
+        room!=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) || handoff_given_up ||
+        !(runtime_replay_race_active() || runtime_online_mode_race_running())) {
+        motion_watch.count=0;
+        return;
+    }
+    const uint32_t frame=*(uint32_t *)(clock+0x10);
+    const float dt=*(float *)(clock+0x24);
+    if (frame==motion_watch.polled || clock[0x28] || !(dt>0 && dt<=0.25f)) return;
+    motion_watch.polled=frame;
+    void **entities;
+    uint16_t *ids;
+    int n=handoff_mask_entities(&entities,&ids);
+    for (int i=0;i<motion_watch.count;) {
+        struct MotionSlot *slot=&motion_watch.slots[i];
+        int index=slot->slot;
+        struct MotionStamp *s=motion_history(slot->id);
+        /* Always reacquire. Even a completion callback can remove another mover. */
+        if (index>=n || ids[index]!=slot->key || (uintptr_t)entities[index]!=slot->entity ||
+            __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)!=slot->id ||
+            __atomic_load_n(&s->component,__ATOMIC_ACQUIRE)!=slot->component) goto retired;
+        uint64_t last=__atomic_load_n(&s->update,__ATOMIC_ACQUIRE);
+        uint32_t age=frame-(uint32_t)last;
+        if (!age || (!(last&motion_local) && age==1)) { ++i; continue; }
+        unsigned char *entity=entities[index];
+        if (*(uint32_t *)(entity+0x88)!=slot->id) goto retired;
+        unsigned char *component=motion_component(entity,0);
+        if ((uintptr_t)component!=slot->component) goto retired;
+        if (!motion_active(entity,component)) { ++i; continue; }
+        if (!__atomic_compare_exchange_n(&s->update,&last,motion_local|frame,0,
+                                         __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) { ++i; continue; }
+        if (!motion_watch.reported) {
+            motion_watch.reported=1;
+            fprintf(stderr,"Matchmaking track motion: local updates started after missed dispatch (first slot %d)\n",index);
+        }
+        motion_update_original(NULL,component);
+        n=handoff_mask_entities(&entities,&ids);
+        ++i;
+        continue;
+retired:
+        *slot=motion_watch.slots[--motion_watch.count];
+    }
+}
+
 static uint64_t ABI handoff_take_ownership(void *objects, void *entity) {
     const int role=handoff_bind_role;
     if (!role || !entity) return take_ownership_original(objects,entity);
@@ -2379,6 +2610,13 @@ static uint64_t ABI handoff_take_ownership(void *objects, void *entity) {
     unsigned char *racer=racer_of_entity(entity,&player);
     unsigned char *mask=racer ? NULL : handoff_replica_mask(entity);
     if (mask && mask_driver(mask)) return 0;
+    if (!racer && !mask && motion_record(entity)) {
+        /* The drop has cleared the old owner. A return of 1 queues native
+         * removal. Keep the scene instance on both roles. Only the successor
+         * runs the normal authority callback for transferable actors. */
+        if (role==1) take_ownership_original(objects,entity);
+        return 0;
+    }
     int keep=0;
     uint64_t pid=0;
     if (racer) {
@@ -2551,6 +2789,19 @@ static void diag_sync_record(void *peer, void *record, const char *what) {
             player ? diag_name_of(pid) : "(AI)",record,owner,entity ? (((unsigned char *)entity)[0x3b]&1) : -1,what);
 }
 static void handoff_queue_record_inner(void *peer, void *record, int sender) {
+    if (motion_meta && sync_manager && sync_guest_level && peer && record) {
+        void *object=ptr(record,0x10);
+        void *target=object ? resolve_private_target((void **)((char *)object+0x18)) : NULL;
+        unsigned char *driver=NULL;
+        if (target && !racer_of_entity(target,&driver) && motion_record(target)) {
+            /* Full sync gives the sender authority. A surviving guest must
+             * never send its old obstacle phase upstream during rebind.
+             * Keep normal corrections from the successor where supported. */
+            if (!ptr(record,0x48)) memcpy((char *)record+0x48,&peer,sizeof peer);
+            ++sync_held_other;
+            return;
+        }
+    }
     if (sync_manager && sync_host_level && record) {   /* the new host's sync to a guest */
         void *owner=ptr(record,0x48);
         void *object=ptr(record,0x10);
@@ -2838,7 +3089,10 @@ static void ABI race_connection_switch(void *race, void *connection) {
         if (keep) {
             fprintf(stderr,"Matchmaking: holding race connection during host loss\n");
             watch_handoff_masks(room,race,check_clock());
-            if (handoff_held_race!=race) handoff_held_since=check_clock();
+            if (handoff_held_race!=race) {
+                handoff_held_since=check_clock();
+                watch_track_motion(room,race);
+            }
             handoff_held_race=race;
             handoff_racers("host lost",0);
             handoff_watch_begin(check_clock(),20000);
@@ -3326,6 +3580,7 @@ void runtime_public_itemless_poll_race_host(void) {
     restore_host_racers(room,now);
     if (have_guest_proof) restore_guest_racers(room,now);
     poll_handoff_masks(room,now);
+    poll_track_motion(room);
     if (have_laps) dispatch_laps(check_clock());
     handoff_watch(now);
     handoff_diag(now);
@@ -3411,6 +3666,16 @@ static int seated_ballot_locked(uint64_t room,uint64_t now) {
         !vote_raced && !queue_return_pending && !party_return_received &&
         party_return_check!=2 && room_alive_gone!=room && now>=vote_back_until;
 }
+
+/* Native selection may be final before the server has echoed the winning
+ * slot. This is a hold condition only, never authority to change the map. */
+int runtime_public_countdown_locked(uint64_t seed) {
+    pthread_mutex_lock(&mode_lock);
+    const int locked=seed && seed==vote_seed && vote_locked_pick &&
+        seated_ballot_locked(matchmaking_room,check_clock());
+    pthread_mutex_unlock(&mode_lock);
+    return locked;
+}
 static int vote_panel_locked(uint64_t room,uint64_t now);
 static int transfer_locked(uint64_t room,uint64_t now) {
     return seated_ballot_locked(room,now) && (vote_panel_locked(room,now) ||
@@ -3434,9 +3699,17 @@ int runtime_public_vote_transport_close(void) {
     if (runtime_replay_race_active() || runtime_online_mode_race_running() ||
         runtime_room_mode_race_frozen()) return 0;
     pthread_mutex_lock(&mode_lock);
-    int keep=transport_close_locked(matchmaking_room,check_clock());
+    int keep=!vote_grid_committed && transport_close_locked(matchmaking_room,check_clock());
     pthread_mutex_unlock(&mode_lock);
     return keep;
+}
+
+/* Both project and direct root dispatch can be first. The native event
+ * order varies between the promoted player and the remaining guests. */
+static int hold_public_root_event(const char *tag,const char *event) {
+    return tag && !strcmp(tag,"OCTR_PUBLIC_LOBBY") && event &&
+        (!strcmp(event,"CGuiEventCloseMatchMakingLobby") || !strcmp(event,"CGuiEventLobbyDisbanded")) &&
+        runtime_public_vote_transport_close();
 }
 
 /* A prompt handshake normally finishes inside the first budget. Slow
@@ -3460,8 +3733,11 @@ static int renew_transfer_locked(uint64_t room,uint64_t host,uint64_t now,
  * cancellation or transition into gameplay always takes priority. */
 static int guest_return_pending_locked(uint64_t id) {
     const uint64_t room=matchmaking_room;
-    if ((!id || id==room) && vote_listener_hint && check_clock()<vote_listener_until &&
-        check_clock()>=vote_back_until && lobby_guest_current_locked(room)) return 1;
+    const uint64_t now=check_clock();
+    if ((!id || id==room) && !vote_grid_committed && now>=vote_back_until &&
+        ((vote_listener_hint && now<vote_listener_until) ||
+         (now<vote_transport_until && seated_ballot_locked(room,now))) &&
+        lobby_guest_current_locked(room)) return 1;
     return (!id || id==room) && guest_recovery_locked(room) &&
         check_clock()>=lobby_guest.back_until && check_clock()>=vote_back_until &&
         (!lobby_guest.bound || lobby_guest.detached);
@@ -3551,8 +3827,12 @@ int runtime_public_vote_keep_screen(void) {
 static int held_members_locked(uint64_t room,uint64_t now,uint64_t *ids,uint64_t *host) {
     if (!seated_ballot_locked(room,now)) return 0;
     const int hinted=vote_listener_hint && now<vote_listener_until && lobby_guest_current_locked(room);
-    if (!hinted && now>=vote_transport_until && !vote_panel_locked(room,now) &&
-        !(guest_recovery_locked(room) && !lobby_guest.bound)) return 0;
+    /* Release can arrive before this client's peer list is repopulated.
+     * Keep the verified display rows through that gap only. */
+    const int settling=room!=vote_recovery_room && now<vote_rows_until;
+    if (vote_grid_committed || (!hinted && now>=vote_transport_until &&
+        !vote_panel_locked(room,now) && !settling &&
+        !(guest_recovery_locked(room) && !lobby_guest.bound))) return 0;
     /* A paused heartbeat can reach us before the replacement's document.
      * Only show the successor if already seated. Keep the real transport
      * untouched until a verified listener arrives. */
@@ -4110,8 +4390,6 @@ static int compatibility_check(const char *target,char *body,size_t size) {
     return result;
 }
 
-static char ranked_target[512]; /* the last Ranked party check target */
-
 static int ranked_party_check(const char *doc) {
     const char *members = runtime_json_field(doc, "members");
     char ids[192], target[512], body[512];
@@ -4128,7 +4406,6 @@ static int ranked_party_check(const char *doc) {
     const char *name = runtime_np_get_online_name();
     if (*members != ']' || !n || !name) return 0;
     snprintf(target, sizeof target, "/ryunet/ranked-party?name=%s&members=%s&mode=%d", name, ids, selected);
-    snprintf(ranked_target, sizeof ranked_target, "%s", target);
     /* No wait here: this runs on the game's thread, inside startSearch. The 50 ms poll loop that
      * used to wait for the answer froze the frame where Play started the search for 1.5 s
      * (log 20/11 13:03: 1522/1623/1521 ms, guest CPU 3-4 ms). ranked_preflight keeps the answer
@@ -4153,9 +4430,9 @@ static void ranked_preflight(void) {
     if (!name || !*name || !party_member_ids(ids, sizeof ids)) return;
     snprintf(target, sizeof target, "/ryunet/ranked-party?name=%s&members=%s&mode=%d",
              name, ids, selected);
+    /* This cache holds one key. Warming the previous search too would
+     * discard this roster's answer every frame after switching parties or modes. */
     (void)compatibility_check(target, body, sizeof body);
-    if (ranked_target[0] && strcmp(ranked_target, target))
-        (void)compatibility_check(ranked_target, body, sizeof body);
 }
 
 /* Check before private Ready/Start can run its VSC side effects.
@@ -4351,6 +4628,14 @@ void runtime_private_party_defer_start(void *self, void (ABI *resume)(void *)) {
     defer_private(self,NULL,resume);
 }
 
+/* Cancel only the automatic search after an abort. A new, approved public
+ * Go to Lobby press must reach start_search even if native never retried. */
+static void dispatch_lobby_event(void *self,void *event,int go_to_lobby) {
+    if (go_to_lobby && !__atomic_load_n(&queue_abort_pending,__ATOMIC_SEQ_CST))
+        __atomic_store_n(&suppress_search_until,0,__ATOMIC_SEQ_CST);
+    native_placeable_event(self,event);
+}
+
 /* Returns 1 after dispatch: callers must not touch the old scene afterward. */
 int runtime_private_party_update(void) {
     const char *feature=runtime_online_mode_in_private() ? private_feature() : NULL;
@@ -4394,7 +4679,7 @@ int runtime_private_party_update(void) {
     const char *previous=dispatch_approved_party;
     dispatch_approved_party=ready.ranked ? previous : ready.party;
     if (ready.resume) ready.resume(target);
-    else native_placeable_event(target,ready.event);
+    else dispatch_lobby_event(target,ready.event,ready.ranked);
     dispatch_approved_party=previous;
     release_handle(&ready.target);
     if (ready.event) native_deferred_event_release(ready.event);
@@ -5395,6 +5680,7 @@ static void ABI placeable_event(void *self, void *event) {
         return;
     }
     char approval[sizeof checked_party] = "";
+    int go_to_lobby=0;
     int private_room = runtime_online_mode_in_private();
     const char *feature = private_room ? private_feature() : NULL;
     int private_gate = private_room && (runtime_speed_mode_enabled() || feature);
@@ -5405,6 +5691,7 @@ static void ABI placeable_event(void *self, void *event) {
     int signal = 0;
     if (self && event) {
         const char *type = meta_name(event);
+        if (hold_public_root_event(tag,type)) return;
         const int gain = type && (!strcmp(type, "igGuiEventProjectGainFocus") ||
                                   !strcmp(type, "igGuiEventPlaceableGainFocus"));
         if (gain && (ranked_button || hall_of_fame_button || queue_button)) runtime_online_mode_selector_left();
@@ -5540,6 +5827,9 @@ static void ABI placeable_event(void *self, void *event) {
                     }
                     if (compatibility != 1) return;
                 }
+                if (confirm && !private_room && name &&
+                    !strcmp(name,"Scripts.Graph.Octane_Lobby_ModeSelect_GoToLobbyButton"))
+                    go_to_lobby=1;
                 if (confirm && private_gate && name && !strcmp(name, "Scripts.Graph.Octane_Lobby_PrivateGame_ButtonReady")) {
                     fprintf(stderr, "ITEMLESS: private ready/start gate reached before native transition\n");
                     int status=early_party_check(feature,1);
@@ -5554,7 +5844,7 @@ static void ABI placeable_event(void *self, void *event) {
     /* All other inputs and genuine room departures keep their native path. */
     const char *previous = dispatch_approved_party;
     if (approval[0]) dispatch_approved_party = approval;
-    native_placeable_event(self, event);
+    dispatch_lobby_event(self,event,go_to_lobby);
     /* The label override touches the shared comp instance through the nav's resolved text
      * reference: safe while the scene is live (focus and input events), but the LoseFocus
      * events also fire while the project is tearing down and the comp may already be gone. */
@@ -5945,6 +6235,8 @@ static int accept_entry(void *owner, uint64_t room, const char *confirmation_doc
             if (lobby_guest.until<protect) lobby_guest.until=protect;
         }
         if (vote_recovery_room) {
+            vote_grid_committed=0;
+            vote_rows_until=0;
             vote_transport_until=0;
             vote_listener_hint=vote_listener_until=0;
             if (room!=previous_recovery || entry==2 ||
@@ -5960,6 +6252,9 @@ static int accept_entry(void *owner, uint64_t room, const char *confirmation_doc
             checked_room=0;
             __atomic_store_n(&short_sent_room,0,__ATOMIC_SEQ_CST);
         } else if (room && room==previous_recovery) {
+            /* The release packet and native roster arrive on different
+             * connections. Only carry names for this ballot, never seats. */
+            vote_rows_until=check_clock()+10000;
             /* Ignore a paused reply from before release. A live heartbeat
              * now has to confirm that the minimum is connected again. */
             ++vote_epoch;
@@ -6923,6 +7218,32 @@ static int writable(void *p, size_t n) {
     return !mprotect(start,(unsigned char *)p+n-(unsigned char *)start,PROT_READ|PROT_WRITE|PROT_EXEC);
 #endif
 }
+/* The movement callback has a 20-byte relocatable prefix. Check the
+ * receiver, simulation clock and active-controller dispatch as well as
+ * each metadata reference. EU 1.21 code is 16 bytes earlier here. */
+static int motion_layout(const unsigned char *image,size_t shift) {
+    static const struct { size_t getter, meta; } types[]={
+        {0xe7f740,0x2ac9f88}, {0xeccf60,0x2ad7d38},
+        {0xed0ea0,0x2ad5c88}, {0xec9990,0x2ab14a8},
+        {0xe938d0,0x2ad70d8}, {0xe53d30,0x2ac4580}
+    };
+    for (unsigned i=0;i<sizeof types/sizeof *types;++i) {
+        const unsigned char *get=image+types[i].getter-shift;
+        int32_t rel;
+        memcpy(&rel,get+3,4);
+        if (memcmp(get,"\x48\x8b\x05",3) || get[7]!=0xc3 ||
+            rel!=(int32_t)(types[i].meta-(types[i].getter-shift+7))) return 0;
+    }
+    const unsigned char *tick=image+0xe80810-shift;
+    int32_t rel;
+    memcpy(&rel,tick+0x59,4);
+    return !memcmp(tick,"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x81\xec\x88\0\0\0",20) &&
+        !memcmp(tick+0x1b,"\x49\x89\xf4",3) && !memcmp(tick+0x56,"\x48\x8b\x05",3) &&
+        rel==(int32_t)(0x2ab4100-(0xe8086d-shift)) &&
+        !memcmp(tick+0x4c8,"\x48\x8b\x40\x20\x4e\x8b\x7c\xf0\xf8\x41\x8b\x47\x18\x85\xc0",15) &&
+        !memcmp(tick+0x536,"\xff\x90\xb8\0\0\0",6);
+}
+
 int runtime_public_itemless_start(unsigned char *image, size_t size) {
     const char *hook=getenv("BB_ONLINE_MODE_HOOK");
     if (!hook || !*hook) return 1;
@@ -6956,9 +7277,9 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
     }
     for (int i=0;i<6;++i) if (ptr(image,slots[i])!=image+targets[i]) return 0;
 #ifdef _WIN32
-    unsigned char *stubs=VirtualAlloc(NULL,768,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
+    unsigned char *stubs=VirtualAlloc(NULL,800,MEM_RESERVE|MEM_COMMIT,PAGE_EXECUTE_READWRITE);
 #else
-    unsigned char *stubs=mmap(NULL,768,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    unsigned char *stubs=mmap(NULL,800,PROT_READ|PROT_WRITE|PROT_EXEC,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     if (stubs==MAP_FAILED) stubs=NULL;
 #endif
     if (!stubs) return 0;
@@ -7190,6 +7511,23 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
             queue_record_original=(void (ABI *)(void *,void *,int))(stubs+704);
             jump(image+0x432c40,handoff_queue_record);
             jump(image+0x432710,handoff_add_peer);
+            unsigned char *tick=image+0xe80810-shift;
+            if (native_dynamic_cast && motion_layout(image,shift) && writable(tick,20)) {
+                memcpy(stubs+736,tick,20);
+                jump(stubs+756,tick+20);
+                motion_update_original=(MotionUpdate)(stubs+736);
+                motion_clock=(void **)(image+0x2ab4100);
+                motion_meta=(void **)(image+0x2ac9f88);
+                motion_item_meta=(void **)(image+0x2ad70d8);
+                motion_kart_meta=(void **)(image+0x2ac4580);
+                motion_types[0]=image+0xeccf60-shift;
+                motion_types[1]=image+0xed0ea0-shift;
+                motion_types[2]=image+0xec9990-shift;
+                handoff_entity_table=(void **)(image+0x2a92880);
+                handoff_component=native_dynamic_cast;
+                jump(tick,motion_update);
+                puts("Matchmaking track motion: local handoff continuity enabled");
+            } else puts("Matchmaking track motion: unsupported layout, leaving native movement unchanged");
             puts("Matchmaking: host handoff sends no stale kart copies to the new peer");
         }
     }

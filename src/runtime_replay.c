@@ -72,6 +72,7 @@ static struct {
     float mean_step;            /* the frames' mean time */
     void *race;
     uint8_t uses[RR_RACERS];
+    struct rr_lap_writer laps[RR_RACERS];
     uint8_t pressed[RR_RACERS];         /* the item button with nothing stored since the last sample */
     uint8_t launch[RR_RACERS];          /* the direction of each racer's last use + 1 (RS_LAUNCH_SHIFT), 0 not known */
     struct { void *object; int32_t type; } made[RR_MADE];
@@ -279,6 +280,9 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
         s->rank = (uint8_t)AT(racer, 0x58, int32_t);
         s->lap = (uint8_t)AT(racer, 0x4c, int32_t);
         s->wumpa = (uint8_t)AT(racer, 0x9c, int32_t);
+        void *laps = AT(racer, 0x90, void *);           /* the race time at the end of each finished lap, 1/8192 s */
+        const int32_t *ends = laps ? AT(laps, 0x20, const int32_t *) : 0;
+        s->flags |= rr_lap_write(&rr.laps[slot], ends, ends ? count(laps) : 0);
         s->juiced = s->item >= 0 && s->wumpa > 9;
         if (AT(racer, 0x8c, uint8_t)) {
             s->flags |= RS_FINISHED;
@@ -448,6 +452,7 @@ static void start(void *race) {
     rr.recording = 1;
     memset(rr.uses, 0, sizeof rr.uses);
     memset(rr.launch, 0, sizeof rr.launch);
+    memset(rr.laps, 0, sizeof rr.laps);
     memset(rr.pressed, 0, sizeof rr.pressed);
     pthread_mutex_lock(&live.lock);
     live.race_id++;

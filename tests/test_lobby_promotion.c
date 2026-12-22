@@ -115,6 +115,65 @@ static uint64_t promote(void) {
     return lobby_promotion.until-10000;
 }
 
+/* The lobby checks the current roster every frame. A previous search must
+ * never evict the active check, even after a mode or party change. */
+static void ranked_preflight_after_search(void) {
+    runtime_public_itemless_reset();
+    installed=ranked_selected=1;
+    void *player[22]={0}, *rows[]={player}, *list[5]={0}, *manager_data[3]={0};
+    void *manager_ptr=manager_data, *party_data[7]={0}, *roster[5]={0}, *party_ptr=party_data;
+    memcpy((char *)player+0xa8,&(uint64_t){22},8);
+    memcpy((char *)list+0xc,&(int){1},4);
+    list[4]=rows;
+    manager_data[2]=list;
+    party_data[6]=roster;
+    participants=&manager_ptr;
+    party_manager=&party_ptr;
+    check_running=1; /* Simulate an in-flight request without starting a worker. */
+    for (int mode=0;mode<=1;++mode) {
+        selected=0;
+        CHECK(ranked_party_check(mode ? "{\"members\":[22]}" : "{\"members\":[22,33]}")==-1);
+        selected=mode;
+        ranked_preflight();
+        CHECK(ranked_lobby_check(0)==-1 && !strcmp(check_key,checked_party));
+        check_status=200;
+        strcpy(check_body,"ok");
+        check_until=check_clock()+5000;
+        check_done=1;
+        ranked_preflight();
+        CHECK(ranked_lobby_check(0)==1);
+        check_status=409;
+        ranked_preflight();
+        CHECK(ranked_lobby_check(0)==0);
+        check_done=0;
+    }
+    check_running=selected=0;
+    participants=party_manager=NULL;
+    puts("PASS Ranked entry keeps the current party and mode checks across lobby frames");
+}
+
+static int retry_expected;
+static void ABI retry_event(void *target,void *event) {
+    CHECK(target==guest && event==transport);
+    CHECK((suppress_search_until==0)==retry_expected);
+}
+static void explicit_retry(void) {
+    native_placeable_event=retry_event;
+    for (ranked_selected=0;ranked_selected<=1;++ranked_selected) {
+        runtime_public_itemless_abort_queue();
+        CHECK(queue_abort_pending && suppress_search_until);
+        retry_expected=0;
+        dispatch_lobby_event(guest,transport,1); /* still aborting */
+        do_queue_abort();
+        CHECK(!queue_abort_pending && suppress_search_until);
+        dispatch_lobby_event(guest,transport,0); /* focus, other input */
+        retry_expected=1;
+        dispatch_lobby_event(guest,transport,1); /* approved Go to Lobby */
+    }
+    ranked_selected=0;
+    puts("PASS Normal and Ranked explicit retry clears automatic search suppression before dispatch");
+}
+
 int main(void) {
 #ifdef _WIN32
     CHECK(!_putenv_s("BB_PRIVATE_ARCHIVE_PATCHES","fixture"));
@@ -350,6 +409,8 @@ int main(void) {
     CHECK(creates==1 && matchmaking_owner==replacement && runtime_public_locked_pick(32,0)==2);
     CHECK(!reports && !matchmaking_search && runtime_public_vote_keep_screen());
     puts("PASS elected after owner retirement, only a registered new owner can host");
+    ranked_preflight_after_search();
+    explicit_retry();
     return 0;
 }
 

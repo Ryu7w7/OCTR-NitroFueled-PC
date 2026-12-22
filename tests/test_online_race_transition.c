@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include "../src/runtime_online_mode.c"
+int runtime_time_thousandths = 1;
 void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds) { (void)pid; (void)name; (void)seconds; }
 void runtime_ranked_speed_set(int on) { (void)on; }
 int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn) { (void)cross; (void)triangle; (void)turn; return 0; }
@@ -383,10 +384,10 @@ static void test_missing_time_display(void) {
     *(void **)(list+0x20)=stamps;
     *(int *)(list+12)=1;
     char text[16];
-    assert(ranked_finish_text(&s,&r,text) && !strcmp(text,"3:16:18"));
+    assert(ranked_finish_text(&s,&r,text) && !strcmp(text,"3:16:180"));
     assert(*(int *)(list+12)==1 && !s.report.finished && !s.report.time);
     s.key.online_id=1826982285;
-    assert(ranked_finish_text(&s,&r,text) && !strcmp(text,"3:31:70"));
+    assert(ranked_finish_text(&s,&r,text) && !strcmp(text,"3:31:703"));
     s.report.self=1;
     assert(!ranked_finish_text(&s,&r,text));
     s.report.self=0; s.report.dc=1;

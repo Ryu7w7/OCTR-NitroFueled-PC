@@ -1493,6 +1493,7 @@ int main(int argc, char **argv) {
     if (!runtime_online_mode_start(image, size)) fail("native Online mode callback could not be installed");
     if (!runtime_race_options_start(image, size)) fail("native race option callback could not be installed");
     runtime_elimination_start(image, size); /* elimination mode (test): never fatal */
+    runtime_floor_items_start(image, size); /* items go with a moving floor: never fatal */
     runtime_profile_item_guard_start(image, size); /* a save's equipped item missing here: no stop in a room */
     runtime_save_inventory_start(image, size); /* BB_ONLINE_INVENTORY=save: the Grand Prix items too */
     runtime_ranked_speed_start(image, size); /* Ranked: boost speed left over after a wall, the brake or grass goes away */

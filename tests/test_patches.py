@@ -311,6 +311,40 @@ class GrandPrixEndTests(unittest.TestCase):
         self.assertEqual(nops, bytes.fromhex('0f1f40000f1f40006690'))
 
 
+class FillUpTests(unittest.TestCase):
+    """Nitro Fill Up without a network config: allowed once the server announces the Grand Prix's end."""
+
+    def test_only_with_the_servers_date(self):
+        for value in ('', '0', 'soon'):
+            with patch.dict('os.environ', {'BB_GP_END': value}):
+                self.assertEqual(patches.fill_up_patches(), [])
+
+    def test_the_four_checks_ignore_the_missing_config(self):
+        # (where the site starts, what follows its new jump: where it must land)
+        asked = {0xb39968: 0xb3997a, 0x1105506: 0x110552c, 0x9c07ee: 0x9c0904, 0xaa2b34: 0xaa2b4f}
+        with patch.dict('os.environ', {'BB_GP_END': '1801353600'}):
+            (_, _, meta), = patches.fill_up_patches()
+        lines = list(meta.iter('Line'))
+        self.assertEqual(len(lines), len(asked))
+        for line, (at, target) in zip(lines, asked.items()):
+            self.assertEqual(int(line.get('Address'), 0) - 0x400000, at)
+            code = bytes(0 if b == '??' else int(b, 16) for b in line.get('Signature').split())
+            start = at - int(line.get('SignatureOffset'), 0)
+            elf = tiny_elf(b'\0' + code + b'\0' * 16, vaddr=start - 1)
+            self.assertEqual(patches.locate(line, at, elf), at)
+            new = patches.encode(line)
+            self.assertIn(new[0], (0xeb, 0xe9))                 # an unconditional jump
+            self.assertEqual(at + len(new) + int.from_bytes(new[1:], 'little', signed=True), target)
+
+    def test_every_mode_has_its_picture(self):
+        # drawn by the overlay beside the mode's name; they are not in the repository, and without them the name is alone
+        folder = Path(patches.__file__).resolve().parent / 'tacho_card' / 'modos'
+        if not folder.is_dir():
+            self.skipTest('the mode pictures are not in this checkout')
+        for name in ('normal', 'itemless', 'battle', 'nsane', 'elimination'):
+            self.assertEqual((folder / f'{name}.png').read_bytes()[:4], b'\x89PNG', name)
+
+
 class GamePatchTests(unittest.TestCase):
     def test_blur_keeps_camera_call_for_live_shader_switching(self):
         found = external_patches(ROOT / 'patches')

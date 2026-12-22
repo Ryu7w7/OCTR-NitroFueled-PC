@@ -39,6 +39,7 @@
 #include "../../src/runtime_chat.h"
 #include "../../src/runtime_name_colors.h"
 #include "../../src/runtime_replay_list.h"
+#include "../../src/runtime_time_text.h"
 #include "../../src/runtime_net_ping.h"
 #include "../../src/runtime_avatars.h"
 #include "../../src/runtime_party_room.h"
@@ -111,6 +112,7 @@ extern "C" int runtime_online_mode_choice(char* icon, size_t icon_size, char* ti
                                           size_t text_size);
 extern "C" int runtime_online_team_color(int team, unsigned char rgb[3], char* name, size_t size);
 extern "C" int runtime_online_team_points(int team);   // the room's points so far, -1 none
+extern "C" int runtime_online_player_points(const char* name);   // a player's own points in the room, -1 nobody has any
 extern "C" void runtime_online_team_text(int which, int team, char* out, size_t size);   // 0 title, 1 hint
 // The background Ranked search (src/runtime_ranked_queue.c): RankedTab and RankedQueueBanner.
 extern "C" int runtime_ranked_queue_banner(int* state, int* mode, int* count, int* needed, int* seconds);
@@ -3133,7 +3135,7 @@ void ReplayResults(const RrView& v) {
     ImGui::TextUnformatted(BbSettings::MenuText("RESULTS", "РЕЗУЛЬТАТЫ"));
     ImGui::SetWindowFontScale(1.25f);
     ImGui::Spacing();
-    const float time_x = 520.0f * s - 22.0f * s - ImGui::CalcTextSize("00:00:00").x;
+    const float time_x = 520.0f * s - 22.0f * s - ImGui::CalcTextSize(runtime_time_thousandths ? "00:00:000" : "00:00:00").x;
     for (int k = 0; k < n; ++k) {
         const auto& r = v.racer[order[k]];
         const bool watched = order[k] == v.watch;
@@ -3144,10 +3146,11 @@ void ReplayResults(const RrView& v) {
         ImGui::TextColored(colour, "%s", r.name[0] ? r.name : "-");
         ImGui::SameLine(time_x);
         if (r.finished > 0 && r.time > 0.0f) {
-            const int cs = static_cast<int>(r.time * 100.0f + 0.001f);   // cut, as the game shows it
-            ImGui::TextColored(colour, "%d:%02d:%02d", cs / 6000, cs / 100 % 60, cs % 100);
+            char time[24];
+            race_time_text(time, sizeof time, r.time);
+            ImGui::TextColored(colour, "%s", time);
         } else {
-            ImGui::TextColored(ImVec4(0.75f, 0.82f, 0.95f, 1.0f), "--:--:--");
+            ImGui::TextColored(ImVec4(0.75f, 0.82f, 0.95f, 1.0f), "%s", race_time_none());
         }
     }
     ImGui::SetWindowFontScale(1.0f);
@@ -3900,6 +3903,19 @@ void TeamLobbyList() {
                     dl->AddText(font, name_size, ImVec2(np.x + ox * 1.5f * s, np.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230),
                                 rows[i].name);
             dl->AddText(font, name_size, np, name_color, rows[i].name);
+            // its own points, under the team's (they stay with the nickname: src/room_player_points.h)
+            if (const int own = runtime_online_player_points(rows[i].name); own >= 0) {
+                char points[16];
+                std::snprintf(points, sizeof points, "%d", own);
+                const float points_size = 24.0f * s;
+                const ImVec2 size = font->CalcTextSizeA(points_size, FLT_MAX, 0.0f, points);
+                const ImVec2 pp(origin.x + (x + column_w - 30.0f - slant - 10.0f) * ui.sx - size.x, origin.y + (y + 5.0f) * ui.sy);
+                for (int ox = -1; ox <= 1; ++ox)
+                    for (int oy = -1; oy <= 2; ++oy)
+                        dl->AddText(font, points_size, ImVec2(pp.x + ox * 1.5f * s, pp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230),
+                                    points);
+                dl->AddText(font, points_size, pp, IM_COL32(255, 225, 140, 255), points);
+            }
             y += row_h;
         }
         column_bottom[column] = y;
@@ -3923,6 +3939,17 @@ void TeamLobbyList() {
                 dl->AddText(font, size, ImVec2(p.x + ox * 1.5f * s, p.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), text);
         dl->AddText(font, size, p, color, text);
     };
+    char people[160];
+    runtime_online_team_text(5, 0, people, sizeof people);   // who left with points: they are kept
+    if (people[0]) {
+        outlined(at(84.0f, y), 22.0f * s, IM_COL32(170, 180, 195, 255), people);
+        y += 28.0f;
+    }
+    runtime_online_team_text(4, 0, people, sizeof people);   // the last draw's best player
+    if (people[0]) {
+        outlined(at(84.0f, y), 26.0f * s, IM_COL32(255, 200, 40, 255), people);
+        y += 34.0f;
+    }
     char draw_hint[64];
     runtime_online_team_text(3, 0, draw_hint, sizeof draw_hint);
     if (draw_hint[0]) {

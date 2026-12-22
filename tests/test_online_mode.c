@@ -3,6 +3,7 @@
 #include "runtime_ranked.h"
 #include "runtime_name_colors.h"
 #include <assert.h>
+int runtime_time_thousandths = 1;
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>

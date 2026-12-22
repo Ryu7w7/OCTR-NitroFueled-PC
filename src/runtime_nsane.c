@@ -1,7 +1,7 @@
 /* N.Sane Mode (private rooms): a second stored item.
  *
  * With an item in hand (or the roulette spinning), a crate the game would ignore stores a second item; on the
- * Grand Prix tracks, which have no extra crates (scripts/nsane_crates.py), one crate gives both. The second uses
+ * Grand Prix tracks and the port's new ones, which have no extra crates (scripts/nsane_crates.py), one crate gives both. The second uses
  * the game's own position odds, spins in the small slot and never repeats the first. Using the first hands it over.
  * A small second slot next to the item HUD shows it (scripts/speed_mode.py adds the hidden slot to
  * ui/GuiSharedAssets/Octane_PowerUp.igz in every view; this file shows/hides its icons).
@@ -71,7 +71,7 @@ static int available;
 /* spin: the slot shows a roulette (icons cycling) until this time (ms); shown: the icon on screen */
 static struct { void *controller; int type; unsigned long long spin; int shown; } second[SLOTS];
 static int marked;
-static int grand_prix_track;   /* no extra crates here: one crate gives both items */
+static int no_extra_crates;    /* this track has none: one crate gives both items */
 
 #define SPIN_MS 1500ull   /* the second item's roulette */
 #define STEP_MS 70ull     /* one icon per step */
@@ -235,7 +235,7 @@ static void ABI crate_collected(void *controller, void *arg, unsigned char *mess
     unsigned char *c = controller;
     void *kart = c ? ptr(c, 0x18) : NULL;
     if (runtime_nsane_race_active() && kart && (((unsigned char *)kart)[0x3b] & 1) &&
-        !get_component(kart, *block_meta, 0) && (has_item(c) || grand_prix_track) && find_slot(c) < 0) {
+        !get_component(kart, *block_meta, 0) && (has_item(c) || no_extra_crates) && find_slot(c) < 0) {
         int type = u32(message, 0x38);
         if (type == -1) type = roll(kart);
         if (type >= 0 && type <= 12) {
@@ -305,8 +305,11 @@ void runtime_nsane_tick(void) {
 /* A new track or the lobby: no second item carries over. */
 void runtime_nsane_map_loading(const char *map) {
     memset(second, 0, sizeof second);
-    /* octane/t502_.. to t508_..: the Grand Prix tracks, archives nested in update2.pak */
-    grand_prix_track = map && !strncasecmp(map, "octane/t50", 10) && map[10] >= '2' && map[10] <= '8';
+    /* octane/t502_.. to t508_..: the Grand Prix tracks, archives nested in update2.pak. octane/t9..: the port's new
+     * tracks (Baku Christmas t927, Neo City t929, Barranco Wumpa t906), archives of their own; the game has no t9 track. */
+    no_extra_crates = map && ((!strncasecmp(map, "octane/t50", 10) && map[10] >= '2' && map[10] <= '8') ||
+                              !strncasecmp(map, "octane/t9", 9));
+    if (no_extra_crates && runtime_nsane_mode_enabled()) puts("N.Sane: this track has no extra crates, each one gives both items");
 }
 
 int runtime_nsane_available(void) { return available; }

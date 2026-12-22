@@ -38,6 +38,12 @@ int runtime_text_is(const char *a,const char *b) { return !strcmp(a,b); }
 const char *runtime_clan_identity(const char *s,char account[17]) { (void)account; return s; }
 
 static uint64_t screen_vote_seed;
+static int screen_initial,screen_minimum;
+void screen_config(int initial,int minimum) {
+    assert(minimum>=4 && initial>=minimum && initial<=8);
+    screen_initial=initial;
+    screen_minimum=minimum;
+}
 static unsigned char screen_owner[0x960];
 static void ABI screen_join(void *owner,uint64_t search,uint64_t room,const char *host,
                             unsigned hn,const char *doc,unsigned dn) {
@@ -53,20 +59,24 @@ void screen_admit(int first,int waiting,int fresh,int host) {
 #endif
         runtime_public_itemless_reset();
         installed=searching=ranked_selected=capability_supported=1;
-        screen_vote_seed=7719+first;
+        screen_vote_seed=7719+first+screen_initial*10;
         request_nonce=7;
-        ranked_min_seen=4;
+        ranked_min_seen=screen_minimum;
         memcpy(screen_owner+0x958,&(uint64_t){75},8);
     }
-    const char *held="\"octr_waiting_for_opponent\":true,\"octr_vote_recover\":true,"
-                     "\"octr_waiting_players\":3,";
-    char doc[768];
+    char doc[768],held[128],members[256]={0};
+    snprintf(held,sizeof held,"\"octr_waiting_for_opponent\":true,\"octr_vote_recover\":true,"
+             "\"octr_waiting_players\":%d,",screen_initial-1);
+    for (int i=first && !fresh ? 0 : 1;i<screen_initial+fresh;++i) {
+        size_t used=strlen(members);
+        snprintf(members+used,sizeof members-used,"%s\"%d\":\"expected\"",used ? "," : "",11+i);
+    }
     snprintf(doc,sizeof doc,"{\"octr_ranked_v1\":\"2/75/0/0000000000000007\","
              "\"octr_vote_seed\":%" PRIu64 ",\"octr_locked_pick\":2,"
              "\"octr_vote_map\":\"octane/t151_ngin_labs/t151_ngin_labs\",\"octr_vote_mode\":1,"
-             "%s%s\"players\":{\"12\":\"expected\",\"13\":\"expected\",\"14\":\"expected\"%s}}",
+             "%s%s\"players\":{%s}}",
              screen_vote_seed,waiting ? held : "",first && !fresh ? "" : "\"octr_vote_elapsed_ms\":55000,",
-             fresh ? ",\"15\":\"expected\"" : first ? ",\"11\":\"expected\"" : "");
+             members);
     if (first) {
         const char *leader=fresh ? "{\"listen_server\":{\"host_player_id\":12}}" :
                                    "{\"listen_server\":{\"host_player_id\":11}}";
@@ -79,6 +89,18 @@ void screen_admit(int first,int waiting,int fresh,int host) {
     }
     int elapsed,timeout,range,ranked;
     assert(!runtime_matchmaking_view(&elapsed,&timeout,&range,&ranked));
+    /* An old casual stopwatch must not steal the Ranked panel, even
+     * between a native owner retiring and the next clock sample. */
+    public_search_since=check_clock();
+    assert(!runtime_matchmaking_view(&elapsed,&timeout,&range,&ranked));
+    public_search_since=0;
+}
+
+void screen_root_close(int expected) {
+    assert(!hold_public_root_event("OCTR_PRIVATE_LOBBY","CGuiEventLobbyDisbanded"));
+    assert(!hold_public_root_event("OCTR_PUBLIC_LOBBY","igGuiEventProjectUnload"));
+    assert(hold_public_root_event("OCTR_PUBLIC_LOBBY","CGuiEventCloseMatchMakingLobby")==expected);
+    assert(hold_public_root_event("OCTR_PUBLIC_LOBBY","CGuiEventLobbyDisbanded")==expected);
 }
 
 /* Inject a completed room-alive sample, bypassing HTTP only. */

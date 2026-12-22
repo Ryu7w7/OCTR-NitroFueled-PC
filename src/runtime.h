@@ -267,16 +267,21 @@ int runtime_online_private_single_race(void);        /* a private room's single 
 /* runtime_net.c: the host's list of racers out, in a RYUPN1 packet (kind 6) next to the game's packets */
 size_t runtime_elimination_net_send(const char *peer, uint8_t *out, uint64_t now);
 int runtime_elimination_net_receive(const char *peer, const uint8_t *in, size_t len, uint64_t now);
+int runtime_floor_items_start(unsigned char *image, size_t size); /* runtime_floor_items.c: items on a moving floor */
+void runtime_floor_items_tick(void);                             /* the game's thread, every frame */
 void runtime_elimination_tick(void);                             /* the game's thread, every frame */
 void runtime_elimination_map_loading(const char *map);
 int runtime_elimination_holds_race(void *rules); /* 0xf34430 (runtime_online_mode.c): 1 = the race goes on */
 void runtime_elimination_hud_lap(unsigned char *hud); /* 0xe63f20 (runtime_replay_play.c) */
 int runtime_elimination_blocks_item(void *controller); /* 0xf0b070 (runtime_replay.c): 1 = refuse */
 int runtime_profile_item_guard_start(unsigned char *image, size_t size); /* runtime_profile_guard.c */
+int runtime_known_look(const unsigned char *system, unsigned char *message); /* runtime_look_guard.c */
 int runtime_save_inventory_start(unsigned char *image, size_t size); /* runtime_save_inventory.c */
 int runtime_ranked_speed_start(unsigned char *image, size_t size); /* runtime_ranked_speed.c */
 void runtime_ranked_speed_set(int on); /* leftover boost speed goes away: Ranked races only */
 int runtime_save_inventory_merge(void); /* the save's items take the server's in, not replaced by them */
+void runtime_save_inventory_tick(void); /* the game's thread, every frame: Grand Prix items not won leave the save */
+int runtime_save_items_drop(uint16_t *ids, int count, const uint16_t *locked, int locked_count);
 int runtime_hidden_object_trace_start(unsigned char *image, size_t size); /* runtime_hidden_object.c: season event log */
 void runtime_race_options_stop_boost(void *boost, void (ABI *stop)(void *));
 int runtime_itemless_start(unsigned char *image, size_t size);

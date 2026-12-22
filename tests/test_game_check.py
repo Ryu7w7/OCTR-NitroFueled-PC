@@ -143,6 +143,18 @@ class GameCheckTests(unittest.TestCase):
         self.assertIsNone(game_check.problem(game))
         self.assertEqual(game_check.damaged_archives(game), [])
 
+    def test_empty_archives_are_named(self):
+        game = self.game('CUSA13795', '01.21')
+        self.archive(game, 'loosefiles.pak', b'localizationData.igz\0')
+        self.assertEqual(game_check.empty_archives(game), [])
+        (game / 'archives/t111_crash_cove.pak').write_bytes(b'')
+        self.assertEqual(game_check.empty_archives(game), ['t111_crash_cove.pak'])
+        self.assertIsNone(game_check.problem(game))   # said, not refused
+        self.assertIn('t111_crash_cove.pak', game_check.empty_message(game_check.empty_archives(game)))
+        from archive_reader import Archive
+        with self.assertRaisesRegex(ValueError, 't111_crash_cove.pak is empty'):
+            Archive(game / 'archives/t111_crash_cove.pak')
+
     def test_every_problem_is_explained(self):
         for kind in ('missing_update', 'wrong_eboot', 'other_title', 'unreadable', 'damaged_archives'):
             self.assertIn('CUSA', game_check.explain(kind, 'CUSA13795', '01.00'))

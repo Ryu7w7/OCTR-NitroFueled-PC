@@ -6,8 +6,10 @@
 #include "runtime_clan_tags.h"
 #include "runtime_ai_catchup.h"
 #include "runtime_chat.h"
+#include "room_player_points.h"
 #include "runtime_np_online.h"
 #include "runtime_ranked.h"
+#include "runtime_time_text.h"
 #include "runtime_replay.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,6 +155,8 @@ extern int runtime_public_vote_keep_screen(void);
 extern int runtime_public_vote_transport_close(void);
 extern int runtime_public_vote_recovering(void);
 extern int runtime_public_vote_players(void);
+extern int runtime_public_countdown_locked(uint64_t seed);
+extern int runtime_public_locked_pick(uint64_t seed,int observed);
 extern int64_t runtime_public_vote_elapsed(uint64_t seed);
 static int matchmaking_private_project;
 static uint64_t ranked_score_started;
@@ -234,6 +238,21 @@ static int points_lines = 1;   /* the results' team points list: its lines (a te
 /* The room's team points, race after race (the lobby's list shows them): each race's totals added to the sum it
  * started with; reset with a new room or when the room is left. */
 static int room_points[4], room_points_base[4], room_points_teams;
+/* The same race after race for each player by nickname (room_player_points.h); the game's thread writes, the overlay reads */
+static pthread_mutex_t player_points_lock = PTHREAD_MUTEX_INITIALIZER;
+static RoomPlayerPoints player_points;
+static char draw_best[96];                 /* the last finished draw's best player, "" none */
+static int draw_best_points;
+static void player_points_restart(void) {
+    pthread_mutex_lock(&player_points_lock);
+    rpp_clear(&player_points);
+    pthread_mutex_unlock(&player_points_lock);
+}
+static void draw_best_forget(void) {
+    pthread_mutex_lock(&player_points_lock);
+    draw_best[0] = 0;
+    pthread_mutex_unlock(&player_points_lock);
+}
 static int team_language(void);
 static const char *const team_wins_format[6];
 static const char *const draw_wins_format[6];
@@ -512,6 +531,7 @@ static void ABI peer_customization(void *self, unsigned char *message) {
         void *no_outfit = NULL; /* the mod's outfit does not exist either */
         memcpy(message + 0x90, &no_outfit, sizeof no_outfit);
     }
+    if (fields >= 8 && system_data) runtime_known_look(*system_data, message);
     original_peer_customization(self, message);
 }
 
@@ -1402,6 +1422,7 @@ static int ranked_panel_reset(const char *name,int public_project) {
     return public_project && name && (!strcmp(name,"CGuiEventLobbyDisbanded") ||
         !strcmp(name,"CGuiEventCloseMatchMakingLobby"));
 }
+static void ranked_rows_replaced(void);
 static void ABI cup_project_event(void *self, void *event) {
     if (private_cup_race_active &&
         (self==handle_object(&cup_finish_project) || self==handle_object(&cup_ranking_project))) {
@@ -1437,18 +1458,16 @@ static void ABI cup_project_event(void *self, void *event) {
         /* The members and timer projects can receive the same teardown
          * before the map panel. A genuine Back, kick, room loss, race or
          * project unload must still follow its normal route. */
-        const int public_panel=!matchmaking_private_project && handle_object(&matchmaking_project) &&
+        const int public_panel=!matchmaking_private_project && !ranked_track_active &&
             (self==handle_object(&matchmaking_project) || self==handle_object(&lobby_timer_project) ||
              self==handle_object(&lobby_members_project) || self==handle_object(&lobby_main_project));
-        /* Normal race loading closes this panel too. Only disband can
-         * arm pre-election grace. A generic close needs an active hold,
-         * not the late-packet protection on an already resumed guest. */
-        if (ranked_panel_reset(name,public_panel) &&
-            (!strcmp(name,"CGuiEventLobbyDisbanded") ? runtime_public_vote_transport_close() :
-             (runtime_public_vote_recovering() && runtime_public_vote_keep_screen()))) {
+        /* Either event can precede the election, including on a child
+         * panel between two root handles. Once the grid is committed the
+         * native load owns these events, even during the late-packet guard. */
+        if (ranked_panel_reset(name,public_panel) && runtime_public_vote_transport_close()) {
             if (self==handle_object(&matchmaking_project)) {
                 ++matchmaking_project_generation;
-                puts("Ranked lobby: kept the ballot through native session disband");
+                printf("Ranked lobby: kept room %" PRIu64 " and ballot through %s\n",runtime_public_room(),name);
             }
             return;
         }
@@ -1475,6 +1494,7 @@ static void ABI cup_project_event(void *self, void *event) {
                 runtime_ttrun_focus(0, NULL, 0.0f);
             }
             if (self == handle_object(&lobby_members_project)) {
+                ranked_rows_replaced();
                 hidden_lobby_members_root = NULL;
                 assign_handle((unsigned char *)&lobby_members_project, NULL);
             }
@@ -2264,6 +2284,7 @@ static void apply_team_results(unsigned char *event) {
     int totals[4] = {0};
     struct CupTotal results[8] = {0};
     int rank_team[8] = {0};
+    const char *rank_name[8] = {0};     /* a person's nickname; a bot has none */
     unsigned occupied = 0, finished_mask = 0;
     for (int i = 0; i < count; ++i) {
         unsigned char *racer = items[i];
@@ -2286,6 +2307,7 @@ static void apply_team_results(unsigned char *event) {
         if (position < 0) return;
         occupied |= 1u << position;
         rank_team[position] = team;
+        if (player) rank_name[position] = pointer_at(player, 0x68);
         results[position] = key;
         results[position].finish_position = position + 1;
         const int finished=guest ? !!(authoritative & (1u << position)) : team_racer_finished(racer);
@@ -2313,6 +2335,10 @@ static void apply_team_results(unsigned char *event) {
     for (int t = 0; t < 4; ++t) room_points[t] = room_points_base[t] + totals[t];
     printf("Team lobby: the room's points now %d / %d / %d / %d\n", room_points[0], room_points[1], room_points[2],
            room_points[3]);
+    pthread_mutex_lock(&player_points_lock);
+    for (int i = 0; i < count; ++i)
+        if (results[i].human && rank_name[i] && (uintptr_t)rank_name[i] > 0x10000) rpp_add(&player_points, rank_name[i], results[i].points);
+    pthread_mutex_unlock(&player_points_lock);
     draw_results();
     memcpy(team_results, results, sizeof results);
     team_result_count = count;
@@ -2448,9 +2474,8 @@ static void team_ranking_row(unsigned char *self) {
  * can miss that packet. A later corroborated finish is display-only, never
  * copied into the local lap array, frozen report, order or score. */
 static void format_split_time(int ticks,char text[16]) {
-    int cs=(int)((int64_t)ticks*100/8192);
-    if (cs>59999) cs=59999;  /* native display cap for three and five laps */
-    snprintf(text,16,"%d:%02d:%02d",cs/6000,cs/100%60,cs%100);
+    if (ticks>=600*8192) snprintf(text,16,"9:59:99");  /* native display cap for three and five laps */
+    else race_time_text(text,16,(float)ticks/8192.0f);
 }
 
 static int ranked_finish_text(const struct RaceIdentity *saved,
@@ -4473,6 +4498,9 @@ static const char *const draw_wins_format[6] = {"CHAMPION: %s TEAM", "CAMPE\xc3\
 static const char *const draw_title_format[6] = {"TRACK DRAW  %d/%d", "SORTEO DE PISTAS  %d/%d",
                                                  "TIRAGE DES CIRCUITS  %d/%d", "STRECKENAUSLOSUNG  %d/%d",
                                                  "SORTEGGIO PISTE  %d/%d", "SORTEIO DE PISTAS  %d/%d"};
+static const char *const best_player_format[6] = {"BEST PLAYER: %s  %d", "MEJOR JUGADOR: %s  %d", "MEILLEUR JOUEUR : %s  %d",
+                                                  "BESTER SPIELER: %s  %d", "MIGLIOR GIOCATORE: %s  %d", "MELHOR JOGADOR: %s  %d"};
+static const char *const left_players_text[6] = {"Left: ", "Fuera: ", "Partis : ", "Weg: ", "Usciti: ", "Fora: "};
 static const char *const draw_hint_text[6] = {"R2  Track draw (3 / 6 / 8 / 10)", "R2  Sorteo de pistas (3 / 6 / 8 / 10)",
                                               "R2  Tirage des circuits (3 / 6 / 8 / 10)", "R2  Streckenauslosung (3 / 6 / 8 / 10)",
                                               "R2  Sorteggio piste (3 / 6 / 8 / 10)", "R2  Sorteio de pistas (3 / 6 / 8 / 10)"};
@@ -4503,6 +4531,28 @@ void runtime_online_team_text(int which, int team, char *out, size_t size) {
         return;
     }
     if (which == 3) { snprintf(out, size, "%s", team_room_host() ? draw_hint_text[lang] : ""); return; }
+    if (which == 4) {   /* the last draw's best player, "" none */
+        pthread_mutex_lock(&player_points_lock);
+        if (draw_best[0]) snprintf(out, size, best_player_format[lang], draw_best, draw_best_points);
+        else out[0] = 0;
+        pthread_mutex_unlock(&player_points_lock);
+        return;
+    }
+    if (which == 5) {   /* those with points who are not in the room now, "" nobody */
+        char here[16][24];
+        const int members = runtime_online_room_members(here, 16);
+        size_t used = 0;
+        out[0] = 0;
+        pthread_mutex_lock(&player_points_lock);
+        for (int i = 0; members > 0 && i < player_points.count && used < size; ++i) {
+            int in = player_points.player[i].points <= 0;
+            for (int k = 0; k < members && !in; ++k) in = !strcasecmp(here[k], player_points.player[i].name);
+            if (!in) used += (size_t)snprintf(out + used, size - used, "%s%s %d", used ? ", " : left_players_text[lang],
+                                              player_points.player[i].name, player_points.player[i].points);
+        }
+        pthread_mutex_unlock(&player_points_lock);
+        return;
+    }
     char color[24];
     runtime_online_team_color(team, NULL, color, sizeof color);
     snprintf(out, size, team_title_format[lang], color);
@@ -4621,6 +4671,10 @@ int runtime_rooms_created(void);   /* runtime_services.c */
  * own traffic. */
 static int heard_points[5];             /* teams, then the four sums */
 static unsigned heard_serial;           /* bumped by each new message (any thread) */
+/* each player's points after them, line by line until the game's thread takes them */
+static struct { unsigned draw; int first; char names[RPP_LINE + 1]; } heard_players[4];
+static int heard_players_count;
+static unsigned heard_players_first_taken;     /* the draw + 1 of the last first line taken: more of its table may come */
 
 void runtime_online_team_points_heard(const char *nick, const char *data) {
     char host[24] = "";
@@ -4630,6 +4684,23 @@ void runtime_online_team_points_heard(const char *nick, const char *data) {
     int v[5];
     if (sscanf(data, "%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]) != 5 || (v[0] != 2 && v[0] != 4)) return;
     for (int i = 1; i < 5; ++i) if (v[i] < 0 || v[i] > 100000) return;
+    unsigned draw;
+    int first;
+    const char *names;
+    if (rpp_part(data, &draw, &first, &names)) {
+        pthread_mutex_lock(&player_points_lock);
+        if (first || heard_players_count >= 4) heard_players_count = 0;      /* the whole table again */
+        if (first || heard_players_count) {
+            heard_players[heard_players_count].draw = draw;
+            heard_players[heard_players_count].first = first;
+            snprintf(heard_players[heard_players_count++].names, sizeof heard_players[0].names, "%s", names);
+        } else if (heard_players_first_taken == draw + 1) {                   /* the first one was taken already */
+            heard_players[0].draw = draw;
+            heard_players[0].first = 0;
+            snprintf(heard_players[heard_players_count++].names, sizeof heard_players[0].names, "%s", names);
+        }
+        pthread_mutex_unlock(&player_points_lock);
+    }
     for (int i = 0; i < 5; ++i) __atomic_store_n(&heard_points[i], v[i], __ATOMIC_RELAXED);
     __atomic_add_fetch(&heard_serial, 1, __ATOMIC_RELEASE);
 }
@@ -4659,6 +4730,28 @@ static int joiner_due(int *stage, uint64_t *seen) {
     return monotonic_ms() - member_joined_ms >= (*stage ? 5000u : 2000u);
 }
 
+static int draw_count;                    /* the track draw, below */
+static unsigned draw_serial;
+
+/* A guest: the host's table, once out of the race it does not know yet, and of the draw this game knows. */
+static void take_player_points(void) {
+    if (private_single_race_active) return;
+    pthread_mutex_lock(&player_points_lock);
+    const unsigned draw = draw_count ? draw_serial : 0;
+    int taken = 0;
+    while (taken < heard_players_count && heard_players[taken].draw == draw) {
+        rpp_apply(&player_points, heard_players[taken].first, heard_players[taken].names);
+        heard_players_first_taken = draw + 1;
+        ++taken;
+    }
+    if (taken) {
+        heard_players_count -= taken;
+        memmove(heard_players, heard_players + taken, sizeof heard_players[0] * (size_t)heard_players_count);
+        printf("Team lobby: the host's points of each player taken (%d players)\n", player_points.count);
+    }
+    pthread_mutex_unlock(&player_points_lock);
+}
+
 /* Every frame: the host tells the room its points, a guest takes the host's. */
 static void share_room_points(int teams) {
     if (teams != 2 && teams != 4) return;
@@ -4668,17 +4761,25 @@ static void share_room_points(int teams) {
         static uint64_t sent_at;
         static int join_stage;
         static uint64_t join_seen;
-        const int joiner = joiner_due(&join_stage, &join_seen);
-        int any = 0, changed = sent_teams != teams;
+        static int sending, next_player;  /* a long table of players takes more lines */
+        static unsigned sent_players;
+        const int joiner = !sending && joiner_due(&join_stage, &join_seen);
+        int any = 0, changed = sent_teams != teams || sending || sent_players != player_points.revision;
         for (int t = 0; t < 4; ++t) {
             any |= room_points[t] > 0;
             changed |= sent[t] != room_points[t];
         }
         if (!any || !in_online_room() || (!changed && !joiner && now - sent_at < 30000)) return;
-        char line[96];
+        char line[RPP_LINE + 1];
+        if (sent_players != player_points.revision) next_player = 0;
         snprintf(line, sizeof line, RC_TEAM_POINTS_TAG "%d %d %d %d %d", teams, room_points[0], room_points[1], room_points[2],
                  room_points[3]);
+        const unsigned revision = player_points.revision;      /* only this thread changes the table */
+        const int upto = rpp_pack(&player_points, next_player, draw_count ? draw_serial : 0, line, sizeof line);
         if (send_room_data(line)) {
+            sent_players = revision;
+            sending = upto < player_points.count;
+            next_player = sending ? upto : 0;
             memcpy(sent, room_points, sizeof sent);
             sent_teams = teams;
             sent_at = now;
@@ -4688,6 +4789,7 @@ static void share_room_points(int teams) {
         }
         return;
     }
+    take_player_points();
     static unsigned taken;
     const unsigned serial = __atomic_load_n(&heard_serial, __ATOMIC_ACQUIRE);
     if (serial == taken) return;
@@ -4711,6 +4813,14 @@ static void share_room_points(int teams) {
     }
 }
 
+/* For the overlay (any thread): a player's own points in this room so far, -1 = nobody has any (nothing to show). */
+int runtime_online_player_points(const char *name) {
+    pthread_mutex_lock(&player_points_lock);
+    const int points = rpp_any(&player_points) ? rpp_get(&player_points, name) : -1, any = rpp_any(&player_points);
+    pthread_mutex_unlock(&player_points_lock);
+    return any && points < 0 ? 0 : points;
+}
+
 /* For the overlay (any thread): team `team`'s points in this room so far. */
 int runtime_online_team_points(int team) {
     return team >= 0 && team < 4 && room_points_teams >= 2 ? __atomic_load_n(&room_points[team], __ATOMIC_RELAXED) : -1;
@@ -4727,8 +4837,8 @@ int runtime_online_team_points(int team) {
 #define DRAW_POOL 64
 static const char *draw_pool[DRAW_POOL];   /* map names (cup level +0x10), the game's own strings */
 static int draw_pool_count;
-static int draw_count, draw_next, draw_tracks[DRAW_MAX];   /* the host's draw (a guest: the host's, as heard) */
-static unsigned draw_serial;               /* a new draw or its end: the points start again */
+static int draw_next, draw_tracks[DRAW_MAX];   /* the host's draw (a guest: the host's, as heard); draw_count above */
+/* draw_serial (above): a new draw or its end, the points start again */
 static int draw_raced;                     /* host: a drawn track was raced; the next one on the way back */
 static int heard_draw[3 + DRAW_MAX];       /* serial, count, next, tracks */
 static unsigned heard_draw_serial;
@@ -4760,6 +4870,7 @@ static int build_draw_pool(void) {
 }
 
 static void draw_points_restart(void) {
+    player_points_restart();
     memset(room_points, 0, sizeof room_points);
     memset(room_points_base, 0, sizeof room_points_base);
 }
@@ -4785,6 +4896,7 @@ static void draw_new(int count) {
         const int t = order[i]; order[i] = order[j]; order[j] = t;
     }
     draw_count = count;
+    draw_best_forget();
     for (int i = 0; i < count; ++i) draw_tracks[i] = order[i];
     printf("Track draw: %d tracks:", count);
     for (int i = 0; i < count; ++i) printf(" %s", draw_pool[draw_tracks[i]]);
@@ -4891,6 +5003,7 @@ static void draw_frame(int teams, int racing) {
     if ((unsigned)v[0] != draw_serial) {   /* a new draw, or its end: the points start again, as at the host */
         draw_serial = (unsigned)v[0];
         draw_points_restart();
+        if (v[1]) draw_best_forget();
     }
     draw_count = v[1];
     draw_next = v[2];
@@ -4918,6 +5031,10 @@ static void draw_results(void) {
     team_tiebreak = leaders > 1;
     memcpy(team_totals, room_points, sizeof team_totals);
     draw_series_won = 1;
+    pthread_mutex_lock(&player_points_lock);
+    draw_best_points = rpp_best(&player_points, draw_best, sizeof draw_best);
+    pthread_mutex_unlock(&player_points_lock);
+    printf("Track draw: the best player: %s with %d points\n", draw_best[0] ? draw_best : "none", draw_best_points);
     printf("Track draw: the draw ends, the winner is team %d with %d points\n", best, maximum);
 }
 
@@ -5098,6 +5215,8 @@ static void team_lobby_frame(void) {
             new_room_until = now + 4000;   /* the game sets the room up after its session: off for a few seconds */
             memset(room_points, 0, sizeof room_points);
             memset(room_points_base, 0, sizeof room_points_base);
+            player_points_restart();
+            draw_best_forget();
             kept_count = kept_pending = 0;
             if (draw_count) { draw_count = draw_next = draw_raced = 0; ++draw_serial; }   /* a new room: no draw */
         }
@@ -5134,6 +5253,8 @@ static void team_lobby_frame(void) {
                 printf("Team lobby: the room's team points start again (%s)\n", gone ? "left the room" : "team count changed");
             memset(room_points, 0, sizeof room_points);
             memset(room_points_base, 0, sizeof room_points_base);
+            player_points_restart();
+            if (gone) draw_best_forget();
             kept_count = kept_pending = 0;
             room_points_teams = gone ? 0 : teams;
             if (gone) away_since = now;   /* once */
@@ -5369,15 +5490,20 @@ static int ranked_retained_display(int survivor,struct ranked_hold_display *disp
      * room zero. The authenticated handoff still owns this screen. */
     /* The late-packet guard outlives the freeze. Once the live clock
      * resumes, paint the ticking value even if an old close is in flight. */
-    const int keep=runtime_public_vote_keep_screen() && runtime_public_vote_recovering();
-    if (!keep && !(runtime_ranked_active() && runtime_public_found_room())) return 0;
+    const int guard=runtime_public_vote_keep_screen();
+    const int keep=guard && runtime_public_vote_recovering();
+    if (!guard && !(runtime_ranked_active() && runtime_public_found_room())) return 0;
     const uint64_t seed=runtime_ranked_vote_seed();
     const int current=seed && seed==ranked_component_seed;
     if (!keep && !survivor &&
-        !(current && ranked_component_held && monotonic_ms()-ranked_component_at<1000)) return 0;
+        !(current && ranked_component_held && (guard || monotonic_ms()-ranked_component_at<1000))) return 0;
     *display=ranked_hold_display(runtime_public_vote_players(),ranked_waiting_players(),
                                 runtime_public_ranked_min_players(),seed ? runtime_public_vote_elapsed(seed) : -1,
                                 current ? ranked_component_left : -1.f);
+    /* During the first replacement frame the new timer may not have
+     * ticked yet. A locked ballot still has a valid five-second floor. */
+    if (display->seconds<0 && guard && seed && runtime_public_countdown_locked(seed))
+        display->seconds=5;
     return 1;
 }
 
@@ -5645,10 +5771,14 @@ static void ABI lobby_update(unsigned char *self, unsigned char *owner, float dt
     const int public_lobby = tag && !strcmp(tag, "OCTR_PUBLIC_LOBBY");
     const unsigned generation = lobby_project_generation;
     original_lobby_update(self, owner, dt);
-    if (generation == lobby_project_generation) refresh_lobby_card(owner);
     refresh_lobby_members_visibility();
     runtime_public_itemless_update();
-    if (public_lobby && generation == lobby_project_generation) {
+    /* A rebind above can replace the timer, destroy the old owner or
+     * dispatch a nested close. Resolve all panels after that work, in
+     * this frame. Never dereference the previous root after an unload. */
+    if (generation == lobby_project_generation) refresh_lobby_card(owner);
+    if ((public_lobby && generation == lobby_project_generation) ||
+        (!matchmaking_private_project && runtime_public_vote_keep_screen())) {
         ranked_members_tick();
         ranked_ballot_tick();
     }
@@ -5690,7 +5820,7 @@ static void matchmaking_labels(unsigned char *node, int active, int elapsed, int
                                enum matchmaking_label label, int depth) {
     if (!node || depth>16) return;
     const char *tag=pointer_at(node,0x28);
-    if (tag && !strcmp(tag,"OCTR_SEARCH_PANEL")) panel_visibility(node,active);
+    const int panel=tag && !strcmp(tag,"OCTR_SEARCH_PANEL");
     if (tag && active) {
         if (!strcmp(tag,"OCTR_SEARCH_TITLE") || !strcmp(tag,"OCTR_SEARCH_TIME")) {
             const int title=!strcmp(tag,"OCTR_SEARCH_TITLE");
@@ -5728,6 +5858,8 @@ static void matchmaking_labels(unsigned char *node, int active, int elapsed, int
     void **items=children ? pointer_at(children,0x20) : NULL;
     for (int i=0;items && count<=256 && i<count;++i)
         matchmaking_labels(items[i],active,elapsed,timeout,range,ranked,label,depth+1);
+    /* Prepare both replacement labels before exposing the parent. */
+    if (panel) panel_visibility(node,active);
 }
 
 int runtime_online_mode_matchmaking_cancel(int route) {
@@ -5833,6 +5965,8 @@ void runtime_online_mode_matchmaking_update(unsigned char *root) {
     const int survivor=runtime_public_waiting_for_opponent();
     const int retained=ranked_retained_display(survivor,&display);
     const int active=!retained && runtime_matchmaking_view(&elapsed,&timeout,&range,&ranked);
+    /* A replacement project must never prewarm a visible Search label. */
+    if (retained) search_panel_prewarm=0;
     enum matchmaking_label label=MATCH_SEARCH;
     if (retained && (display.waiting || display.seconds>=0)) {
         label=display.waiting ? MATCH_WAIT : MATCH_PAUSE;
@@ -6543,8 +6677,25 @@ typedef struct {
 } LoopbackCopy;
 static LoopbackCopy loopback_copies[LOOPBACK_QUEUES];
 static int loopback_damages;
+static uintptr_t loopback_vtable;   /* the queue's own table: an object without it is not a queue (any more) */
 
 int runtime_host_readable(const void *p, size_t n);   /* runtime_hero_guard.c */
+
+/* Tacho (crash of 21/12, a new Casual search after leaving a room): a call can come for a queue that is gone.
+ * Nothing is done with one that is not readable or has not the queue's table; its copy is forgotten. */
+static int loopback_owner(unsigned char *self, const char *operation) {
+    uintptr_t table = 0;
+    if (self && !((uintptr_t)self & 7) && runtime_host_readable(self, 0x50)) memcpy(&table, self, sizeof table);
+    if (loopback_vtable && table == loopback_vtable) return 1;
+    static unsigned reports;
+    if (reports < 8) {
+        ++reports;
+        fprintf(stderr, "Loopback queue: %s for %p ignored: not a queue now\n", operation, (void *)self);
+    }
+    for (int i = 0; i < LOOPBACK_QUEUES; ++i)
+        if (loopback_copies[i].self == self) memset(&loopback_copies[i], 0, sizeof loopback_copies[i]);
+    return 0;
+}
 
 static LoopbackCopy *loopback_copy(unsigned char *self, int create) {
     LoopbackCopy *unused = NULL;
@@ -6629,6 +6780,10 @@ static int loopback_give(LoopbackCopy *q, void **out, unsigned char *reliable) {
 
 static unsigned char ABI loopback_send(void *self, void *message) {
     pthread_mutex_lock(&loopback_mutex);
+    if (!loopback_owner(self, "send")) {
+        pthread_mutex_unlock(&loopback_mutex);
+        return 0;
+    }
     LoopbackCopy *q = loopback_copy(self, 1);
     if (q && !q->untracked && !loopback_intact(q)) loopback_rescue(q, "sending");
     unsigned char result = native_loopback_send(self, message);
@@ -6648,7 +6803,23 @@ static unsigned char ABI loopback_send(void *self, void *message) {
 
 static unsigned char ABI loopback_receive(void *self, void *message, void *reliable) {
     pthread_mutex_lock(&loopback_mutex);
+    if (!loopback_owner(self, "receive")) {
+        pthread_mutex_unlock(&loopback_mutex);
+        return 0;
+    }
     LoopbackCopy *q = loopback_copy(self, 0);
+    if (!q || q->untracked) {   /* not watched: at least a head that is not a node is not read (Tacho) */
+        unsigned count;
+        memcpy(&count, (unsigned char *)self + 0x48, sizeof count);
+        void *head = pointer_at(self, 0x38);
+        if (count && (!head || ((uintptr_t)head & 7) || !runtime_host_readable(head, 0x18))) {
+            fprintf(stderr, "Loopback queue: an unwatched list with %u messages and head %p discarded\n", count, head);
+            memset((unsigned char *)self + 0x38, 0, 0x14);
+            if (q) memset(q, 0, sizeof *q);
+            pthread_mutex_unlock(&loopback_mutex);
+            return 0;
+        }
+    }
     if (q && !q->untracked && !loopback_intact(q)) loopback_rescue(q, "receiving");
     if (q && q->rescued && loopback_give(q, message, reliable)) {
         pthread_mutex_unlock(&loopback_mutex);
@@ -6676,15 +6847,19 @@ static void loopback_forget(unsigned char *self) {
 
 static void ABI loopback_destroy(unsigned char *self) {
     pthread_mutex_lock(&loopback_mutex);
-    loopback_forget(self);
-    native_loopback_destroy(self);
+    if (loopback_owner(self, "destroy")) {
+        loopback_forget(self);
+        native_loopback_destroy(self);
+    }
     pthread_mutex_unlock(&loopback_mutex);
 }
 
 static void ABI loopback_delete(unsigned char *self) {
     pthread_mutex_lock(&loopback_mutex);
-    loopback_forget(self);
-    native_loopback_delete(self);
+    if (loopback_owner(self, "delete")) {
+        loopback_forget(self);
+        native_loopback_delete(self);
+    }
     pthread_mutex_unlock(&loopback_mutex);
 }
 
@@ -6694,6 +6869,7 @@ static int loopback_queue_start(unsigned char *image) {
     if (slots[0] != image + 0x19f920 || slots[1] != image + 0x19fa20 ||
         slots[2] != image + 0x19f570 || slots[3] != image + 0x19f580 ||
         slots[4] != image + 0x19f7a0) return 0;
+    loopback_vtable = (uintptr_t)(image + 0x2423cc8);
     native_loopback_destroy = (NativeEvent)slots[0];
     native_loopback_delete = (NativeEvent)slots[1];
     native_loopback_send = (LoopbackSend)slots[3];
@@ -6710,7 +6886,6 @@ static int loopback_queue_start(unsigned char *image) {
 static unsigned char *countdown_started_timer;
 static float countdown_started_full;
 static float countdown_cutoffs[3];
-extern int runtime_public_locked_pick(uint64_t seed,int observed);
 extern int runtime_public_vote_result(uint64_t seed,const char *observed_name,int observed_mode,
                                       char name[256],int *mode);
 extern int runtime_public_ranked_vote(uint64_t seed,uint64_t pid,int observed);
@@ -6808,7 +6983,7 @@ static int ranked_clock_held(int recovering,int checkpoint,int players,int neede
     return recovering || (checkpoint && (players<needed || !fresh || since==-1 ||
         (since>=0 && server_players>0 && server_players<needed)));
 }
-extern int runtime_public_grid_ready(uint64_t,int,int);
+extern int runtime_public_grid_commit(uint64_t,int,int);
 static int ranked_final_wait(int humans,int minimum,int approved) {
     return minimum>0 && (humans<minimum || humans>8 || !approved);
 }
@@ -6839,8 +7014,8 @@ static int ranked_hold_countdown(unsigned char *self, int recovering) {
     const int64_t elapsed=seed ? runtime_public_vote_elapsed(seed) : -1;
     const int checkpoint=elapsed>=0 || (seed && seed==pause.seed && pause.left>=0.f);
     const int closing=seed && needed>0 && remaining<=RANKED_LOBBY_EXIT_SECONDS && !ranked_track_active;
-    const int hold=ranked_clock_held(recovering,checkpoint || closing,players,needed,fresh,since,server_players);
-    const int locked=(hold || checkpoint) && seed && runtime_public_locked_pick(seed,0);
+    const int locked=seed && runtime_public_countdown_locked(seed);
+    const int hold=ranked_clock_held(recovering,checkpoint || closing || locked,players,needed,fresh,since,server_players);
     const float resumed=ranked_resume_time(&pause,seed,remaining,elapsed,fresh ? since : -1,locked,hold);
     if (hold) state=3;
     else if (resumed>=0.f) state=2;
@@ -6877,7 +7052,7 @@ static int ranked_hold_countdown(unsigned char *self, int recovering) {
         if (slots) memcpy(&reserved,slots+0xc,4);
         ranked_grid_ai(race_settings ? *race_settings : NULL,players,reserved,final && players>=needed);
         if (final && ranked_final_wait(players,needed,fresh && since>=61500 &&
-                                        runtime_public_grid_ready(seed,players,needed))) {
+                                        runtime_public_grid_commit(seed,players,needed))) {
             target=ranked_component_left=1.f;
             memcpy(self+0x28,&target,4);
             return 1;
@@ -7413,7 +7588,8 @@ static void ABI ranked_map_vote_finished(unsigned char *self) {
     if (!is_private() && runtime_public_found_room()) {
         static uint64_t handled_room;
         const uint64_t seed=runtime_ranked_vote_seed();
-        if (seed && runtime_public_vote_elapsed(seed)>=0) {
+        const int locked=seed && runtime_public_countdown_locked(seed);
+        if (locked || (seed && runtime_public_vote_elapsed(seed)>=0)) {
             int64_t since=-1;
             int count=0;
             const int fresh=runtime_public_ranked_clock(&since,&count);
@@ -7422,7 +7598,10 @@ static void ABI ranked_map_vote_finished(unsigned char *self) {
         }
         /* Status codes, not booleans: -1 means the room is already dissolved, so it must not be
          * fed to a truthiness test that would cancel a second time. */
-        const int st = runtime_public_ranked_short();
+        /* A late vote-finished callback must not cancel a locked room
+         * locally. The lobby clock above waits for both live rosters,
+         * and the server can still explicitly close a dissolved room. */
+        const int st = locked ? 0 : runtime_public_ranked_short();
         if (st == 1 || st == -1) {
             /* This handler can run more than once while a room dissolves; notice and cancel
              * once per room instead. */
@@ -7845,6 +8024,11 @@ static void ranked_members_tick(void) {
  * event so an actual join with exactly the same name takes ownership. */
 struct ranked_label { unsigned char *row; uint64_t seen; char nick[17]; };
 static struct ranked_label ranked_labels[MEMBER_ROWS];
+static void ranked_rows_replaced(void) {
+    /* These are row identities in the old list. Preserve the by-value
+     * roster, but let the new list use every name immediately. */
+    memset(ranked_labels,0,sizeof ranked_labels);
+}
 static int ranked_members_current(const struct ranked_members *m,uint64_t now) {
     return m->at && now-m->at<250;
 }
@@ -7861,14 +8045,15 @@ static const char *ranked_label_for(struct ranked_label slots[MEMBER_ROWS],unsig
         if (active) for (int j=0;j<m->count;++j)
             if (!strcasecmp(other->nick,m->missing[j])) claimed|=1u<<j;
     }
+    const int ours=slot && current && !strcasecmp(current,slot->nick);
     if (slot) {
-        const int ours=current && !strcasecmp(current,slot->nick);
         if (ours && active) for (int i=0;i<m->count;++i) if (!strcasecmp(slot->nick,m->missing[i])) {
             slot->seen=now;
             return NULL;
         }
         slot->row=NULL;
-        if (ours) return waiting;
+        if (ours && !active) return waiting;
+        if (ours) empty=1;
         free_slot=slot;
     }
     if (!active || !empty || !free_slot) return NULL;
@@ -7878,7 +8063,7 @@ static const char *ranked_label_for(struct ranked_label slots[MEMBER_ROWS],unsig
         strcpy(free_slot->nick,m->missing[i]);
         return free_slot->nick;
     }
-    return NULL;
+    return ours ? waiting : NULL;
 }
 
 static void ranked_member_label(unsigned char *self,int update) {
@@ -8010,6 +8195,8 @@ static void ranked_member_icons(unsigned char *self) {
 static void ABI member_event(unsigned char *self, void *event, void *owner) {
     ranked_member_label(self,0);
     original_member_event(self, event, owner);
+    /* A list can render between the native event and its next update. */
+    if (ranked_members.count) ranked_member_label(self,1);
     /* Lobby Members rows only exist inside a room; in a private one this guest is in the host's
      * room, and leaving it must also leave the host's party (runtime_public_itemless.c). */
     if (runtime_online_mode_in_private()) runtime_public_itemless_guest_room(1);

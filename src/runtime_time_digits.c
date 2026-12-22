@@ -10,6 +10,7 @@
  * the instructions themselves. The caps ("9:59:99", "99:59:99") are kept. BB_TIME_MS=0 keeps the hundredths.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
+#include "runtime_time_text.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -21,6 +22,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+
+int runtime_time_thousandths;
 
 #define FORMAT_TIME 0xe63d30
 #define SEARCH_SPAN 0x40000    /* how far from the 100.0 a 1000.0 is looked for */
@@ -101,6 +104,7 @@ void runtime_time_digits_start(unsigned char *image, size_t size) {
         memcpy(image + MULS[i].at + 4, &d32, 4);
         *last = '3';
     }
+    runtime_time_thousandths = 1;
     printf("Race times: thousandths (M:SS:mmm; 1000.0 at 0x%zx, -1000.0 at 0x%zx)\n", constant[0], constant[1]);
     return;
 unexpected:

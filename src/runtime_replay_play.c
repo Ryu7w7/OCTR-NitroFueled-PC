@@ -19,6 +19,7 @@ void runtime_stutter_frame(const char *where);
 #define STUTTER_TIMED(name, call) do { const uint64_t t0_ = runtime_stutter_clock_us(); call; \
     runtime_stutter_note(name, runtime_stutter_clock_us() - t0_); } while (0)
 #include "runtime_replay_list.h"
+#include "runtime_time_text.h"
 #include "runtime_net_ping.h"
 #include "runtime_clan_tags.h"
 #include "runtime.h"
@@ -191,6 +192,8 @@ static struct {
     uint32_t input_frame[RR_RACERS];    /* the next frame to make input keys from */
     int input_last[RR_RACERS];
     uint32_t laps_scanned;
+    struct rr_lap_reader lap_reader[RR_RACERS];
+    uint8_t laps_timed[RR_RACERS];
     int hero_told;                      /* runtime_replay_hero() logged for this replay */
     int skip_set, flyby_seen;          /* skip_intro(): the cutscene manager's flag is ours; the fly-over came anyway */
     uint8_t skip_was;
@@ -1707,8 +1710,7 @@ static void hud(void) {
         if (!P.line_copy[i]) continue;
         game.set_hidden(P.line_copy[i], i >= shown || P.time <= 0.0f);
         if (i >= shown) continue;
-        const int cs = (int)(lines[i] * 100.0f + 0.5f);
-        snprintf(text, sizeof text, "%d:%02d:%02d", cs / 6000, cs / 100 % 60, cs % 100);
+        race_time_text(text, sizeof text, lines[i]);
         game.set_text(P.line_copy[i], text);
     }
     show_pad(project, root);
@@ -2010,6 +2012,24 @@ static void race_ghost(void *manager) {
     fflush(stdout);
 }
 
+/* Each racer's lap starts, in the frames not looked at yet: the race time of the frame its lap goes up in, then the
+ * exact one, which comes in the frames after it (RS_LAP_TIME; not in older recordings). */
+static void scan_laps(uint32_t frames) {
+    for (uint32_t i = P.laps_scanned > 0 ? P.laps_scanned : 1; i < frames; i++)
+        for (int r = 0; r < RR_RACERS; r++) {
+            const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
+            uint32_t ticks;
+            if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
+            if (!rr_lap_read(&P.lap_reader[r], P.frames[i].racer[r].flags, &ticks)) continue;
+            const int lap = ++P.laps_timed[r];
+            const float exact = (float)ticks / 8192.0f;
+            /* (another PC's racer: its time can come some seconds after its lap; a time far off is not this lap's) */
+            if (ticks && lap < MAX_LAPS && P.lap_start[r][lap] >= 0.0f && fabsf(P.lap_start[r][lap] - exact) < 5.0f)
+                P.lap_start[r][lap] = exact;
+        }
+    if (frames > P.laps_scanned) P.laps_scanned = frames;
+}
+
 /* The ghost manager's level start: in a replay, a ghost is made for every recorded racer */
 void ABI runtime_replay_level_start(void *manager) {
     if (!P.pending) {
@@ -2061,14 +2081,14 @@ void ABI runtime_replay_level_start(void *manager) {
     P.pad_root = P.pad_seen = 0;
     P.shown_speed = 0;
     racer_names();
-    for (int r = 0; r < RR_RACERS; r++) {      /* each racer's lap starts (race time when its lap goes up) */
+    for (int r = 0; r < RR_RACERS; r++) {
         for (int k = 0; k < MAX_LAPS; k++) P.lap_start[r][k] = -1.0f;
         P.lap_start[r][0] = 0.0f;
-        for (uint32_t i = 1; i < P.count; i++) {
-            const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
-            if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
-        }
     }
+    P.laps_scanned = 0;
+    memset(P.lap_reader, 0, sizeof P.lap_reader);
+    memset(P.laps_timed, 0, sizeof P.laps_timed);
+    scan_laps(P.count);
     printf("Replay: playing %s (%d racers)\n", P.header.track, ghosts);
     fflush(stdout);
 }
@@ -2166,12 +2186,7 @@ static void live_extend(void) {
         }
         RR_AT(ghost, 0x28, float) = end + 60.0f;        /* _duration */
     }
-    for (uint32_t i = P.laps_scanned > 0 ? P.laps_scanned : 1; i < n; i++)
-        for (int r = 0; r < RR_RACERS; r++) {
-            const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
-            if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
-        }
-    P.laps_scanned = n;
+    scan_laps(n);
 }
 
 static void *fn(size_t usa, int eu_moved, int eu);
@@ -2863,11 +2878,7 @@ void runtime_replay_play_frame(void) {
         int ghosts = 0;
         for (int i = 0; i < RR_RACERS; i++)
             if (P.kart_slot[i] >= 0) ghosts += !!(P.ghost[i] = build_ghost(i, 0.0f));
-        for (int r = 0; r < RR_RACERS; r++)
-            for (uint32_t i = 1; i < P.count; i++) {
-                const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
-                if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
-            }
+        scan_laps(P.count);
         printf("Replay: the friend's race reached GO: %d racers\n", ghosts);
         fflush(stdout);
     }
@@ -3116,12 +3127,12 @@ static void bench_tick(void) {
     }
     if (state < 0 || state == 4) return;
     ++frames;
-    if (state == 1 && frames % 60 == 0 && runtime_replay_play_file(file)) {
-        state = 2, frames = 0;
-        printf("Bench: replay %s asked\n", file);
-    } else if (state == 2 && P.pending) {
+    if (state <= 2 && P.pending) {          /* also after the wait below ran out: uncapped menus pass 600 frames in 2 s */
         state = 3;
         printf("Bench: start %s\n", file);
+    } else if (state == 1 && frames % 60 == 0 && runtime_replay_play_file(file)) {
+        state = 2, frames = 0;
+        printf("Bench: replay %s asked\n", file);
     } else if (state == 2 && frames > 600) {
         state = 1;                          /* not taken (the menus were not ready): again */
     } else if (state == 3 && (!P.pending || P.pending == 3 || (P.pending == 2 && ended()))) {
@@ -3140,6 +3151,8 @@ void ABI runtime_replay_tick(void) {
     STUTTER_TIMED("online menus and rooms", runtime_online_mode_note_frame());
     STUTTER_TIMED("Discord presence", runtime_presence_tick());
     STUTTER_TIMED("elimination", runtime_elimination_tick());
+    STUTTER_TIMED("floor items", runtime_floor_items_tick());
+    STUTTER_TIMED("save items", runtime_save_inventory_tick());
     STUTTER_TIMED("kart looks", (invisible_look(racing), departed_look(racing,rr_race_clock()), out_look(racing, rr_race_clock())));
     STUTTER_TIMED("item lead", runtime_item_lead_tick(racing && !runtime_replay_playing()));
     STUTTER_TIMED("loading tips", runtime_tips_tick());

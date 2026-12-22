@@ -418,7 +418,9 @@ static void draw(int reverse, int result[3]) {
 static int screen_returning;
 static uint64_t screen_seed;
 extern void screen_admit(int first,int waiting,int fresh,int host);
+extern void screen_config(int initial,int minimum);
 extern void screen_clock(int seated,int ms);
+extern void screen_root_close(int expected);
 static int ticked,started;
 static void ABI screen_tick(unsigned char *timer) {
     float left;
@@ -442,7 +444,7 @@ static void screen_ptr(unsigned char *at,int offset,const void *ptr) { memcpy(at
 
 static void *ABI screen_kind(void *event) { return event; }
 static void ABI screen_closed(void *self,void *event) { (void)self; (void)event; abort(); }
-static void panel_close(void *timer) {
+static void panel_close(void *timer,int close_first) {
     unsigned char projects[3][0x18]={{0}}, handles[3][0x30]={{0}},event[0x18]={0};
     void **panels[]={&matchmaking_project,&lobby_members_project,&lobby_main_project};
     GetType event_fn=screen_kind;
@@ -452,6 +454,15 @@ static void panel_close(void *timer) {
         *panels[i]=handles[i];
     }
     original_project_event=screen_closed;
+    /* A child can receive the first close while the old root handle
+     * has already gone. The replacement must inherit this ballot. */
+    if (close_first) {
+        matchmaking_project=NULL;
+        screen_ptr(event,0x10,"CGuiEventCloseMatchMakingLobby");
+        cup_project_event(timer,event);
+        cup_project_event(projects[1],event);
+        matchmaking_project=handles[0];
+    }
     for (int i=0;i<4;++i) {
         void *project=i<3 ? projects[i] : timer;
         screen_ptr(event,0x10,"CGuiEventLobbyDisbanded");
@@ -463,12 +474,62 @@ static void panel_close(void *timer) {
     original_project_event=NULL;
 }
 
-/* Each seat has its own native timer and player list. Seat 1 takes over,
- * 2 and 3 are the retained guests, 4 joins from an unrelated search. */
-static void exercise_screen(int seat) {
-    const int promoted=seat==1, newcomer=seat==4;
+static void ABI screen_visibility(void *self,int hidden) {
+    unsigned *flags=(unsigned *)((char *)self+12);
+    if (!hidden && !strcmp(pointer_at(self,0x28),"OCTR_SEARCH_PANEL")) {
+        struct test_list *children=pointer_at(self,0x48);
+        assert(strcmp(pointer_at(children->items[0],0x30),"SEARCHING"));
+        assert(strcmp(pointer_at(children->items[1],0x30),"00:01"));
+    }
+    if (hidden) *flags|=0x400;
+    else *flags&=~0x400u;
+}
+
+/* Exercise the clone actually drawn while the native timer project is
+ * absent. Start it with the old Search label and its prewarm requested. */
+static void screen_copy(void *pool,const char *expected,const char *number) {
+    unsigned char panel[0x100]={0},title[0x100]={0},value[0x100]={0},range[0x100]={0};
+    unsigned char *nodes[]={title,value,range};
+    struct test_list children={.count=3,.items=nodes};
+    screen_ptr(panel,0x28,"OCTR_SEARCH_PANEL");
+    screen_ptr(panel,0x48,&children);
+    screen_ptr(title,0x28,"OCTR_SEARCH_TITLE");
+    screen_ptr(value,0x28,"OCTR_SEARCH_TIME");
+    screen_ptr(range,0x28,"OCTR_SEARCH_RANGE");
+    set_text(title,"SEARCHING");
+    set_text(value,"00:01");
+    hide_placeable=screen_visibility;
+    void *native=lobby_timer_project;
+    lobby_timer_project=NULL;
+    search_panel_prewarm=1;
+    for (int frame=0;frame<5;++frame) {
+        runtime_online_mode_matchmaking_update(panel);
+        assert(!search_panel_prewarm && !search_panel_shrunk && placeable_shown(panel,NULL));
+        assert(!placeable_shown(range,NULL));
+        assert(!strcmp(pointer_at(title,0x30),expected));
+        assert(!strcmp(pointer_at(value,0x30),number));
+    }
+    lobby_timer_project=native;
+    search_panel_prewarm=1;
+    runtime_online_mode_matchmaking_update(panel);
+    assert(!placeable_shown(panel,NULL));
+    hide_placeable=NULL;
+    test_drop(pool,(char *)pointer_at(title,0x30)-16);
+    test_drop(pool,(char *)pointer_at(value,0x30)-16);
+}
+
+/* One simulation for every screen. Seat 1 takes over. Simulate a fresh
+ * arrival only when the other seats need a replacement to start. */
+static void exercise_screen(int seat,int initial,int minimum) {
+    const int promoted=seat==1, newcomer=seat==initial;
+    const int survivors=initial-1, refill=survivors<minimum, total=survivors+refill;
+    char waiting[16];
+    snprintf(waiting,sizeof waiting,"%d/%d",survivors,minimum);
+    const char *title=refill ? "WAITING" : "Match Begins In";
+    const char *label=refill ? waiting : "05";
+    screen_config(initial,minimum);
     screen_returning=!newcomer;
-    screen_seed=7719+seat;
+    screen_seed=7719+seat+initial*10;
     ticked=started=0;
     void *connected=&seat;
     online_session=&connected;
@@ -476,10 +537,10 @@ static void exercise_screen(int seat) {
     unsigned char desc[0x100]={0},value[0x100]={0},timer[0x40]={0};
     unsigned char *nodes[]={desc,value};
     struct test_list children={.count=2,.items=nodes};
-    unsigned char manager[0x18]={0},*mgr=manager,players[5][0xb8]={{0}},*rows[5];
-    struct test_list roster={.count=4,.items=rows};
-    const char *names[]={"Retired","NextHost","Guest","Other","Fresh"};
-    for (int i=0;i<5;++i) {
+    unsigned char manager[0x18]={0},*mgr=manager,players[8][0xb8]={{0}},*rows[8];
+    struct test_list roster={.count=initial,.items=rows};
+    const char *names[]={"Retired","NextHost","Guest","Other","Gold","Silver","Green","Blue"};
+    for (int i=0;i<8;++i) {
         rows[i]=players[i];
         screen_ptr(rows[i],0x68,names[i]);
         memcpy(rows[i]+0xa8,&(uint64_t){11+i},8);
@@ -496,7 +557,7 @@ static void exercise_screen(int seat) {
     memcpy(timer+0x28,&(float){4.f},4);
     if (!newcomer) {
         screen_admit(seat,0,0,0);
-        screen_clock(4,47000);
+        screen_clock(initial,47000);
         ranked_component_seed=screen_seed;
         ranked_component_at=monotonic_ms();
         ranked_component_held=0;
@@ -516,84 +577,109 @@ static void exercise_screen(int seat) {
         ranked_track_active=1;
         assert(!runtime_online_mode_ranked_exit_locked());
         ranked_track_active=0;
-        screen_clock(4,56000);
+        screen_clock(initial,56000);
         ranked_members_tick();
         lobby_countdown(timer);
         screen_label(desc,value,"Match Begins In","04");
         assert(ticked==1 && !started);
         /* A close can beat the election. Another can arrive after it. */
-        if (seat==2) panel_close(project);
+        if (seat==1) panel_close(project,0);
+        if (seat==2) panel_close(project,1);
+        if (seat>=3) screen_root_close(1);
+        assert(runtime_public_vote_recovering());
+        assert(runtime_public_vote_guest_holding());
+        screen_copy(pool,"Match Begins In","05");
         if (promoted) connected=NULL;
         screen_admit(0,1,0,promoted);
         assert(runtime_public_vote_keep_screen());
-        panel_close(project);
+        panel_close(project,seat!=1);
         lobby_countdown(timer);
-        screen_label(desc,value,"WAITING","3/4");
+        screen_label(desc,value,title,label);
+        screen_copy(pool,title,label);
         /* Native teardown drops everyone but self. Repeated stale ticks
          * cannot trigger a redraw, erase a survivor or start the race. */
         roster.items=rows+seat; roster.count=1;
-        screen_clock(3,-1);
+        screen_clock(survivors,-1);
+        ranked_component_at-=16000; /* no native tick during a long refill */
+        screen_copy(pool,title,label);
         ranked_members_tick();
-        assert(ranked_members.count==2 && !strcmp(ranked_members.host,"NextHost"));
-        unsigned char row[2][0x30]={{0}},labels[2][0x100]={{0}};
-        for (int j=0;j<2;++j) {
+        assert(ranked_members.count==survivors-1 && !strcmp(ranked_members.host,"NextHost"));
+        unsigned char row[7][0x30]={{0}},labels[7][0x100]={{0}};
+        for (int j=0;j<survivors-1;++j) {
             screen_ptr(row[j],0x10,labels[j]);
             screen_ptr(row[j],0x28,"Waiting on player...");
             set_text(labels[j],"Waiting on player...");
         }
         for (int i=0;i<100;++i) {
             ranked_members_tick();
-            for (int j=0;j<2;++j) {
+            for (int j=0;j<survivors-1;++j) {
                 ranked_member_label(row[j],1);
                 const int id=j+1+(seat<=j+1);
                 assert(!strcmp(pointer_at(labels[j],0x30),names[id]));
             }
             memcpy(timer+0x28,&(float){0.f},4);
             lobby_countdown(timer);
-            screen_label(desc,value,"WAITING","3/4");
+            screen_label(desc,value,title,label);
         }
         assert(ticked==1 && !started);
-        roster.items=rows+1; roster.count=3;
-        /* The newcomer has a reservation but no connection yet. */
-        screen_admit(0,1,1,0);
+        /* A new row list is allowed to reuse the names immediately,
+         * even when no 250 ms expiry interval has elapsed. */
+        ranked_rows_replaced();
+        for (int j=0;j<survivors-1;++j) {
+            set_text(labels[j],"Waiting on player...");
+            ranked_member_label(row[j],1);
+            const int id=j+1+(seat<=j+1);
+            assert(!strcmp(pointer_at(labels[j],0x30),names[id]));
+        }
+        roster.items=rows+1; roster.count=survivors;
+        /* When needed, the newcomer has a reservation but no peer yet. */
+        screen_admit(0,1,refill,0);
         ranked_members_tick();
         assert(!ranked_members.count);
-        for (int j=0;j<2;++j) {
+        for (int j=0;j<survivors-1;++j) {
             ranked_member_label(row[j],1);
             assert(!strcmp(pointer_at(labels[j],0x30),"Waiting on player..."));
             test_drop(pool,(char *)pointer_at(labels[j],0x30)-16);
         }
     } else {
         screen_admit(seat,1,1,0);
-        roster.items=rows+4;
+        roster.items=rows+initial;
         roster.count=1;
     }
     lobby_countdown(timer);
-    screen_label(desc,value,"WAITING","3/4");
+    screen_label(desc,value,title,label);
     /* A release invalidates the stale clock. It is still unsafe to start. */
-    screen_admit(0,0,1,0);
+    screen_admit(0,0,refill,0);
+    if (!newcomer) {
+        roster.items=rows+seat; roster.count=1;
+        ranked_members_tick();
+        assert(ranked_members.count==survivors-1);
+    }
     lobby_countdown(timer);
     assert(!started);
-    screen_clock(4,55000);
+    screen_clock(total,55000);
     roster.items=rows+1;
-    roster.count=4;
+    roster.count=total;
     lobby_countdown(timer);
     screen_label(desc,value,"Match Begins In","05");
-    screen_clock(4,57000);
+    screen_clock(total,57000);
     lobby_countdown(timer);
     screen_label(desc,value,"Match Begins In","03");
-    screen_clock(4,59500);
+    screen_clock(total,59500);
     lobby_countdown(timer);
     screen_label(desc,value,"Match Begins In","01");
     assert(!started);
     /* A fresh count mismatch must still prevent a solo start. */
-    screen_clock(5,61600);
+    screen_clock(total+1,61600);
     lobby_countdown(timer);
     assert(!started);
-    screen_clock(4,61600);
+    screen_clock(total,61600);
     lobby_countdown(timer);
     screen_label(desc,value,"Match Begins In","00");
     assert(started==1);
+    screen_root_close(0);
+    assert(!runtime_public_vote_transport_close());
+    assert(!runtime_public_vote_recovering());
     test_drop(pool,(char *)pointer_at(desc,0x30)-16);
     test_drop(pool,(char *)pointer_at(value,0x30)-16);
     player_manager=NULL; lobby_timer_project=NULL; string_pool=NULL;
@@ -652,7 +738,10 @@ static void back_timing(void) {
 }
 static void recovered_screen(void) {
     back_timing();
-    for (int seat=1;seat<=4;++seat) exercise_screen(seat);
+    for (int seat=1;seat<=4;++seat) exercise_screen(seat,4,4);
+    for (int initial=6;initial<=8;++initial)
+        for (int seat=1;seat<initial+(initial==6);++seat) exercise_screen(seat,initial,6);
+    puts("PASS 5/6 waiting and refill, 7 to 6 and 8 to 7 ready after host change on every seat");
     puts("PASS actual lobby timer, authenticated seats, same track, no Search, five-second resume and gated start");
 }
 

@@ -12,12 +12,19 @@
  *   manager +0x20 mode, +0x28 handle of the mode's CHiddenObjectGameplayModeData (its +0x68: _cratesShouldGlow),
  *   +0x38 crate list (count at +0xc), +0x70 crates found, +0x71 crates glowing, +0x72 registered to the countdown.
  * Each change is printed once ("Hidden object: ..."), so a race in golden mode shows where the glow stops.
- * Off with BB_HIDDEN_OBJECT_TRACE=0. Nothing here changes what the game does. */
+ * Off with BB_HIDDEN_OBJECT_TRACE=0.
+ *
+ * Nina's Nightmare: with golden Wumpa on, the level load draws for it ([0x2acde48] +0xd04, the session's rate, against
+ * the mode's odds) and only a race that does NOT get it has that track's ghosts (0xfb630c, "T504_October_Spooky"). The
+ * game's odds gave golden Wumpa to one race in seven; the port's (scripts/golden_odds.py) give it to three in four and to
+ * the session's first, so its challenge "break crates with a ghost" had none in most races. There the rate is 0 for the
+ * draw: always the ghosts. */
 #include "runtime.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -27,6 +34,7 @@
 
 typedef void (ABI *ManagerFn)(void *manager);
 static ManagerFn original_update, original_load;
+static unsigned char *game_image;
 static int last_mode = -1, last_count = -1, last_flags = -1, last_glow = -1;
 
 static int write_pointer(void *slot, void *value) {
@@ -85,8 +93,32 @@ static ABI void traced_update(void *manager) {
     report(manager, "update");
 }
 
+/* Whether the level being loaded (the session state [0x2ab3cd8] +0xc0: its name) is Nina's Nightmare. */
+static int ghost_track(const unsigned char *session) {
+    static const char name[] = "T504_October_Spooky";
+    const char *level = session ? read_pointer(session + 0xc0) : NULL;
+    if (!level || (uintptr_t)level < 0x10000) return 0;
+    for (; *level; ++level)
+        if (!strncasecmp(level, name, sizeof name - 1)) return 1;
+    return 0;
+}
+
 static ABI void traced_load(void *manager) {
+    unsigned char *race = game_image ? read_pointer(game_image + 0x2acde48) : NULL;
+    float rate = 0.f;
+    const float none = 0.f;
+    const int ghosts = race && ghost_track(read_pointer(game_image + 0x2ab3cd8));
+    if (ghosts) {
+        memcpy(&rate, race + 0xd04, 4);
+        memcpy(race + 0xd04, &none, 4);
+    }
     original_load(manager);
+    if (ghosts) {
+        memcpy(race + 0xd04, &rate, 4);
+        int mode;
+        memcpy(&mode, (unsigned char *)manager + 0x20, 4);
+        printf("Hidden object: Nina's Nightmare, %s\n", mode == 1 ? "its ghosts" : "no event");
+    }
     report(manager, "load");
 }
 
@@ -104,6 +136,7 @@ int runtime_hidden_object_trace_start(unsigned char *image, size_t size) {
         if (read_pointer(slot) != image + builds[i].update || read_pointer(slot + 8) != image + builds[i].load) continue;
         original_update = (ManagerFn)(image + builds[i].update);
         original_load = (ManagerFn)(image + builds[i].load);
+        game_image = image;
         if (!write_pointer(slot, (void *)traced_update) || !write_pointer(slot + 8, (void *)traced_load)) {
             puts("Hidden object: trace not installed (vtable not writable)");
             return 1;
@@ -114,3 +147,12 @@ int runtime_hidden_object_trace_start(unsigned char *image, size_t size) {
     puts("Hidden object: trace not installed (unexpected vtable)");
     return 1;
 }
+
+#ifdef HIDDEN_OBJECT_TEST
+void hidden_object_test(void *update, void *load, unsigned char *image);
+void hidden_object_test_load(void *manager) __attribute__((sysv_abi));
+void hidden_object_test(void *update, void *load, unsigned char *image) {
+    original_update = (ManagerFn)update, original_load = (ManagerFn)load, game_image = image;
+}
+void hidden_object_test_load(void *manager) { traced_load(manager); }
+#endif

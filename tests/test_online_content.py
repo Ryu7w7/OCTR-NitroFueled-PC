@@ -41,6 +41,18 @@ class OnlineContentTests(unittest.TestCase):
             self.assertEqual(oc.patch_reasons(applied, [d], None, '01.21', 'CUSA13795'), [])
             self.assertTrue(oc.patch_reasons(['MyCheat.xml/Speed x2'], [d], None, '01.21', 'CUSA13795'))
 
+    def test_every_patch_the_port_writes_itself_passes(self):
+        """What patches.py adds on its own, with every setting that brings one: a key PORT_PATCHES does not know left
+        its launch with private rooms only (Nitro Fill Up's, 20/12)."""
+        import unittest.mock
+        import patches
+        env = {'BB_GP_END': '1801353600', 'BB_END_RACE_TIMEOUT': '45', 'BB_THEME': 'halloween'}
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict('os.environ', env):
+            applied = [key for made in (patches.theme_patches({}), patches.end_race_patches(), patches.gp_end_patches(),
+                                        patches.fill_up_patches()) for key, _, _ in made]
+            self.assertGreaterEqual(len(applied), 4)
+            self.assertEqual(oc.patch_reasons(applied, [d], None, '01.21', 'CUSA13795'), [])
+
     def test_another_servers_online_key_passes(self):
         """scripts/online_key_local.py: the same key patch with a local server's key; not another write"""
         with tempfile.TemporaryDirectory() as d:

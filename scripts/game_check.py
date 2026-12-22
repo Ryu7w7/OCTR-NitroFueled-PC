@@ -128,6 +128,25 @@ def damaged_archives(game):
     return damaged
 
 
+def empty_archives(game):
+    """The archives/*.pak of 0 bytes (a copy cut short). The game may start without them, but whatever reads every
+    archive (the port's own content, Itemless) is left out, so the launch says their names."""
+    out = []
+    for path in sorted((Path(game) / 'archives').glob('*.pak')):
+        try:
+            if not path.stat().st_size:
+                out.append(path.name)
+        except OSError:
+            continue
+    return out
+
+
+def empty_message(names):
+    return (f'WARNING: empty game files (0 bytes) in the archives folder: {", ".join(names[:10])}'
+            f'{", ..." if len(names) > 10 else ""}. Copy them again from your dump: without them the new tracks, '
+            'karts and modes may be missing.')
+
+
 def problem(game, image_hash=None):
     """None for a supported game, else (kind, title, version): kind is 'missing_update' (base
     game or an older update), 'wrong_eboot' (param.sfo names the supported update, eboot.bin is
@@ -209,6 +228,9 @@ if __name__ == '__main__':
             damaged = damaged_archives(game)
             message += f' Damaged ({len(damaged)}): ' + ', '.join(damaged[:10]) + (', ...' if len(damaged) > 10 else '')
         sys.exit(message)
+    empty = empty_archives(game)
+    if empty:
+        print(empty_message(empty), file=sys.stderr)   # stdout is only the profile
     p = profile(game)
     print(p['name'] if p else 'unknown')
 

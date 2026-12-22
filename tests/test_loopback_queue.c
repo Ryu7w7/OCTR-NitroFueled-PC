@@ -40,6 +40,16 @@ static int interleave, quarantine;
 static pthread_t receiver;
 static atomic_int receiver_started;
 
+/* This native test uses host fixture memory in place of a guest heap. */
+int runtime_memory_is_mapped(uintptr_t address, uint64_t size) {
+    return address && address != UINT64_C(0x1fdcfc008d156d68) && size != 0;
+}
+
+static void reset_fixture(struct queue *q) {
+    memset(q, 0, sizeof *q);
+    memcpy(q->prefix, &loopback_vtable, sizeof loopback_vtable);
+}
+
 static void pop(void) {
     unsigned char reliable = 0;
     assert(dequeue(&queue, &removed, &reliable));
@@ -128,7 +138,7 @@ static unsigned char *load_native(const char *path) {
 static void run_case(int serialized) {
     unsigned char buffers[2][0x30] = {{0}};
     struct message messages[2] = {{0}};
-    memset(&queue, 0, sizeof queue);
+    reset_fixture(&queue);
     allocated = releases = 0;
     atomic_store(&receiver_started, 0);
     removed = NULL;
@@ -183,7 +193,7 @@ static void *send_many(void *arg) {
 }
 
 static void stress(void) {
-    memset(&queue, 0, sizeof queue);
+    reset_fixture(&queue);
     allocated = releases = 0;
     pthread_t senders[SENDERS];
     for (unsigned i = 0; i < SENDERS; ++i)
@@ -221,6 +231,8 @@ static void destroy_cases(unsigned char *image) {
     void *vtable[] = {NULL, message_destroy};
     for (unsigned deleting = 0; deleting < 2; ++deleting) {
         struct queue *self = calloc(1, sizeof *self);
+        assert(self);
+        reset_fixture(self);
         unsigned char buffer[0x30] = {0};
         *(int *)(buffer + 8) = 100;
         struct message message = {vtable, 1, 0, buffer};
@@ -240,7 +252,7 @@ static void destroy_cases(unsigned char *image) {
         }
     }
     /* Replacing the output reference releases its last owner exactly once. */
-    memset(&queue, 0, sizeof queue);
+    reset_fixture(&queue);
     unsigned char buffers[2][0x30] = {{0}};
     struct message messages[2];
     for (unsigned i = 0; i < 2; ++i) {
@@ -270,6 +282,8 @@ static void damage_cases(void) {
     void *vtable[] = {NULL, message_destroy};
     for (int kind = 0; kind < KINDS; ++kind) for (int taken = 0; taken < 2; ++taken) for (int sends = 0; sends < 2; ++sends) {
         struct queue *self = calloc(1, sizeof *self);
+        assert(self);
+        reset_fixture(self);
         unsigned char buffers[5][0x30] = {{0}};
         struct message messages[5];
         void *got[5] = {NULL};
@@ -320,6 +334,13 @@ int main(int argc, char **argv) {
     assert(loopback_queue_start(image));
     memcpy(&enqueue, image + 0x2423ce0, 8);
     memcpy(&dequeue, image + 0x2423ce8, 8);
+    reset_fixture(&queue);
+    queue.count = 1;
+    queue.head = queue.tail = (void *)UINT64_C(0x1fdcfc008d156d68);
+    unsigned char reliable = 0;
+    removed = NULL;
+    assert(!dequeue(&queue, &removed, &reliable));
+    assert(!removed && !reliable && !queue.count && !queue.head && !queue.tail);
     run_case(1);
     stress();
     destroy_cases(image);

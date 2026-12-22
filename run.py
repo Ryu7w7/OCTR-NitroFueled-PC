@@ -679,16 +679,30 @@ def set_ini_line(path, key, value):
     Path(path).write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
-def server_settings(host, port, session=None):
+def server_settings(host, port, session=None, nick=None):
     """What the server announces for every player (GET /ryunet/theme): the season theme, which
     scripts/patches.py loads in every level (THEME_VALUES), and the seconds an online race goes on
-    after the first player finishes (end_race_patches). {} when it does not answer."""
+    after the first player finishes (end_race_patches). With the nickname, also the Grand Prix
+    items it has won (gp_won). {} when it does not answer."""
+    import urllib.parse
+    target = '/ryunet/theme' + (f'?nick={urllib.parse.quote(nick)}' if nick else '')
     try:
-        settings, reply = ryunet_json(host, port, '/ryunet/theme', 3, session=session)
+        settings, reply = ryunet_json(host, port, target, 3, session=session)
     except (OSError, ValueError):
         return {}
     note_server_clock(reply)
     return settings if isinstance(settings, dict) else {}
+
+
+def gp_locked_items(announced):
+    """The season's Grand Prix items (the server's gp_items) this player has not won (gp_won): a save
+    that has them did not get them from the server. [] when the server says nothing of them."""
+    def ids(value):
+        if not isinstance(value, list):
+            return []
+        return [v for v in value if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 0x4000]
+    won = set(ids(announced.get('gp_won')))
+    return sorted(set(ids(announced.get('gp_items'))) - won)[:64]
 
 
 RELEASES_API = 'https://api.github.com/repos/Ryu7w7/OCTR-NitroFueled-PC/releases/latest'
@@ -782,7 +796,7 @@ def setup_online(env, config, data):
     # The server's announcements (used below); its answer also tells its clock, before anything
     # is signed.
     with ryunet_session.Session() as session:
-        announced = startup_call('online.server_settings', server_settings, host, auth_port, session=session)
+        announced = startup_call('online.server_settings', server_settings, host, auth_port, session=session, nick=name)
         if announced.get('itemless_matchmaking') == 1:
             env['BB_PUBLIC_ITEMLESS'] = '1'
         if SERVER_CLOCK_OFFSET:
@@ -815,6 +829,12 @@ def setup_online(env, config, data):
         env['BB_ONLINE_INVENTORY'] = 'save'
     else:
         env.pop('BB_ONLINE_INVENTORY', None)
+    # Those players' saves keep no Grand Prix item the server did not give (src/runtime_save_inventory.c).
+    locked = gp_locked_items(announced) if env.get('BB_ONLINE_INVENTORY') == 'save' else []
+    if locked:
+        env['BB_GP_LOCKED'] = ','.join(map(str, locked))
+    else:
+        env.pop('BB_GP_LOCKED', None)
     account_id = env.get('BB_ONLINE_ACCOUNT_ID', ini_values.get('online_account_id', ''))
     if account_id:
         env['BB_ONLINE_ACCOUNT_ID'] = account_id
@@ -1236,7 +1256,11 @@ def launch(args, restarted=False):
                            text=True, encoding='utf-8', errors='replace', creationflags=no_console())
     if check.returncode:
         fail(check.stdout.strip() or 'Game check failed.', 2)
-    env['BB_GAME_PROFILE'] = check.stdout.strip() or 'ctr'
+    # The last line is the profile; before it, what the check says about the files (an empty archive).
+    *notes, profile = check.stdout.strip().splitlines() or ['ctr']
+    for note in notes:
+        say(note)
+    env['BB_GAME_PROFILE'] = profile
     # The game's own title ID and version (the EU edition, CUSA14876 1.00, has its own patches).
     info = run_python('scripts/game_check.py', '--info', game, capture=True).stdout.split()
     title_id, app_version = (info + [TITLE_ID, APP_VERSION][len(info):])[:2]

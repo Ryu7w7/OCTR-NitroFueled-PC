@@ -51,6 +51,8 @@ void runtime_stutter_note(const char *what,uint64_t us) { (void)what; (void)us; 
 void runtime_stutter_frame(const char *where) { (void)where; }
 int runtime_elimination_ghost_kart(void *entity) { (void)entity; return 0; }
 void runtime_elimination_tick(void) {}
+void runtime_floor_items_tick(void) {}
+void runtime_save_inventory_tick(void) {}
 int rr_unpack_frame(struct rr_frame *f, const struct rr_frame *p1, const struct rr_frame *p2,
                     const uint8_t **in, const uint8_t *end, int version) {
     (void)f; (void)p1; (void)p2; (void)in; (void)end; (void)version;

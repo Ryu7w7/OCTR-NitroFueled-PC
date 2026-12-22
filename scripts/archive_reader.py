@@ -9,6 +9,9 @@ class Archive:
  def __init__(self,path):
   self.path=resolve(path)
   self._file=self.path.open('rb')
+  if not self.path.stat().st_size:   # mmap's own error does not say which file
+   self._file.close()
+   raise ValueError(f'{self.path.name} is empty (0 bytes): copy it again from your dump')
   self.data=b=mmap.mmap(self._file.fileno(),0,access=mmap.ACCESS_READ)
   u=lambda o:struct.unpack_from('<I',b,o)[0]
   if len(b)<56 or u(0)!=0x1a414749:

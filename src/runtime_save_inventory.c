@@ -16,6 +16,75 @@
 
 static int save_inventory_merged;
 
+/* The Grand Prix items of the season this player has not won on the server (BB_GP_LOCKED, from run.py: the server's
+ * /ryunet/theme "gp_items" less "gp_won"): the save's item list, which is what the game reads (0xfa4610), goes on
+ * without them. The ones the server gives come with the merge below. */
+static uint16_t gp_locked[64];
+static int gp_locked_count, gp_checked;
+static void **save_owner;                       /* the game object whose +0xdb8 is the save's item list */
+
+/* The ids left: the locked ones out (the game compares the low 14 bits); how many are left. */
+int runtime_save_items_drop(uint16_t *ids, int count, const uint16_t *locked, int locked_count) {
+    int kept = 0;
+    for (int i = 0; i < count; ++i) {
+        int out = 0;
+        for (int k = 0; k < locked_count && !out; ++k) out = (ids[i] & 0x3fff) == (locked[k] & 0x3fff);
+        if (!out) ids[kept++] = ids[i];
+    }
+    return kept;
+}
+
+/* Every frame (runtime_replay_tick): the first time the save's list has items, the locked ones go. */
+void runtime_save_inventory_tick(void) {
+    if (!gp_locked_count || !save_owner) return;
+    unsigned char *game = (unsigned char *)*save_owner;
+    unsigned char *list = game ? *(unsigned char **)(game + 0xdb8) : NULL;
+    if (!list) return;
+    int count;
+    memcpy(&count, list + 0xc, sizeof count);
+    if (count <= 0) { gp_checked = 0; return; }   /* (another save loaded: looked at again) */
+    if (gp_checked) return;
+    gp_checked = 1;
+    uint16_t *ids = *(uint16_t **)(list + 0x20);
+    if (!ids || count > 4096) return;
+    const int kept = runtime_save_items_drop(ids, count, gp_locked, gp_locked_count);
+    if (kept == count) return;
+    memcpy(list + 0xc, &kept, sizeof kept);
+    printf("Save inventory: %d Grand Prix items of this save not won on the server taken out\n", count - kept);
+    fflush(stdout);
+}
+
+/* BB_GP_LOCKED and the game object the ownership test reads: "mov rcx,[rip+d]; mov rdx,[rcx+0xdb8]; movsxd rcx,[rdx+0xc]"
+ * (0xfa4691 USA, 0x10 lower in the European game). */
+static void gp_lock_start(unsigned char *image, size_t size) {
+    const char *list = getenv("BB_GP_LOCKED");
+    for (const char *p = list; p && *p && gp_locked_count < (int)(sizeof gp_locked / sizeof *gp_locked);) {
+        char *end;
+        const unsigned long id = strtoul(p, &end, 10);
+        if (end == p) break;
+        if (id > 0 && id < 0x4000) gp_locked[gp_locked_count++] = (uint16_t)id;
+        p = *end == ',' ? end + 1 : end;
+    }
+    if (!gp_locked_count) return;
+    static const unsigned char tail[] = {0x48,0x8b,0x91,0xb8,0x0d,0x00,0x00,0x48,0x63,0x4a,0x0c};
+    static const size_t places[] = {0xfa4691, 0xfa4681};
+    for (size_t i = 0; i < sizeof places / sizeof *places && !save_owner; ++i) {
+        const unsigned char *at = image + places[i];
+        if (places[i] + 7 + sizeof tail > size || at[0] != 0x48 || at[1] != 0x8b || at[2] != 0x0d ||
+            memcmp(at + 7, tail, sizeof tail)) continue;
+        int32_t disp;
+        memcpy(&disp, at + 3, sizeof disp);
+        const size_t global = places[i] + 7 + (size_t)(int64_t)disp;
+        if (global + 8 <= size) save_owner = (void **)(image + global);
+    }
+    if (!save_owner) {
+        gp_locked_count = 0;
+        puts("Save inventory: the ownership test is not where expected; the save's Grand Prix items are not checked");
+        return;
+    }
+    printf("Save inventory: %d Grand Prix items not won on the server will be taken out of the save\n", gp_locked_count);
+}
+
 int runtime_save_inventory_merge(void) { return save_inventory_merged; }
 
 static int writable(void *address, size_t length) {
@@ -38,6 +107,7 @@ static int writable(void *address, size_t length) {
 int runtime_save_inventory_start(unsigned char *image, size_t size) {
     const char *mode = getenv("BB_ONLINE_INVENTORY");
     if (!mode || strcmp(mode, "save")) return 0;
+    gp_lock_start(image, size);
     static const unsigned char code[] = {
         0x48,0x89,0xda,0x48,0x8b,0x82,0xb8,0x0d,0x00,0x00,0x83,0x78,0x0c,0x00,0x74,0x07,
         0xc7,0x40,0x0c,0x00,0x00,0x00,0x00,                         /* +0x10 mov dword [rax+0xc],0 */
