@@ -112,7 +112,7 @@ extern "C" int runtime_online_mode_choice(char* icon, size_t icon_size, char* ti
                                           size_t text_size);
 extern "C" int runtime_online_team_color(int team, unsigned char rgb[3], char* name, size_t size);
 extern "C" int runtime_online_team_points(int team);   // the room's points so far, -1 none
-extern "C" int runtime_online_player_points(const char* name);   // a player's own points in the room, -1 nobody has any
+extern "C" int runtime_online_player_points(const char* name, int teams[4]);   // a player's own points by team, 0 nobody has any
 extern "C" void runtime_online_team_text(int which, int team, char* out, size_t size);   // 0 title, 1 hint
 // The background Ranked search (src/runtime_ranked_queue.c): RankedTab and RankedQueueBanner.
 extern "C" int runtime_ranked_queue_banner(int* state, int* mode, int* count, int* needed, int* seconds);
@@ -3895,7 +3895,29 @@ void TeamLobbyList() {
                 dl->AddLine(ImVec2(c.x - r * 0.8f, c.y), ImVec2(c.x - r * 0.15f, c.y + r * 0.7f), colors[team], 4.0f * s);
                 dl->AddLine(ImVec2(c.x - r * 0.15f, c.y + r * 0.7f), ImVec2(c.x + r, c.y - r * 0.8f), colors[team], 4.0f * s);
             }
-            const float name_size = 28.0f * s;
+            // its own points (src/room_player_points.h): those made for this team, which add up to the team's, and to their
+            // left the ones made for another team before changing, in that team's color
+            struct { char text[16]; ImU32 color; float size, width; } made[4];
+            int made_count = 0;
+            float made_width = 0.0f;
+            if (int own[4]; runtime_online_player_points(rows[i].name, own)) {
+                for (int k = 0; k < teams; ++k) {
+                    const int t = k == 0 ? team : k <= team ? k - 1 : k;   // this team first
+                    if (t != team && !own[t]) continue;
+                    auto& m = made[made_count++];
+                    std::snprintf(m.text, sizeof m.text, t == team ? "%d" : "+%d", own[t]);
+                    const auto light = [&](int shift) { return int((colors[t] >> shift & 0xff) * 6 + 255 * 4) / 10; };
+                    m.color = t == team ? IM_COL32(255, 225, 140, 255)
+                                        : IM_COL32(light(IM_COL32_R_SHIFT), light(IM_COL32_G_SHIFT), light(IM_COL32_B_SHIFT), 255);
+                    m.size = (t == team ? 24.0f : 21.0f) * s;
+                    m.width = font->CalcTextSizeA(m.size, FLT_MAX, 0.0f, m.text).x;
+                    made_width += m.width + 10.0f * s;
+                }
+            }
+            float name_size = 28.0f * s;
+            const float name_room = (column_w - 30.0f - slant - 10.0f - 40.0f) * ui.sx - made_width;
+            if (const float w = font->CalcTextSizeA(name_size, FLT_MAX, 0.0f, rows[i].name).x; w > name_room)
+                name_size *= std::max(name_room / w, 0.6f);   // a long nickname gives the numbers their place
             const ImVec2 np = at(x + 40.0f, y + 2.0f);
             const ImU32 name_color = rows[i].local ? IM_COL32(255, 150, 28, 255) : IM_COL32(255, 255, 255, 255);
             for (int ox = -1; ox <= 1; ++ox)
@@ -3903,18 +3925,15 @@ void TeamLobbyList() {
                     dl->AddText(font, name_size, ImVec2(np.x + ox * 1.5f * s, np.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230),
                                 rows[i].name);
             dl->AddText(font, name_size, np, name_color, rows[i].name);
-            // its own points, under the team's (they stay with the nickname: src/room_player_points.h)
-            if (const int own = runtime_online_player_points(rows[i].name); own >= 0) {
-                char points[16];
-                std::snprintf(points, sizeof points, "%d", own);
-                const float points_size = 24.0f * s;
-                const ImVec2 size = font->CalcTextSizeA(points_size, FLT_MAX, 0.0f, points);
-                const ImVec2 pp(origin.x + (x + column_w - 30.0f - slant - 10.0f) * ui.sx - size.x, origin.y + (y + 5.0f) * ui.sy);
+            float right = origin.x + (x + column_w - 30.0f - slant - 10.0f) * ui.sx;
+            for (int k = 0; k < made_count; ++k) {
+                const auto& m = made[k];
+                const ImVec2 pp(right - m.width, origin.y + (y + 5.0f) * ui.sy + (24.0f * s - m.size) * 0.7f);
                 for (int ox = -1; ox <= 1; ++ox)
                     for (int oy = -1; oy <= 2; ++oy)
-                        dl->AddText(font, points_size, ImVec2(pp.x + ox * 1.5f * s, pp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230),
-                                    points);
-                dl->AddText(font, points_size, pp, IM_COL32(255, 225, 140, 255), points);
+                        dl->AddText(font, m.size, ImVec2(pp.x + ox * 1.5f * s, pp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), m.text);
+                dl->AddText(font, m.size, pp, m.color, m.text);
+                right = pp.x - 10.0f * s;
             }
             y += row_h;
         }

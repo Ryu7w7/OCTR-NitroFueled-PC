@@ -2337,7 +2337,8 @@ static void apply_team_results(unsigned char *event) {
            room_points[3]);
     pthread_mutex_lock(&player_points_lock);
     for (int i = 0; i < count; ++i)
-        if (results[i].human && rank_name[i] && (uintptr_t)rank_name[i] > 0x10000) rpp_add(&player_points, rank_name[i], results[i].points);
+        if (results[i].human && rank_name[i] && (uintptr_t)rank_name[i] > 0x10000)
+            rpp_add(&player_points, rank_name[i], rank_team[i], results[i].points);
     pthread_mutex_unlock(&player_points_lock);
     draw_results();
     memcpy(team_results, results, sizeof results);
@@ -4545,10 +4546,10 @@ void runtime_online_team_text(int which, int team, char *out, size_t size) {
         out[0] = 0;
         pthread_mutex_lock(&player_points_lock);
         for (int i = 0; members > 0 && i < player_points.count && used < size; ++i) {
-            int in = player_points.player[i].points <= 0;
+            int in = rpp_total(&player_points, i) <= 0;
             for (int k = 0; k < members && !in; ++k) in = !strcasecmp(here[k], player_points.player[i].name);
             if (!in) used += (size_t)snprintf(out + used, size - used, "%s%s %d", used ? ", " : left_players_text[lang],
-                                              player_points.player[i].name, player_points.player[i].points);
+                                              player_points.player[i].name, rpp_total(&player_points, i));
         }
         pthread_mutex_unlock(&player_points_lock);
         return;
@@ -4813,12 +4814,15 @@ static void share_room_points(int teams) {
     }
 }
 
-/* For the overlay (any thread): a player's own points in this room so far, -1 = nobody has any (nothing to show). */
-int runtime_online_player_points(const char *name) {
+/* For the overlay (any thread): a player's own points in this room so far, by the team they were made for; 0 = nobody has
+ * any (nothing to show). */
+int runtime_online_player_points(const char *name, int teams[4]) {
+    memset(teams, 0, 4 * sizeof *teams);
     pthread_mutex_lock(&player_points_lock);
-    const int points = rpp_any(&player_points) ? rpp_get(&player_points, name) : -1, any = rpp_any(&player_points);
+    const int any = rpp_any(&player_points), i = any && name ? rpp_find(&player_points, name) : -1;
+    if (i >= 0) memcpy(teams, player_points.player[i].points, 4 * sizeof *teams);
     pthread_mutex_unlock(&player_points_lock);
-    return any && points < 0 ? 0 : points;
+    return any;
 }
 
 /* For the overlay (any thread): team `team`'s points in this room so far. */
