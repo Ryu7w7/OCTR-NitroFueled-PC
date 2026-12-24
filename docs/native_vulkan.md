@@ -1,17 +1,17 @@
-# Native Vulkan renderer (experimental)
+# Native Vulkan renderer
 
 A second renderer for the port, beside the shadPS4-derived one. Instead of translating the PS4
 command buffers, it hooks the game engine's own draw, clear, copy and submit calls and builds
 the frame in Vulkan directly, the way a PC engine would. It is off by default.
 
-**Status (2026-10-26): it renders the whole game correctly** (intro, menus, course select,
-races, Crash's fur), but it is **about 7% slower than the stock shadPS4 renderer** on the
-reference machine: a race runs at about 47 fps against shadPS4's 50.6 on a Ryzen 7 6800U
-(680M), plugged in, Turbo mode. Nobody has closed that gap yet. Contributions are welcome.
+**Status: it renders the whole game correctly** (intro, menus, course select, races, Crash's fur).
+Its first version (2026-10-26) was about 7% slower than the shadPS4 renderer on a Ryzen 7 6800U
+(680M). Since then v0.7.3 made its translated shaders about half as heavy and removed the hitches from
+descriptor sets, and v0.9.10 raised the FPS where the processor is the limit.
 
 ## Running it
 
-In the launcher, **Graphics engine: Native Vulkan (experimental)** (`bbport.ini` `renderer=native`).
+In the launcher, **Graphics engine: Native Vulkan** (`bbport.ini` `renderer=native`).
 The first start builds its shaders from the player's game (`scripts/native_shaders.py`, a few
 minutes). It then runs in the real mode: shadPS4 skips every draw and the native renderer draws
 the frame alone (`BB_NATIVE_VK=1 BB_VK_SHOW=1 BB_VK_ALONE=1 BB_VK_NATIVE_ONLY=1`). Without

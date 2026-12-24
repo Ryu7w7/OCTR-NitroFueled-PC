@@ -1,23 +1,25 @@
 CTR Nitro-Fueled PC - portable para Windows 10 (1903+) / 11 de 64 bits
 =====================================================================
-Port nativo de Crash Team Racing: Nitro-Fueled (PS4, CUSA13795 v1.21).
-El codigo del juego corre directamente en tu CPU y el video va por Vulkan.
+Port nativo de Crash Team Racing: Nitro-Fueled (PS4, v1.21, edicion USA o
+europea). El codigo del juego corre directamente en tu CPU y el video va por
+Vulkan o DirectX 11.
 
 REQUISITOS (no incluidos, los pones tu)
 ----------------------------------------
 1. Tu dump del juego base (carpeta CUSA13795) y de la actualizacion 1.21
-   (carpeta CUSA13795-patch). Sin archivos del juego esto no arranca.
+   (carpeta CUSA13795-patch); en la edicion europea, CUSA14876. Sin archivos
+   del juego esto no arranca.
    Que dumps sirven:
-   - Archivos descifrados de CUSA13795 (la edicion USA). El nombre de las
-     carpetas da igual; el launcher dice en verde o rojo que encontro.
+   - Archivos descifrados de CUSA13795 (USA) o CUSA14876 (Europa). El nombre
+     de las carpetas da igual; el launcher dice en verde o rojo que encontro.
    - Dump hecho desde tu PS4 con un dumper: eboot.bin, sce_module y
      sce_sys\param.sfo directamente en cada carpeta. Funciona.
    - Extraido con PS4 PKG Tool: carpetas Image0 (eboot.bin, sce_module,
      datos) y Sc0 (param.sfo). Funciona: elige la carpeta que contiene
      Image0 y Sc0 y pulsa "Preparar el juego".
    - No sirven: un .pkg sin extraer (solo la pestana DLC usa .pkg), otra
-     region o edicion (EU CUSA14876, JP...) ni archivos cifrados ("eboot.bin
-     could not be read as a decrypted PS4 executable").
+     region o edicion (JP...) ni archivos cifrados ("eboot.bin could not be
+     read as a decrypted PS4 executable").
 2. GPU con Vulkan 1.3 y sus drivers al dia.
 Python ya viene incluido (carpeta app\python\): no hay que instalar nada.
 
@@ -43,12 +45,15 @@ PUESTA EN MARCHA
    cache en data\user\ y los siguientes son rapidos).
 En la pestana Ajustes estan el limite de FPS, la pantalla completa, el
 monitor, el mando, el idioma del juego y la imagen:
+  - Motor grafico: Vulkan (el de siempre), Vulkan nativo o DirectX 11. Los
+    dos ultimos preparan sus shaders la primera vez (unos minutos).
   - Resolucion interna: de 480p (PCs modestos) a 4K nativo; por encima
     de 1080p la imagen sale en 4K (en pantallas 1080p suaviza los bordes).
     Necesita reiniciar el juego (el menu lo hace).
   - Escalado (uno a la vez, se cambia en vivo): AMD FSR 1 (por defecto,
     escalado espacial ligero), AMD FSR 3 (experimental, cualquier GPU) o
-    NVIDIA DLSS (experimental, tarjetas RTX; sus archivos vienen incluidos).
+    NVIDIA DLSS (experimental, tarjetas RTX; su archivo, de 59 MB, se
+    descarga la primera vez).
     FSR 3 y DLSS reconstruyen detalle con varios cuadros; si ves estelas,
     vuelve a FSR 1.
   - Con DLSS: Calidad de DLSS (Automatica = la resolucion interna; DLAA,
@@ -57,8 +62,9 @@ monitor, el mando, el idioma del juego y la imagen:
     de DLSS (Transformer recomendado; Transformer K, el preset K en todos
     los modos, mas ligero en Rendimiento y Ultra rendimiento; o CNN mas
     ligero).
-  - Idioma del juego (Ajustes > Consola): ingles, espanol latinoamericano,
-    frances y portugues de Brasil (los que trae esta version del juego).
+  - Idioma del juego (Ajustes > Consola): los que trae tu edicion. USA:
+    ingles, espanol latinoamericano, frances y portugues de Brasil. Europa:
+    ingles, espanol de Espana, frances, aleman, italiano y arabe.
 En Parches, los
 parches del juego; en Guardados, copias de seguridad e importar partidas;
 en DLC, tus paquetes DLC de PS4 (.pkg), opcionales: el juego funciona
@@ -120,7 +126,8 @@ segun su licencia (app\licenses\NVIDIA-DLSS-SDK-LICENSE.txt); app\bin\sacredfire
 es el puente de IFreemz (MIT). NVIDIA, DLSS y GeForce RTX son marcas de
 NVIDIA Corporation. Sin afiliacion con NVIDIA ni AMD.
 
-Proyecto: https://github.com/GetLostIn/CTR-NitroFueled-PC
+Proyecto: https://github.com/Ryu7w7/OCTR-NitroFueled-PC, a partir de
+https://github.com/GetLostIn/CTR-NitroFueled-PC
 Sin afiliacion con Sony, Activision o Beenox. Necesitas tu propia copia
 del juego. Licencia GPL v2 o posterior: ver app\LICENSE. Las librerias de app\bin\
 (SDL3, FFmpeg, x264, x265...) y sus licencias estan en app\licenses\THIRD-PARTY.txt.

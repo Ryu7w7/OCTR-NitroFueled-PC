@@ -45,7 +45,7 @@ release steps are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 ## Build and run
 
 ```bash
-git clone --recursive https://github.com/T3CHNOLOG1C/SacredFire.git && cd SacredFire
+git clone --recursive https://github.com/Ryu7w7/OCTR-NitroFueled-PC.git && cd OCTR-NitroFueled-PC
 bash build.sh                        # out/sacredfire and out/gpu/libbbgpu.so (~40 CPU-minutes)
 BB_GAME_DIR=/path/to/CUSA13795 bash run.sh
 ```
@@ -110,7 +110,7 @@ until a folder passes the game check.
 
 The [desktop build guide](../docs/MANUAL_BUILDS.md) has the GitHub Actions workflow, Nix
 commands, version checks, Windows ZIP steps, and output checks. Maintainers: follow the
-[release instructions for Ryu](../docs/shared-launcher.md#release-instructions-for-ryu) for
+[release instructions for Ryu](../docs/shared-launcher.md#releases-and-upgrades) for
 every AppImage release.
 
 ## Environment variables

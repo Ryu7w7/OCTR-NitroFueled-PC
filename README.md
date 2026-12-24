@@ -11,21 +11,22 @@
 
 # OCTR
 
-**Crash Team Racing: Nitro-Fueled (PS4, CUSA13795 v1.21) running natively on Windows and Linux,
-with online play on a community server.**
+**Crash Team Racing: Nitro-Fueled (PS4, v1.21, USA and European editions) running natively on Windows
+and Linux, with online play on a community server.**
 
 This is the online fork of
 [GetLostIn's CTR-NitroFueled-PC](https://github.com/GetLostIn/CTR-NitroFueled-PC), the Windows
 build of [SacredFire](https://github.com/T3CHNOLOG1C/SacredFire), the native Linux port of the
 game by T3CHNOLOG1C. The game's own x86-64 code runs directly on the CPU, a small runtime
 replaces the PS4 system libraries, and a renderer derived from shadPS4 translates the PS4 GPU
-work to Vulkan. The Windows layer (loader, memory, TLS, exceptions, files, timers) comes from
-Supermedo's Windows port of bbport; see
+work to Vulkan. There are two more engines to choose from: native Vulkan and, on Windows,
+DirectX 11 ([Graphics](#graphics)). The Windows layer (loader, memory, TLS, exceptions, files,
+timers) comes from Supermedo's Windows port of bbport; see
 [packaging/windows/README.md](packaging/windows/README.md).
 
-On top of that, this fork adds online play: public races, private rooms, groups, friends and the
-Pit Stop through the RyuNET server, with your own nickname, Discord account linking and Discord
-invites.
+On top of that, this fork adds online play through the RyuNET server: public races, Ranked, private
+rooms, groups, friends, chat, clans, replays and the Pit Stop, with your own nickname, Discord
+account linking and Discord invites.
 
 > **No game files are included.** You need your own dump of the game and its 1.21 update. Both
 > builds of the 1.21 update work: the one for firmware 5.05 (the reference) and the one for
@@ -55,7 +56,7 @@ invites.
 That covers menus, Adventure and Arcade, races, sound, cutscenes, Xbox/SDL controllers and
 keyboard, saving, the community patches (60 FPS, no motion blur), restart from the in-game menu,
 and the game's DLC from your own packages (optional). Internal resolution goes from 480p to native
-4K, with AMD FSR 1 or temporal upscaling (AMD FSR 3.1, or NVIDIA DLSS on RTX cards;
+4K, with AMD FSR 1 or temporal upscaling (AMD FSR 3.1 or 4, or NVIDIA DLSS on RTX cards;
 experimental). The FPS limit keeps the game at 60 by default and goes up to 240, or takes a custom
 value such as 75 for a 75 Hz screen.
 
@@ -70,7 +71,8 @@ executable layouts keep the game's original progression.
 
 ## Quick start
 
-Both builds need a Vulkan 1.3 GPU and your own dump of the game and its 1.21 update.
+Both builds need a Vulkan 1.3 GPU and your own dump of the game and its 1.21 update. The first
+start downloads the port's own content and the new tracks, once (about 2 GB).
 
 ### Windows
 
@@ -78,17 +80,16 @@ Both builds need a Vulkan 1.3 GPU and your own dump of the game and its 1.21 upd
    [Releases](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases) and unzip it anywhere.
 2. Open **`Crash™ Team Racing Nitro-Fueled.exe`** (`CTR-NitroFueled-PC.exe` before v0.5.1). This
    is the launcher.
-3. Choose your `CUSA13795` (base game) and `CUSA13795-patch` (update 1.21) folders, press
-   *Prepare the game* once, then *Play*. The merge uses hard links, so it takes no extra disk
-   space.
+3. Choose your `CUSA13795` (base game) and `CUSA13795-patch` (update 1.21) folders (`CUSA14876` in
+   the European edition), press *Prepare the game* once, then *Play*. The merge uses hard links, so
+   it takes no extra disk space.
 
 Python is bundled.
 
 ### Linux and Steam Deck
 
-Download the AppImage from the same Releases page. The v0.5 asset is
-`SacredFire-x86_64.AppImage`; automated releases use `SacredFire-<version>-x86_64.AppImage`. Data,
-saves and the nickname key live in `~/.local/share/sacredfire`.
+Download `SacredFire-<version>-x86_64.AppImage` from the same Releases page, make it executable and
+open it. Data, saves and the nickname key live in `~/.local/share/sacredfire`.
 
 Linux releases use the shared Windows/Linux launcher. Updating an older GTK AppImage opens the
 native launcher and imports existing preferences; later updates keep using the native launcher.
@@ -110,6 +111,13 @@ Steam Deck notes:
 - MangoHud is bundled (launcher switch) and drawn once even when a system MangoHud or Steam's
   overlay is on.
 
+### The Windows folder
+
+Since v0.9.10 the program and your files are kept apart: `app\` is the program, replaced by every
+update, and `data\` is yours (settings, saves, mods, DLC, downloads and logs), never touched by one.
+The first start after v0.9.9 or earlier moves your files into `data\` by itself. What each folder
+holds: [docs/FOLDER_LAYOUT.md](docs/FOLDER_LAYOUT.md).
+
 ### Updating
 
 The launcher asks GitHub for the latest release every time it starts, and the line under its
@@ -118,13 +126,12 @@ Updating from the launcher keeps every setting and save.
 
 **From the launcher**
 
-- *Windows:* the launcher downloads the release's portable ZIP into `update\`, checks its size and
-  SHA-256, unpacks it over the folder and restarts itself. Your files are never written: `user\`,
-  `bbport.ini`, `launcher.ini` and `ryunet_online.key` stay as they are. Every file it replaces is
-  moved aside first, so a failed or interrupted update is rolled back and the folder keeps
-  working. Close the game first (the launcher refuses to update while it runs). With the
-  automatic install on (Settings, off by default) the update starts by itself; otherwise press
-  the button.
+- *Windows:* the launcher downloads the release's portable ZIP into `data\update\`, checks its size
+  and SHA-256, replaces the program and restarts itself. Your files in `data\` stay as they are.
+  Every file it replaces is moved aside first, so a failed or interrupted update is rolled back and
+  the folder keeps working. Close the game first (the launcher refuses to update while it runs).
+  With the automatic install on (Settings, off by default) the update starts by itself; otherwise
+  press the button.
 - *Linux:* the new AppImage is downloaded next to the running one as a `.part` file, checked
   against the size and SHA-256 of the release, made executable and put in place of the running
   AppImage — same path and name, so desktop entries and the Steam shortcut
@@ -135,8 +142,11 @@ Updating from the launcher keeps every setting and save.
 **Manual**
 
 - *Windows:* unzip the new `CTR-NitroFueled-PC-portable-<version>-windows.zip` over your folder;
-  the player files listed above are not in the ZIP, so they survive. Updating into a different
-  folder means copying `user\`, `bbport.ini`, `launcher.ini` and `ryunet_online.key` across.
+  your files are not in the ZIP, so they survive. In a new folder, the launcher offers to bring the
+  settings, nickname, saves, trophies and DLC of the old one (at its first start, or later in
+  **Tools → Data**); mods are copied by hand, into `data\mods\`.
+- *Windows, from v0.9.9 or earlier in a folder with a very long path:* the launcher's update can fail
+  or offer the same version again. Unzip the ZIP yourself in a short one, such as `C:\Games\OCTR`.
 - *Linux:* download the release AppImage, `chmod +x` it and replace the AppImage you run, in the
   same path (a Steam shortcut points at `~/.local/share/sacredfire/SacredFire.AppImage`). Saves,
   settings and the nickname key live in `~/.local/share/sacredfire` and are not part of the
@@ -145,13 +155,26 @@ Updating from the launcher keeps every setting and save.
 ## Online
 
 Online is on by default and connects to the community server **octr.ryu7w7.xyz** (RyuNET, a
-Demonware server written for this game). From the game's own menus you can:
+Demonware server written for this game). It needs an up-to-date version: the server says so when
+yours is too old. From the game's own menus you can:
 
 - race in public matches with other players, alone or with your group;
-- create private rooms and invite your friends;
-- see your friends list in the game;
+- play Ranked, Normal or Itemless, with MMR, ranks, seasons and a Hall of Fame (it needs a linked
+  Discord or Steam account);
+- create private rooms and invite your friends, with modes such as Cup, teams, Itemless, N. Sane and
+  Elimination;
+- keep racing when the host leaves: another player becomes the host, in the room or in the middle of
+  the race;
+- use the text and voice chat in rooms and races, and send messages to your friends;
+- watch your friends' races live and your own replays, and from the leaderboards watch a record's
+  replay or race its ghost;
+- race on the new tracks: Baku Christmas, Neo City and Wumpa Ravine;
+- follow the Grand Prix seasons, with their challenges and rewards;
 - buy items in the Pit Stop, with the items bought on the server or with the ones already unlocked
   in your own save (launcher: Online tab).
+
+Clans are made on [the website](https://octr.ryu7w7.xyz/clanes/); their tag shows in front of your
+name in the game.
 
 ### Nickname
 
@@ -198,8 +221,8 @@ connections (strict NAT, mobile data, carrier-grade NAT) cannot reach some other
 Turn online off in the launcher's Online tab, or set `BB_ONLINE=0`. The server address can be
 changed there too, to play on your own RyuNET server (see [Development](#development)).
 
-This is a non-commercial fan project. It does not accept donations and sells nothing; online play
-is free and the same for everyone. You need your own copy of the game.
+This is a non-commercial fan project. It sells nothing, and online play is free and the same for
+everyone. You need your own copy of the game.
 
 ## Which game dumps work
 
@@ -227,27 +250,38 @@ Notes:
   With v0.2.1, first copy everything in `Image0` to that folder and everything in `Sc0` to a new
   `sce_sys` folder in it.
 - Both builds of the 1.21 update work: the one for firmware 5.05 and the one for 6.72+.
-- If something fails, the launcher's log and `user\last_run.log` say which file is missing. Attach
-  `last_run.log` when you [open an issue](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/issues).
+- If something fails, the launcher's log and `last_run.log` (in `data\` on Windows, in
+  `~/.local/share/sacredfire` on Linux) say which file is missing. Attach `last_run.log` when you
+  [open an issue](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/issues).
 
 ## Settings
 
 The launcher has pages for the game folder, game patches, FPS limit, graphics, display, monitor,
 gamepad, keyboard, saves, DLC, achievements, mods and tools. Its own interface is available in
-English, Spanish, Portuguese (Brazil), French, German, Italian, Japanese, Simplified Chinese and
-Russian.
+English, Spanish, Portuguese (Brazil), French, German, Italian, Japanese, Simplified Chinese,
+Russian and Indonesian. Everything is saved in the data folder: `data\` on Windows,
+`~/.local/share/sacredfire` on Linux.
 
 ### Graphics
 
+- **Graphics engine** (applies when the game starts):
+  - *Vulkan (shadPS4)*, the default.
+  - *Native Vulkan* draws the game straight with Vulkan, without emulating the PS4's GPU: more FPS
+    and fewer hitches. The first time it builds its shaders from your copy of the game (a few
+    minutes).
+  - *DirectX 11* (Windows) also prepares its shaders the first time (about 3 minutes).
 - **Internal resolution**: the size the game draws its 3D scene at. 480p and 720p for modest PCs;
   1440p to 2160p output a 4K picture, which also smooths edges on a 1080p screen. It needs a
   restart unless *Live resolution changes* is enabled in the in-game menu (Insert).
 - **Upscaling**, one at a time, switched live:
   - **AMD FSR 1** (default): a sharper spatial enlargement than the game's own stretch.
-  - **AMD FSR 3** (experimental, any GPU) and **NVIDIA DLSS** (experimental, GeForce RTX; the
-    files come in the package): temporal upscaling that rebuilds detail over several frames from
-    the game's depth and motion, and works as anti-aliasing at the same resolution. Turn them off
-    if you see trails.
+  - **AMD FSR 3** (experimental, any GPU), **AMD FSR 4** (experimental, a GPU with INT8 support and
+    its model files, which are not included) and **NVIDIA DLSS** (experimental, GeForce RTX; its
+    59 MB file is downloaded the first time): temporal upscaling that rebuilds detail over several
+    frames from the game's depth and motion, and works as anti-aliasing at the same resolution. Turn
+    them off if you see trails.
+  - FSR 3 and FSR 4 need the Vulkan (shadPS4) engine. Native Vulkan has FSR 1 and DLSS, and
+    DirectX 11 has no upscaling.
 - **With DLSS**:
   - *DLSS quality*: Auto follows the internal resolution; DLAA, Quality, Balanced, Performance
     and Ultra Performance render at NVIDIA's share of the *DLSS output*, 1080p or 4K, after a
@@ -255,6 +289,8 @@ Russian.
   - *DLSS model*: Transformer (recommended; NVIDIA's default preset per mode, K for DLAA,
     Quality and Balanced, M for Performance, L for Ultra Performance), Transformer K (preset K
     in every mode, lighter than M and L) or the lighter CNN (preset E).
+- **Low latency** (in-game menu, Performance; off by default): NVIDIA Reflex or AMD Anti-Lag 2, where
+  the graphics driver has it.
 
 ### Game language
 
@@ -265,8 +301,8 @@ Spanish, French, German, Italian and Arabic.
 ### In-game menu
 
 Insert, or L3+R3 on the pad, opens the port's menu: game patches, controller ports for split
-screen, FPS limit, fullscreen, FPS counter and menu language. It is saved to `bbport.ini`; patches
-apply after a restart.
+screen, FPS limit, low latency, fullscreen, FPS counter and menu language. It is saved to
+`bbport.ini`; patches apply after a restart.
 
 ### Controllers
 
@@ -282,9 +318,9 @@ rebinds gamepad buttons).
 
 ### Achievements
 
-The game's trophies unlock as on a PS4. Each one is kept in `user\trophies\<TITLE_ID>\unlocked.txt`
-with its date, shows a notice over the game, and the platinum comes once all the others are. The
-launcher's Achievements tab shows them with their pictures (from `sce_sys\trophy\trophy00.trp`),
+The game's trophies unlock as on a PS4. Each one is kept in the data folder, in
+`user\trophies\<TITLE_ID>\unlocked.txt`, with its date, shows a notice over the game, and the
+platinum comes once all the others are. The launcher's Achievements tab shows them with their pictures (from `sce_sys\trophy\trophy00.trp`),
 progress, dates and a reset with a backup. Names, descriptions and grades are encrypted in the
 game with the PS4's trophy key, which this port does not include: with your own key (the same
 shadPS4 uses; paste it, or import it from shadPS4's `keys.json`) they are decrypted as shadPS4
@@ -299,8 +335,8 @@ does and kept in `trophies.tsv`.
 ### Mods
 
 The Mods page lists built-in patches first, followed by installed add-ons. Add `.pak`, `.zip`,
-`.xml` files or an unpacked folder to `mods/` in the data directory, with Add files / Add folder
-or by copying them there and pressing Reload. Manifest packages can combine assets and executable
+`.xml` files or an unpacked folder to `mods/` in the data folder (`data\mods\` on Windows), with
+Add files / Add folder or by copying them there and pressing Reload. Manifest packages can combine assets and executable
 patches under one switch; creator descriptions appear when the card's chevron is expanded. The
 legacy `patches/` folder is still read. See the
 [creator and packaging guide](docs/mod-packaging.html) and
@@ -376,7 +412,7 @@ This fork stands on the work of:
   DLSS bridge (MIT, `dlss_bridge/`) and NGX loader this fork uses.
 - [FireBurn](https://github.com/FireBurn/FSR-Vulkan): AMD FidelityFX FSR 3.1 on Vulkan (MIT).
 - NVIDIA DLSS: `nvngx_dlss.dll` from the [NVIDIA DLSS SDK](https://github.com/NVIDIA/DLSS),
-  redistributed under its license (in `licenses\` of the package). NVIDIA, the NVIDIA logo, DLSS
+  redistributed under its license (in `app\licenses\` of the package). NVIDIA, the NVIDIA logo, DLSS
   and GeForce RTX are trademarks and/or registered trademarks of NVIDIA Corporation. The GPL
   program contains no NVIDIA code: it loads the separate bridge DLL when present.
 - [GetLostIn](https://github.com/GetLostIn): the Windows port of SacredFire, with Claude
@@ -411,7 +447,7 @@ Import names from shadPS4's aerolib list.
 ## Recent releases
 
 - [v0.9.10](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.10): online rooms go on
-  with a new host when theirs leaves; new track Barranco Wumpa (Tacho), Baku Christmas updated and Neo
+  with a new host when theirs leaves; new track Wumpa Ravine (Tacho), Baku Christmas updated and Neo
   City in place of Neo Bowser City; six shop karts with their own engine sounds; friend messages; watch a
   record's replay or race its ghost; DirectX 11 faster and no longer experimental; the program and your
   files in separate folders.

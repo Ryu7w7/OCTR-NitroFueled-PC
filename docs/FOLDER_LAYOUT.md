@@ -1,4 +1,4 @@
-# The portable folder (Windows, 1.0.0)
+# The portable folder (Windows, since v0.9.10)
 
 ```
 CTR-NitroFueled-PC-portable\
