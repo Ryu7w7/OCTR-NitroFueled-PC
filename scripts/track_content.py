@@ -83,15 +83,20 @@ def packages(root=None):
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f'Content: a package skipped ({error})')
     ids = {m['id'] for _folder, m in found}
+    try:
+        listed = {t.get('id') for t in json.loads((tracks.parent / MANIFEST_COPY).read_text(encoding='utf-8'))['tracks']}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        listed = set()
     for old, new in RENAMED.items():
         if {old, new} <= ids:
             # both folders here (the update, or a server that still has the old one): the one its list names
-            try:
-                listed = {t.get('id') for t in json.loads((tracks.parent / MANIFEST_COPY).read_text(encoding='utf-8'))['tracks']}
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                listed = set()
             drop = new if old in listed and new not in listed else old
             found = [(folder, m) for folder, m in found if m['id'] != drop]
+    if listed:
+        # a track the server took away: the other players no longer have it. Its files stay (SYNC_STATE says
+        # they came from the server); a track put here by hand has no such file and stays in the game.
+        found = [(folder, m) for folder, m in found if m['id'] in listed or m['id'] in RENAMED
+                 or not (folder / SYNC_STATE).is_file()]
     return found
 
 
