@@ -410,6 +410,11 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.10](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.10): online rooms go on
+  with a new host when theirs leaves; new track Barranco Wumpa (Tacho), Baku Christmas updated and Neo
+  City in place of Neo Bowser City; six shop karts with their own engine sounds; friend messages; watch a
+  record's replay or race its ghost; DirectX 11 faster and no longer experimental; the program and your
+  files in separate folders.
 - [v0.9.9](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.9): Grand Prix rewards
   window, Nitro Fill Up, "+X%" bonus items and a daily Nitro boost; Hatsune Miku's own invincibility
   mask with her song; Peru flag sticker; Baku Christmas and Neo Bowser City in every online room; faster

@@ -39,19 +39,19 @@ COMPONENTS = {
     'dlss': [('bin/nvngx_dlss.dll', 58956912, 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e')],
     'dxc': [('bin/dxc/dxc.exe', 1359640, 'aa7965b3763d9c710baaa5a28cedcc633449962a75d1391d161a85304a41b3e2'),
             ('bin/dxc/dxcompiler.dll', 22274872, '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59')],
-    'content-usa': [('content/packs/octr-content-usa-1.5.7.zip', 398178772,
-                     '875588dfbe6cc37570fe3cd66c58d5d254d5afdcfd71a22c8a8953cde6b63988')],
-    'content-eu': [('content/packs/octr-content-eu-1.5.7.zip', 400257207,
-                    '9c3be7ebc6a94e04210c7cd7180e9ba13ce82c564263ab7b5295d33148d17363')],
+    'content-usa': [('content/packs/octr-content-usa-1.5.14.zip', 435134453,
+                     'b0b35f13df41d6c2f1bbf17de71cb326855c8c432fc412e7684c73a87619c742')],
+    'content-eu': [('content/packs/octr-content-eu-1.5.14.zip', 437148187,
+                    '73cbc1882dc3c0f5a461196c18b40650c6eec1eec36129034ed97a84b8fc7ef3')],
 }
 # Linux's own (the same names): DLSS, and the content packages.
 LINUX_COMPONENTS = {
     'dlss': [('bin/libnvidia-ngx-dlss.so.310.9.16', 59481944,
               '30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6')],
-    'content-usa': [('content/packs/octr-content-usa-1.5.7.zip', 398178772,
-                     '875588dfbe6cc37570fe3cd66c58d5d254d5afdcfd71a22c8a8953cde6b63988')],
-    'content-eu': [('content/packs/octr-content-eu-1.5.7.zip', 400257207,
-                    '9c3be7ebc6a94e04210c7cd7180e9ba13ce82c564263ab7b5295d33148d17363')],
+    'content-usa': [('content/packs/octr-content-usa-1.5.14.zip', 435134453,
+                     'b0b35f13df41d6c2f1bbf17de71cb326855c8c432fc412e7684c73a87619c742')],
+    'content-eu': [('content/packs/octr-content-eu-1.5.14.zip', 437148187,
+                    '73cbc1882dc3c0f5a461196c18b40650c6eec1eec36129034ed97a84b8fc7ef3')],
 }
 if os.name != 'nt':
     COMPONENTS = LINUX_COMPONENTS
