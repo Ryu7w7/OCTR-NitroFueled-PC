@@ -49,7 +49,11 @@ int eosp_take_announce(const uint8_t *data, size_t len, uint32_t ip, uint16_t po
                        char *id, int *learned);
 /* The peer's id: 1 when known. */
 int eosp_peer_id(uint32_t ip, uint16_t port, char *id);
-/* The address of the peer with this id: 1 when known. */
+/* The game sent a datagram to this peer. */
+void eosp_on_game_send(uint32_t ip, uint16_t port, uint64_t now_ms);
+/* The address of the peer with this id: 1 when known. A PC behind a strict NAT has two, the one the
+ * server sees and the one its direct packets come from, and announces itself from both: the one the
+ * game sends to, else the one of its tunnelled packets (the game drops datagrams from the other). */
 int eosp_peer_addr(const char *id, uint32_t *ip, uint16_t *port);
 /* A datagram from this peer came through EOS. */
 void eosp_on_rx(uint32_t ip, uint16_t port, uint64_t now_ms);

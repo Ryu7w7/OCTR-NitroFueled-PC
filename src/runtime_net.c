@@ -1009,6 +1009,7 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
     }
     note_game_peer(vs, to ? &sin : NULL);
     if (to && vs->tunnel) {
+        eosp_on_game_send(sin.sin_addr.s_addr, ntohs(sin.sin_port), now_ms());
         /* the game's own rate to its peers, every 10 s while it sends (not to the server) */
         static uint64_t since;
         static unsigned sent, bytes;
