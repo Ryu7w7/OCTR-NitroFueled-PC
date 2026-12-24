@@ -1,6 +1,7 @@
 /* Offline regression test. Compile with GCC -O2 -fwhole-program -pthread -Isrc.
  * A native connection switch can add a replication peer before it returns. */
 #include "../src/runtime_public_itemless.c"
+volatile unsigned runtime_memory_changes; /* mock guest mapping generation */
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 int runtime_replay_race_active(void) { return 1; }

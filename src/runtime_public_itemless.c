@@ -6,6 +6,8 @@
 #include "runtime.h"
 #include "runtime_http.h"
 #include "runtime_json.h"
+#include "runtime_track_time.h"
+#include "runtime_track_path.h"
 #include "runtime_hall_of_fame.h"
 #include "runtime_np_online.h"
 #include "runtime_ranked.h"
@@ -108,6 +110,7 @@ static _Thread_local uint64_t race_switch_departed;
 static int (ABI *native_remove_player_original)(void *,void *);
 static uint64_t (ABI *native_peer_leave_original)(void *);
 static unsigned char *party_trace_image;
+static size_t image_bytes;
 static void (ABI *native_join_match_host)(void *, uint64_t, const char *, const char *);
 static unsigned char *race_join_state_call;
 static void *race_join_old_connection, *race_join_old_peer;
@@ -213,6 +216,13 @@ static int vote_restore_screen;
 static uint64_t vote_restore_after;
 static int vote_locked_pick; /* 1..3, zero until native selection is final */
 static int vote_recovered, vote_raced, vote_grid_committed;
+/* Only the game thread reads the actual race timer. The HTTP worker
+ * exchanges snapshots under mode_lock and never calls into the game. */
+static struct GridProgress {
+    uint64_t since, pending, leader;
+    int moving, returning;
+} grid_progress;
+extern float rr_race_clock(void);
 static int64_t vote_elapsed=-1;
 static uint64_t vote_epoch;
 /* Slot is a UI hint. A late entrant may have drawn a different third
@@ -222,6 +232,7 @@ static int vote_observed_pick;
 static struct VoteChoice { uint64_t pid; int slot; } vote_local, vote_choices[8];
 static uint64_t vote_member_ids[8];
 static void forget_ballot_locked(void) {
+    grid_progress=(struct GridProgress){0};
     ++vote_epoch;
     vote_listener_hint=vote_listener_until=vote_back_until=0;
     vote_transport_until=vote_paused_at=vote_paused_host=vote_restore_after=0;
@@ -1368,7 +1379,10 @@ static int ranked_grid_gate(uint64_t seed,int humans,int minimum,int commit) {
         !room_left_reported && !queue_abort_pending && !local_race_quitting;
     /* Native loading sends the same GUI close as a failed peer. Record
      * permission on this ballot before the synchronous native callback. */
-    if (ok && commit) vote_grid_committed=1;
+    if (ok && commit) {
+        if (!vote_grid_committed) grid_progress=(struct GridProgress){0};
+        vote_grid_committed=1;
+    }
     pthread_mutex_unlock(&ranked_clock_lock);
     pthread_mutex_unlock(&mode_lock);
     return ok;
@@ -1703,6 +1717,73 @@ static void observe_paused_host_locked(uint64_t room,uint64_t epoch,uint64_t pid
     vote_listener_until=now+9000;
     fprintf(stderr,"Ranked guest recovery: room %" PRIu64 " requesting missed listener pid=%" PRIu64 "\n",room,pid);
 }
+/* room_alive_busy serialises the snapshot until the worker finishes. */
+static struct LapRace grid_sample;
+static int grid_phase;
+enum { GRID_NONE, GRID_WAIT, GRID_STUCK, GRID_GO, GRID_BACK };
+
+/* Only a previously bound guest may ask to reattach to the SAME host.
+ * An ordinary host departure continues through the election path. */
+static int retry_peer_locked(struct LapRace race) {
+    return race.room && race.host && race_handoff_departed_pid && handoff_host_lost &&
+        !entry_private && !matchmaking_created && !pending_host_room && !race_join_room &&
+        guest_binding.room==race.room && guest_binding.host==race.host &&
+        guest_binding.serial && guest_binding.connection && !local_race_quitting;
+}
+
+static int grid_sample_locked(uint64_t room, uint64_t now, int racing, int loading, float seconds) {
+    struct GridProgress *g=&grid_progress;
+    grid_sample=lap_race_locked(room);
+    if (!grid_sample.host || entry_private) return GRID_NONE;
+    if (!racing) {
+        g->since=g->pending=0;
+        return g->returning && g->leader==grid_sample.host ? GRID_BACK : GRID_NONE;
+    }
+    if (seconds>0 || (same_lap_race(grid_sample,local_lap_race) && local_laps.count)) {
+        if (!g->moving) fprintf(stderr,"Ranked grid: room %" PRIu64 " clock running\n",room);
+        g->moving=1;
+        g->pending=g->since=0;
+    }
+    if (g->moving) return GRID_GO;
+    if (loading || !isfinite(seconds) || seconds!=0 || g->returning || !native_return_to_lobby) {
+        g->since=g->pending=0;
+        return GRID_NONE;
+    }
+    if (!g->since || now<g->since) {
+        g->since=now;
+        fprintf(stderr,"Ranked grid: room %" PRIu64 " loaded, waiting for start\n",room);
+    }
+    if (race_join_room || pending_host_room || handoff_host_lost) return GRID_WAIT;
+    return now-g->since>=35000 ? GRID_STUCK : GRID_WAIT;
+}
+static void grid_receive_locked(struct LapRace request, uint64_t host, uint64_t sent,
+                                uint64_t now, const char *body) {
+    if (grid_phase!=GRID_STUCK || !host || now<sent || now-sent>2500 ||
+        !same_lap_race(request,grid_sample) || host!=request.host || host!=grid_sample.host ||
+        grid_progress.moving || grid_progress.returning || !grid_progress.since ||
+        vote_number(runtime_json_field(body,"grid_retry"),0)!=request.seed) return;
+    const struct LapRace current=lap_race_locked(request.room);
+    if (!same_lap_race(current,request) || current.host!=host) return;
+    grid_progress.pending=now;
+    grid_progress.leader=host;
+}
+static int grid_retry_locked(uint64_t room,uint64_t now,float seconds) {
+    struct GridProgress *g=&grid_progress;
+    const uint64_t at=g->pending;
+    g->pending=0;
+    const struct LapRace race=lap_race_locked(room);
+    if (!at || now<at || now-at>1500 || !race.host || race.host!=g->leader ||
+        !g->since || now<g->since || now-g->since<35000 || g->moving || g->returning ||
+        seconds!=0 || race_join_room || pending_host_room || handoff_host_lost ||
+        !native_return_to_lobby || entry_private ||
+        (same_lap_race(race,local_lap_race) && local_laps.count)) return 0;
+    g->returning=1;
+    vote_grid_committed=vote_raced=0;
+    pthread_mutex_lock(&ranked_clock_lock);
+    ranked_clock_at=grid_sample_seed=0;
+    pthread_mutex_unlock(&ranked_clock_lock);
+    return 1;
+}
 static void *room_alive_worker(void *arg) {
     const uint64_t room = (uint64_t)(uintptr_t)arg;
     const char *me = runtime_np_get_online_name();
@@ -1728,12 +1809,31 @@ static void *room_alive_worker(void *arg) {
                 snprintf(target+used,sizeof target-used,"&bound_host=%" PRIu64,guest_binding.host);
             }
             lap_request=append_laps_locked(room,target,sizeof target);
+            if (grid_phase>=GRID_WAIT && grid_phase<=GRID_GO && same_lap_race(lap_request,grid_sample) &&
+                lap_request.host==grid_sample.host) {
+                size_t used=strlen(target);
+                snprintf(target+used,sizeof target-used,"&grid=%s",
+                         grid_phase==GRID_GO ? "go" : grid_phase==GRID_STUCK ? "stuck" : "wait");
+                if (grid_phase==GRID_GO && retry_peer_locked(lap_request)) {
+                    used=strlen(target);
+                    snprintf(target+used,sizeof target-used,"&rejoin_host=%" PRIu64,lap_request.host);
+                } else if (grid_phase==GRID_GO && matchmaking_created && !pending_host_room &&
+                           !handoff_host_lost && race_handoff_departed_pid && host_attempt_until>sent+7000) {
+                    used=strlen(target);
+                    snprintf(target+used,sizeof target-used,"&rejoin_ready=%" PRIu64,lap_request.seed);
+                }
+            }
             pthread_mutex_unlock(&mode_lock);
         } else {
             pthread_mutex_lock(&mode_lock);
             epoch=vote_epoch;
             sampled_seed=vote_seed;
             append_ballot_locked(room,target,sizeof target);
+            if (grid_phase==GRID_BACK && grid_progress.returning &&
+                same_lap_race(grid_sample,lap_race_locked(room))) {
+                size_t used=strlen(target);
+                snprintf(target+used,sizeof target-used,"&grid_back=%" PRIu64,grid_sample.seed);
+            }
             pthread_mutex_unlock(&mode_lock);
         }
         const int status = runtime_ryunet_request("GET", target, body, sizeof body);
@@ -1769,6 +1869,14 @@ static void *room_alive_worker(void *arg) {
                     }
                 }
                 receive_bound_peers_locked(room,serial,pid,sent,answered,body);
+                grid_receive_locked(lap_request,pid,sent,answered,body);
+                if (pid && lap_request.host==pid && matchmaking_created && !pending_host_room &&
+                    !entry_private && !handoff_host_lost && race_handoff_departed_pid &&
+                    answered>=sent && answered-sent<2500 && grid_phase==GRID_GO &&
+                    pid==race_lobby_host_pid && same_lap_race(lap_request,lap_race_locked(room)) &&
+                    vote_number(runtime_json_field(body,"rejoin_window"),0)==lap_request.seed &&
+                    host_attempt_until<answered+16000)
+                    __atomic_store_n(&host_attempt_until,answered+16000,__ATOMIC_RELEASE);
                 receive_laps_locked(lap_request,sent,answered,body);
                 pthread_mutex_unlock(&mode_lock);
             }
@@ -1828,6 +1936,11 @@ static void poll_room_alive(uint64_t room, uint64_t now) {
     if (!room || now < room_alive_after ||
         __atomic_exchange_n(&room_alive_busy, 1, __ATOMIC_SEQ_CST)) return;
     room_alive_racing=runtime_replay_race_active();
+    const int loading=room_alive_racing && runtime_level_loading();
+    const float seconds=room_alive_racing && !loading ? rr_race_clock() : 0;
+    pthread_mutex_lock(&mode_lock);
+    grid_phase=grid_sample_locked(room,now,room_alive_racing,loading,seconds);
+    pthread_mutex_unlock(&mode_lock);
     if (room_alive_racing) __atomic_store_n(&had_public_race,1,__ATOMIC_RELEASE);
     room_alive_after = now + 1000;
     pthread_t thread;
@@ -2395,16 +2508,19 @@ static void poll_handoff_masks(uint64_t room,uint64_t now) {
  *
  * The low 12 ID bits index the game's 4096 CEntity slots (0xc04525).
  * Publish native delivery across dispatcher threads. Only the game thread
- * may make up a missing update, and only for a previously observed mover. */
+ * may make up a missing update. Identify live controllers by behaviour and
+ * engine type, never by a map name or an assumed cycle duration. */
+const char *rr_current_level(void);
 typedef void (ABI *MotionUpdate)(void *,void *);
 static MotionUpdate motion_update_original;
 static void **motion_clock, **motion_meta, **motion_item_meta, **motion_kart_meta;
 static void *motion_types[3]; /* first vtable entry of spline, rotation, bob */
+static void *motion_velocity_type; /* owned by gameplay, never advance it here */
 enum { MOTION_SLOTS=4096 };
 struct MotionStamp {
     uintptr_t component;
     uint64_t generation;
-    uint32_t id;
+    uint32_t id, native_seen;
     uint64_t update; /* low word: simulation frame. High word: source. */
 };
 static const uint64_t motion_local=UINT64_C(1)<<32;
@@ -2414,35 +2530,253 @@ struct MotionSlot {
     uintptr_t entity, component;
     uint32_t id;
     uint16_t slot, key;
+    int watching;
 };
+enum { MOVE_PATH=1, MOVE_SPIN, MOVE_BOB, MOVE_OFFSET, MOVE_TARGET, MOVE_LIMIT };
+/* 1.21 preallocates a pool with a slot per registered controller type.
+ * An idle velocity instance is common even on a single active rotor. */
+enum { MAX_TRACK_PARTS=4, MAX_TRACK_POOL=64 };
+struct MotionPart {
+    uintptr_t controller, source;
+    unsigned kind;
+    float phase;
+};
+struct MotionSet {
+    unsigned count, ending, delivered;
+    float position[3];
+    /* Only a single, unparented, replicated loop can use orientation as
+     * its progress signal. A slider is a separate clock in 1.21. */
+    uintptr_t transform, rejected_transform;
+    float rotation[4];
+    struct MotionPart parts[MAX_TRACK_PARTS];
+};
+/* One component can run multiple controllers in the same native call. Keep
+ * observations separate from the dispatcher stamps and on the game thread. */
+static struct MotionSet motion_sets[MOTION_SLOTS];
+/* A paused slider or a path waiting for a trigger may be reconsidered on
+ * every poll without ever producing a complete MotionSet. Cache successful
+ * layout checks, never the result of testing whether it may move. Guest
+ * mappings are invalidated by runtime_memory.c before they change. */
+extern volatile unsigned runtime_memory_changes;
+struct TrackLayout {
+    uintptr_t component,controller,slider;
+    unsigned changes,kind;
+};
+static struct TrackLayout track_layouts[MOTION_SLOTS][MAX_TRACK_PARTS];
 static struct {
     uint64_t room, generation;
     void *race;
-    int count, reported;
+    int count, reported, preloss;
     uint32_t polled;
+    unsigned scans, summaries;
+    float until_scan;
+    /* Keep dormant movement components in the compact polling list. Compare
+     * just the slot table for newly spawned entities between full scans. */
+    int candidates, size;
+    uint16_t keys[MOTION_SLOTS];
+    void *entities[MOTION_SLOTS];
+    uint16_t index[MOTION_SLOTS];
     struct MotionSlot slots[MOTION_SLOTS];
+    /* Only image getters, never pointers to controllers or metadata. */
+    struct { void *getter; int resolved; } rejected[32];
+    unsigned rejection_count;
 } motion_watch;
+
+#define PRIVATE_TRACK_ROOM UINT64_MAX
+uint32_t rr_world_id(void);
+typedef void (ABI *MotionSeek)(void *,float);
+static MotionSeek motion_seek;
+/* Only the pad thread edits the watch and advances time. Native dispatch
+ * reads a published timestamp and a capability for this live entity, never
+ * an old controller or a pointer retained by a previous frame. */
+static struct {
+    struct TrackTime time;
+    uint64_t room,generation;
+    void *race;
+    uint32_t frame,world;
+    int running;
+} track_session;
+static uint64_t track_instant;
+static uint64_t track_path_us,track_since,track_epoch;
+typedef int (ABI *TrackPathUpdate)(void *,void *,void *,float *,unsigned char *,unsigned char *,float,int);
+static TrackPathUpdate track_path_original;
+static void *track_path_type;
+/* Never retain game pointers across native dispatch boundaries. The
+ * resolved spline already carries length, so no additional handle lookup. */
+static _Thread_local unsigned char *track_current_path;
+static int ABI track_move_path(void *mover,void *spline,void *xf,float *distance,
+                               unsigned char *reverse,unsigned char *wrapped,float dt,int mode) {
+    unsigned char *c=track_current_path;
+    if (c && (unsigned char *)distance==c+176 && reverse==c+180) {
+        const uint64_t us=__atomic_load_n(&track_path_us,__ATOMIC_ACQUIRE);
+        if (us) dt=track_path_step(c,mover,spline,distance,reverse,mode,dt,(double)us/1000000.,track_path_type);
+    }
+    return track_path_original(mover,spline,xf,distance,reverse,wrapped,dt,mode);
+}
+
+static int track_path_supported(unsigned char *c) {
+    unsigned char *m=ptr(c,56);
+    if (!track_path_type || !track_path_original || c[12]!=1 || *(int *)(c+92)!=1 ||
+        (uintptr_t)m<0x10000 || (uintptr_t)ptr(m,0)<0x10000 || ptr(ptr(m,0),0)!=track_path_type ||
+        !__atomic_load_n(&track_path_us,__ATOMIC_ACQUIRE)) return 0;
+    return !c[128] && !c[208] && !c[224] && !c[240] && !c[241] && !c[242] && !c[243] && !c[244] &&
+        *(float *)(c+200)==0.f && c[88]==c[180] && *(float *)(m+12)==0.f &&
+        m[16]==1 && *(float *)(m+24)>0.f && *(float *)(m+24)==*(float *)(m+36) &&
+        *(float *)(m+28)==1.f && *(float *)(m+32)==0.f;
+}
+static struct TrackPermit {
+    uintptr_t component;
+    uint32_t id;
+} track_permits[MOTION_SLOTS];
+
+static void track_mark(uint32_t id,void *component) {
+    struct TrackPermit *p=&track_permits[id&(MOTION_SLOTS-1)];
+    __atomic_store_n(&p->id,id,__ATOMIC_RELAXED);
+    __atomic_store_n(&p->component,(uintptr_t)component,__ATOMIC_RELEASE);
+}
+
+static int track_allowed(uint32_t id,void *component) {
+    struct TrackPermit *p=&track_permits[id&(MOTION_SLOTS-1)];
+    return __atomic_load_n(&p->component,__ATOMIC_ACQUIRE)==(uintptr_t)component &&
+        __atomic_load_n(&p->id,__ATOMIC_RELAXED)==id;
+}
+
+/* A mover may carry several active controllers. Never replace its transform
+ * or update a separate visual clock. The ordinary native component evaluates
+ * motion, physical bodies and attached children together. */
+static int track_rotor(unsigned char *c,unsigned char *slider) {
+    if (!motion_seek || (uintptr_t)slider<0x10000 || c[12]!=1 ||
+        (slider[60]&15)!=1 || slider[64]>1 || *(int *)(c+96)!=0 ||
+        ptr(slider,112) || ptr(slider,120) || ptr(slider,128)) return 0;
+    const int mode=*(int *)(c+92);
+    const float period=*(float *)(slider+40),degrees=*(float *)(c+84);
+    return mode==*(int *)(slider+56) && period>=.1f && period<=3600.f &&
+        period==*(float *)(c+100) && isfinite(degrees) &&
+        ((mode==1 && fabsf(degrees)==360.f) || (mode==2 && fabsf(degrees)<=360.f));
+}
+
+static int track_bob(unsigned char *c) {
+    const float hz=*(float *)(c+112),amp=*(float *)(c+108);
+    const float x=*(float *)(c+72),y=*(float *)(c+76),z=*(float *)(c+80);
+    const float axis=x*x+y*y+z*z;
+    /* +52 and +60 are additive random ranges. +104 must remain the last
+     * displacement actually applied by this client's movement tick. */
+    return c[12]==1 && axis>0.f && isfinite(axis) && *(float *)(c+68)==-1.f && *(float *)(c+64)==0.f &&
+        *(float *)(c+52)==0.f && *(float *)(c+60)==0.f &&
+        hz==*(float *)(c+56) && hz>=.001f && hz<=10.f &&
+        amp==*(float *)(c+48) && isfinite(amp) && isfinite(*(float *)(c+104));
+}
+
+/* Only invoked on a live native callback or a freshly revalidated fallback.
+ * Missing, paused, scripted and unknown types stay on their native clock.
+ * Never query process memory or resolve a class name from this loop. */
+static int track_prepare(unsigned char *entity,unsigned char *component,unsigned char *clock,
+                         uint64_t instant,int apply) {
+    if (!instant || !clock || clock[0x28] || !entity || !component ||
+        (entity[0x38]&0x7a) || !(entity[0x39]&1) ||
+        (entity[0x8d]&1) || (component[0x20]&0x59)!=0x41 ||
+        (*(uint32_t *)(component+32)&0x7f80) ||
+        !track_allowed(*(uint32_t *)(entity+0x88),component)) return 0;
+    void *manager=ptr(component,0x48);
+    if (manager) {
+        void *mods=ptr(manager,0x28);
+        if (mods && *(int *)((char *)mods+12)!=0) return 0;
+    }
+    const float dt=*(float *)(clock+0x24);
+    if (!(dt>0.f && dt<=.25f)) return 0;
+    void *list=ptr(component,0x28);
+    if ((uintptr_t)list<0x10000) return 0;
+    int n=*(int *)((char *)list+12);
+    void **items=ptr(list,32);
+    if (n<1 || n>MAX_TRACK_POOL || (uintptr_t)items<0x10000) return 0;
+    unsigned char *active[MAX_TRACK_PARTS];
+    int count=0;
+    for (int i=0;i<n;++i) {
+        unsigned char *c=items[i];
+        if ((uintptr_t)c<0x10000) return 0;
+        const int state=*(int *)(c+24);
+        if (state==-1 || state==1 || state==3) continue;
+        if (state || count>=MAX_TRACK_PARTS || (uintptr_t)ptr(c,0)<0x10000) return 0;
+        void *type=ptr(ptr(c,0),0);
+        if (!type || (type!=motion_types[0] && type!=motion_types[1] && type!=motion_types[2])) return 0;
+        active[count++]=c;
+    }
+    int supported=0;
+    const double seconds=(double)instant/1000000.;
+    for (int i=0;i<count;++i) {
+        unsigned char *c=active[i];
+        void *type=ptr(ptr(c,0),0);
+        if (type==motion_types[1]) {
+            unsigned char *sl=ptr(c,120);
+            if (!track_rotor(c,sl)) continue;
+            if (apply) {
+                const double duration=*(float *)(sl+40);
+                double t;
+                if (*(int *)(sl+56)==2)
+                    t=duration-fabs(duration-fmod(seconds,duration*2.));
+                else t=fmod(seconds,duration);
+                motion_seek(sl,(float)(sl[64] ? duration-t : t));
+            }
+            ++supported;
+        } else if (type==motion_types[0] && track_path_supported(c)) {
+            if (apply) track_current_path=c;
+            ++supported;
+        } else if (type==motion_types[2] && track_bob(c) && !ptr(entity,16)) {
+            if (apply) {
+                const double hz=*(float *)(c+112);
+                *(float *)(c+96)=(float)(fmod((seconds-dt)*hz,1.)/hz);
+            }
+            ++supported;
+        }
+    }
+    /* No invented ticks on a mixed scripted assembly before a host loss. */
+    return supported && supported==count;
+}
+
+static void track_dispatch(void *message,unsigned char *entity,void *component,
+                           unsigned char *clock,uint64_t instant) {
+    unsigned char *previous=track_current_path;
+    track_current_path=NULL;
+    if (instant) track_prepare(entity,component,clock,instant,1);
+    motion_update_original(message,component);
+    track_current_path=previous;
+}
 
 static struct MotionStamp *motion_history(uint32_t id) {
     return &motion_stamp[id & (MOTION_SLOTS-1)];
 }
 
+static int motion_known(struct MotionStamp *s,uint32_t id,void *component,uint64_t generation) {
+    return __atomic_load_n(&s->component,__ATOMIC_ACQUIRE)==(uintptr_t)component &&
+           __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)==id &&
+           __atomic_load_n(&s->generation,__ATOMIC_ACQUIRE)==generation;
+}
+
+/* Establish the first frame to observe. A first native delivery in this same
+ * frame always wins. A scan must never replace an existing delivery time. */
+static void motion_begin(struct MotionStamp *s,uint32_t id,void *component,uint64_t generation,
+                         uint32_t frame,int native) {
+    __atomic_store_n(&s->update,frame,__ATOMIC_RELEASE);
+    __atomic_store_n(&s->native_seen,native,__ATOMIC_RELEASE);
+    __atomic_store_n(&s->id,id,__ATOMIC_RELEASE);
+    __atomic_store_n(&s->generation,generation,__ATOMIC_RELEASE);
+    __atomic_store_n(&s->component,(uintptr_t)component,__ATOMIC_RELEASE);
+}
+
 static void ABI motion_update(void *message,void *component) {
     unsigned char *clock=motion_clock ? *motion_clock : NULL;
     unsigned char *entity=component ? ptr(component,0x18) : NULL;
-    if (clock && entity && __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)) {
+    const uint64_t instant=__atomic_load_n(&track_instant,__ATOMIC_ACQUIRE);
+    if (clock && entity && (instant || __atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE))) {
         uint32_t frame=*(uint32_t *)(clock+0x10);
         const uint32_t id=*(uint32_t *)(entity+0x88);
         const uint64_t generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
         struct MotionStamp *s=motion_history(id);
-        uintptr_t last=__atomic_load_n(&s->component,__ATOMIC_ACQUIRE);
-        if (last!=(uintptr_t)component || __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)!=id ||
-            __atomic_load_n(&s->generation,__ATOMIC_ACQUIRE)!=generation) {
-            __atomic_store_n(&s->update,frame,__ATOMIC_RELEASE);
-            __atomic_store_n(&s->id,id,__ATOMIC_RELEASE);
-            __atomic_store_n(&s->generation,generation,__ATOMIC_RELEASE);
-            __atomic_store_n(&s->component,(uintptr_t)component,__ATOMIC_RELEASE);
+        if (!motion_known(s,id,component,generation)) {
+            motion_begin(s,id,component,generation,frame,1);
         } else {
+            if (!__atomic_load_n(&s->native_seen,__ATOMIC_ACQUIRE))
+                __atomic_store_n(&s->native_seen,1,__ATOMIC_RELEASE);
             uint64_t prev=__atomic_load_n(&s->update,__ATOMIC_ACQUIRE);
             for (;;) {
                 /* If the fallback won this frame, yield to normal dispatch
@@ -2457,7 +2791,66 @@ static void ABI motion_update(void *message,void *component) {
             }
         }
     }
-    motion_update_original(message,component);
+    track_dispatch(message,entity,component,clock,instant);
+}
+
+/* Read metadata only from the same simple class accessor layout checked
+ * in motion_layout. Never call a method on an unrecognised component. */
+static const char *motion_class(void *object) {
+    if (!party_trace_image || image_bytes<8 || (uintptr_t)object<0x10000 ||
+        !runtime_host_readable(object,8)) return NULL;
+    void *vt=ptr(object,0);
+    if ((uintptr_t)vt-(uintptr_t)party_trace_image>image_bytes-8 ||
+        !runtime_host_readable(vt,8)) return NULL;
+    unsigned char *get=ptr(vt,0);
+    uintptr_t at=(uintptr_t)get-(uintptr_t)party_trace_image;
+    if (at>image_bytes-8 || !runtime_host_readable(get,8) ||
+        memcmp(get,"\x48\x8b\x05",3) || get[7]!=0xc3) return NULL;
+    int32_t rel;
+    memcpy(&rel,get+3,4);
+    uintptr_t field=at+7+rel;
+    if (field>image_bytes-8 || !runtime_host_readable(party_trace_image+field,8)) return NULL;
+    void *meta=ptr(party_trace_image+field,0);
+    if ((uintptr_t)meta<0x10000 || !runtime_host_readable(meta,24)) return NULL;
+    const char *name=ptr(meta,16);
+    if ((uintptr_t)name<0x10000 || !runtime_host_readable(name,96) || !memchr(name,0,96)) return NULL;
+    return name;
+}
+
+static unsigned motion_kind(unsigned char *controller,int polling) {
+    void *vt=ptr(controller,0);
+    if ((uintptr_t)vt<0x10000) return 0;
+    void *method=ptr(vt,0);
+    if (!method || method==motion_velocity_type) return 0;
+    for (int i=0;i<3;++i) if (method==motion_types[i]) return MOVE_PATH+i;
+    /* Only immutable image getters are cached, never entity pointers. */
+    static _Thread_local struct { void *image,*getter; } extra[MOVE_LIMIT];
+    for (int i=MOVE_PATH;i<MOVE_LIMIT;++i)
+        if (extra[i].image==party_trace_image && extra[i].getter==method) return i;
+    /* Test 8 spent whole frames on repeated lookups of unsupported types.
+     * Only the game-thread poll sees these misses. The replication path
+     * still checks ownership independently. */
+    if (polling)
+        for (unsigned i=0;i<motion_watch.rejection_count;++i)
+            if (motion_watch.rejected[i].getter==method) return 0;
+    const char *name=motion_class(controller);
+    static const char *const names[MOVE_LIMIT]={NULL,"CSplineController","CRotationController",
+        "CBobController","CMoveToOffsetController","CTrackTargetController"};
+    for (int i=MOVE_PATH;name && i<MOVE_LIMIT;++i) if (!strcmp(name,names[i])) {
+        extra[i].image=party_trace_image;
+        extra[i].getter=method;
+        return i;
+    }
+    if (polling && motion_watch.rejection_count<sizeof motion_watch.rejected/sizeof *motion_watch.rejected) {
+        const unsigned i=motion_watch.rejection_count++;
+        motion_watch.rejected[i].getter=method;
+        motion_watch.rejected[i].resolved=name && *name;
+    }
+    return 0;
+}
+
+static unsigned controller_kind(unsigned char *controller) {
+    return motion_kind(controller,0);
 }
 
 /* Check live controllers, including ones attached by the track's script.
@@ -2471,21 +2864,29 @@ static int motion_controllers(unsigned char *component,int from_record) {
     /* Scripted movers can be between cycles when a peer drops. Preserve
      * their lifetime but let the script supply the next controller. */
     if (!count) return from_record;
-    if (count<0 || count>64 || (uintptr_t)items<0x10000 ||
+    if (count<0 || count>MAX_TRACK_POOL || (uintptr_t)items<0x10000 ||
         (from_record && !runtime_host_readable(items,count*sizeof *items))) return 0;
-    int running=0;
+    int running=0,stock=1;
     for (int i=0;i<count;++i) {
         unsigned char *controller=items[i];
         if ((uintptr_t)controller<0x10000 || (from_record && !runtime_host_readable(controller,0x1c))) return 0;
         void *vt=ptr(controller,0);
         if ((uintptr_t)vt<0x10000 || (from_record && !runtime_host_readable(vt,8))) return 0;
-        void *type=ptr(vt,0);
-        if (!type || (type!=motion_types[0] && type!=motion_types[1] && type!=motion_types[2])) return 0;
         /* State 2 still needs the normal completion callback at 0xe80df0. */
         int state=*(int *)(controller+0x18);
+        /* Same inactive states as motion_parts. Never admit an active
+         * unknown sibling or change the replication ownership rules. */
+        if (state==-1 || state==1 || state==3) {
+            if (from_record && !motion_kind(controller,0)) stock=0;
+            continue;
+        }
+        if (state!=0 && state!=2) return 0;
+        if (!motion_kind(controller,!from_record)) return 0;
         if (state==0 || state==2) running=1;
     }
-    return from_record || running;
+    /* A stock mover resting between two cycles at the host loss keeps its
+     * instance too, like an empty list above. */
+    return running || (from_record && stock);
 }
 
 static unsigned char *motion_component(unsigned char *entity,int from_record) {
@@ -2498,6 +2899,50 @@ static unsigned char *motion_component(unsigned char *entity,int from_record) {
     return c;
 }
 
+/* Race trigger replicators and their script listeners can be separate
+ * entities. Keep both in the normal host/guest ownership handoff, without
+ * trying to tick a script, replay an activation or generate a hit locally. */
+static int motion_listener(const char *name) {
+    if (!name) return 0;
+    if (!strncmp(name,"Scripts.Graph.",14)) name+=14;
+    static const char *const handlers[]={
+        "gatewallopenbehavior","t213tinytemplefirestatuemanager","t221meteorgorgetraptrigger",
+        "t231outoftimejumpalternatebehavior","t232clockworkwumpatrapactivator",
+        "t233thunderstruckstatuemanager","t243electronavenuefirsttunnelmanager",
+        "t504octoberspookyoverlordmanager"
+    };
+    char key[96];
+    size_t n=0;
+    for (;*name && n<sizeof key-1;++name)
+        if (*name!='_') key[n++]=(char)tolower((unsigned char)*name);
+    if (*name) return 0;
+    key[n]=0;
+    if (n>=4 && !strcmp(key+n-4,"data")) key[n-4]=0;
+    for (size_t i=0;i<sizeof handlers/sizeof *handlers;++i)
+        if (!strcmp(key,handlers[i])) return 1;
+    return 0;
+}
+
+static int motion_script_record(unsigned char *entity) {
+    if (!party_trace_image || !motion_item_meta || !*motion_item_meta ||
+        !motion_kart_meta || !*motion_kart_meta || !handoff_component ||
+        !handoff_component_list(entity,1) || handoff_component(entity,*motion_item_meta,0) ||
+        handoff_component(entity,*motion_kart_meta,0)) return 0;
+    void *list=ptr(entity,0x18);
+    void **parts=ptr(list,0x20);
+    const int n=*(int *)((char *)list+12);
+    for (int i=0;i<n;++i) {
+        unsigned char *p=parts[i];
+        if ((uintptr_t)p<0x10000 || !runtime_host_readable(p,0x28) ||
+            ptr(p,24)!=entity || (p[32]&0x18)) continue;
+        const char *name=motion_class(p);
+        if (name && (!strcmp(name,"CRaceNetworkedTriggerComponent") || motion_listener(name))) return 1;
+        const char *data=motion_class(ptr(p,16));
+        if (data && (!strcmp(data,"CRaceNetworkedTriggerComponentData") || motion_listener(data))) return 1;
+    }
+    return 0;
+}
+
 /* Records include arbitrary objects. Resolve only active entity slots
  * before calling the component getter. */
 static int motion_record(void *target) {
@@ -2508,7 +2953,7 @@ static int motion_record(void *target) {
     for (int i=0;i<n;++i) {
         if (!(ids[i]&0x8000) || entities[i]!=target) continue;
         unsigned char *component=motion_component(target,1);
-        return component && motion_controllers(component,1);
+        return (component && motion_controllers(component,1)) || motion_script_record(target);
     }
     return 0;
 }
@@ -2520,48 +2965,427 @@ static int motion_active(unsigned char *entity,unsigned char *component) {
         !(*(uint32_t *)(component+0x20)&0x7f80) && motion_controllers(component,0);
 }
 
-static void watch_track_motion(uint64_t room,void *race) {
-    unsigned char *clock=motion_clock ? *motion_clock : NULL;
-    if (!clock || !motion_update_original || !room || !race) return;
-    const uint32_t frame=*(uint32_t *)(clock+0x10);
+/* A replicated level actor may arrive with no local movement messages.
+ * Sample its live controller set, including any installed by a script. Never
+ * infer motion from a trigger, animation, model name, or elapsed wall time.
+ * Nothing here changes spline distance, slider state or network authority. */
+static int motion_parts(void *component,struct MotionSet *set,const struct MotionSet *prior) {
+    void *list=ptr(component,0x28);
+    if ((uintptr_t)list<0x10000) return 0;
+    int n=*(int *)((char *)list+12);
+    void **items=ptr(list,0x20);
+    if (n<1 || n>MAX_TRACK_POOL || (uintptr_t)items<0x10000) return 0;
+    set->count=set->ending=set->delivered=0;
+    set->transform=set->rejected_transform=0;
+    for (int i=0;i<n;++i) {
+        unsigned char *c=items[i];
+        if ((uintptr_t)c<0x10000) return 0;
+        int state=*(int *)(c+24);
+        if (state==-1 || state==1 || state==3) continue;
+        /* A completed actor only gets its ordinary completion dispatch, never
+         * an invented start. It cannot establish a new observation. */
+        if ((state!=0 && state!=2) || set->count>=MAX_TRACK_PARTS) return 0;
+        unsigned k=controller_kind(c);
+        static const unsigned bytes[MOVE_LIMIT]={0,272,192,120,80,96};
+        if (!k || k>=MOVE_LIMIT) return 0;
+        const struct MotionPart *prev=NULL;
+        struct TrackLayout *layout=NULL;
+        if (prior) {
+            if (set->count>=prior->count) return 0;
+            prev=&prior->parts[set->count];
+            if (prev->controller!=(uintptr_t)c || prev->kind!=k) return 0;
+        } else {
+            unsigned char *owner=ptr(component,24);
+            if ((uintptr_t)owner<0x10000) return 0;
+            unsigned slot=*(uint32_t *)(owner+0x88)&(MOTION_SLOTS-1);
+            layout=&track_layouts[slot][set->count];
+            const unsigned changes=__atomic_load_n(&runtime_memory_changes,__ATOMIC_ACQUIRE);
+            if (layout->component!=(uintptr_t)component || layout->controller!=(uintptr_t)c ||
+                layout->kind!=k || layout->changes!=changes) {
+                if (!runtime_host_readable(c,bytes[k])) return 0;
+                *layout=(struct TrackLayout){(uintptr_t)component,(uintptr_t)c,0,changes,k};
+            }
+        }
+        unsigned char *source=NULL;
+        float phase;
+        if (state==2) {
+            set->ending|=1u<<set->count;
+            phase=prev ? prev->phase : 0.f;
+            source=prev ? (unsigned char *)prev->source : NULL;
+        } else if (k==MOVE_PATH) {
+            source=ptr(c,48);
+            int end=*(int *)(c+92);
+            if ((uintptr_t)source<0x10000 || (uintptr_t)ptr(c,56)<0x10000 ||
+                c[128] || c[208] || c[224] || c[240] || c[241] || c[242] || c[243] || c[244] ||
+                end<0 || end>2) return 0;
+            phase=*(float *)(c+176);
+        } else if (k==MOVE_SPIN) {
+            source=ptr(c,120);
+            if ((uintptr_t)source<0x10000 || (prev && prev->source!=(uintptr_t)source)) return 0;
+            if (layout && layout->slider!=(uintptr_t)source) {
+                if (!runtime_host_readable(source,136)) return 0;
+                layout->slider=(uintptr_t)source;
+            }
+            int mode=*(int *)(source+56);
+            float duration=*(float *)(source+40);
+            if ((source[60]&15)!=1 || mode<0 || mode>2 || mode!=*(int *)(c+92) ||
+                !isfinite(duration) || duration<=0.f || !isfinite(*(float *)(c+100)) ||
+                *(float *)(c+100)<=0.f) return 0;
+            phase=*(float *)(source+72);
+            /* A full local turn with its own networked slider can lose
+             * pose delivery even when its time keeps advancing. Never
+             * write the transform, the collision rig, or the clock. */
+            if (!set->count && mode==1 && c[88]==1 && c[89]==1 &&
+                fabsf(*(float *)(c+84))==360.f) {
+                void *owner=ptr(component,24);
+                unsigned char *xf=(uintptr_t)owner>=0x10000 && !ptr(owner,16) ? ptr(owner,48) : NULL;
+                if ((uintptr_t)xf>=0x10000) {
+                    if ((prev && prior->rejected_transform==(uintptr_t)xf) ||
+                        (!(prev && prior->transform==(uintptr_t)xf) && !runtime_host_readable(xf,32))) {
+                        set->rejected_transform=(uintptr_t)xf;
+                    } else {
+                        memcpy(set->rotation,xf+16,sizeof set->rotation);
+                        float norm=0.f;
+                        for (int j=0;j<4;++j) norm+=set->rotation[j]*set->rotation[j];
+                        if (norm>.98f && norm<1.02f) set->transform=(uintptr_t)xf;
+                        else set->rejected_transform=(uintptr_t)xf;
+                    }
+                }
+            }
+        } else if (k==MOVE_BOB) {
+            float duration=*(float *)(c+68), frequency=*(float *)(c+112);
+            phase=*(float *)(c+96);
+            if (!isfinite(frequency) || frequency<=0.f || !isfinite(*(float *)(c+108)) ||
+                !isfinite(duration) || !(duration==-1.f || duration>phase) || phase<0.f) return 0;
+        } else if (k==MOVE_OFFSET) {
+            float duration=*(float *)(c+64);
+            phase=*(float *)(c+76);
+            if (!isfinite(duration) || duration<=0.f || phase<0.f || phase>=duration) return 0;
+        } else {
+            source=ptr(c,72);
+            if ((uintptr_t)source<0x10000 || !isfinite(*(float *)(c+56)) || *(float *)(c+56)<=0.f) return 0;
+            /* Velocity can stay constant for an entire leg. Observe the
+             * actual parent-space XYZ position, including vertical travel. */
+            unsigned char *owner=ptr(component,24);
+            if ((uintptr_t)owner<0x10000) return 0;
+            memcpy(set->position,owner+32,sizeof set->position);
+            for (int j=0;j<3;++j) if (!isfinite(set->position[j])) return 0;
+            phase=0.f;
+        }
+        if (!isfinite(phase) || (prev && prev->source!=(uintptr_t)source)) return 0;
+        set->parts[set->count++]=(struct MotionPart){(uintptr_t)c,(uintptr_t)source,k,phase};
+    }
+    if (set->count!=1) set->transform=0;
+    return set->count && (!prior || prior->count==set->count);
+}
+
+static int motion_same_set(const struct MotionSet *a,const struct MotionSet *b) {
+    if (!a->count || a->count!=b->count) return 0;
+    for (unsigned i=0;i<a->count;++i)
+        if (a->parts[i].controller!=b->parts[i].controller || a->parts[i].source!=b->parts[i].source ||
+            a->parts[i].kind!=b->parts[i].kind) return 0;
+    return 1;
+}
+
+/* Native completion changes 2 to 3 before notifying the script. The script
+ * can also remove or reorder controllers. Retain only a verified subset of
+ * the old set, and move phase and completion bits with their controller.
+ * A different controller or source has to arm independently. */
+static int motion_retain(struct MotionSet *prior,struct MotionSet *sample) {
+    if (!sample->count || prior->count<sample->count) return 0;
+    if (!sample->ending && !prior->ending && motion_same_set(prior,sample)) return 1;
+    struct MotionSet kept={.count=sample->count};
+    memcpy(kept.position,prior->position,sizeof kept.position);
+    unsigned used=0;
+    for (unsigned j=0;j<sample->count;++j) {
+        unsigned i=0;
+        for (;i<prior->count;++i)
+            if (!(used&(1u<<i)) && prior->parts[i].controller==sample->parts[j].controller &&
+                prior->parts[i].kind==sample->parts[j].kind) break;
+        if (i==prior->count) return 0;
+        used|=1u<<i;
+        if (sample->ending&(1u<<j))
+            sample->parts[j].source=prior->parts[i].source;
+        else if (prior->parts[i].source!=sample->parts[j].source) return 0;
+        kept.parts[j]=prior->parts[i];
+        if (prior->ending&(1u<<i)) kept.ending|=1u<<j;
+        if (prior->delivered&(1u<<i)) kept.delivered|=1u<<j;
+    }
+    *prior=kept;
+    return 1;
+}
+
+/* Fast path for an unchanged controller list. A shape change warrants one
+ * fresh validation, rather than losing healthy siblings until a rescan. */
+static int motion_resample(unsigned char *component,struct MotionSet *prior,struct MotionSet *sample) {
+    if (motion_parts(component,sample,prior)) return 1;
+    return motion_parts(component,sample,NULL) && motion_retain(prior,sample);
+}
+
+static int motion_moved(const struct MotionSet *a,const struct MotionSet *b) {
+    if (a->count==1 && b->count==1 && !b->ending && a->transform && b->transform) {
+        /* A changed parent orientation is authoritative even if no
+         * dispatcher was observed. The caller still checks dispatch age
+         * and claims at most one fallback in this simulation frame. */
+        return a->transform!=b->transform || memcmp(a->rotation,b->rotation,sizeof a->rotation)!=0;
+    }
+    for (unsigned i=0;i<a->count;++i) {
+        if (b->ending&(1u<<i)) continue;
+        if (a->parts[i].phase!=b->parts[i].phase) return 1;
+        if (b->parts[i].kind==MOVE_TARGET)
+            for (int j=0;j<3;++j) if (a->position[j]!=b->position[j]) return 1;
+    }
+    return 0;
+}
+
+static int motion_enabled(unsigned char *entity,unsigned char *component) {
+    /* 0x10000 requests a culling policy. The result is the actual enabled
+     * bit 0x100 checked by motion_active. Active tunnel rigs carry both. */
+    return !(entity[0x38]&0x7a) && motion_active(entity,component);
+}
+
+static void motion_retire(int at) {
+    struct MotionSlot *slot=&motion_watch.slots[at];
+    track_mark(slot->id,NULL);
+    memset(track_layouts[slot->slot],0,sizeof track_layouts[0]);
+    motion_watch.count-=slot->watching;
+    motion_sets[slot->slot].count=0;
+    motion_watch.index[slot->slot]=0;
+    if (at!=--motion_watch.candidates) {
+        *slot=motion_watch.slots[motion_watch.candidates];
+        motion_watch.index[slot->slot]=(uint16_t)(at+1);
+    }
+}
+
+static struct MotionSlot *motion_candidate(int i,unsigned char *entity,uint16_t key) {
+    unsigned char *component=motion_component(entity,0), *driver=NULL;
+    if (!component || racer_of_entity(entity,&driver)) return NULL;
+    struct MotionSlot *slot=&motion_watch.slots[motion_watch.candidates++];
+    motion_watch.index[i]=(uint16_t)motion_watch.candidates;
+    *slot=(struct MotionSlot){(uintptr_t)entity,(uintptr_t)component,
+                              *(uint32_t *)(entity+0x88),(uint16_t)i,key,0};
+    return slot;
+}
+
+/* New entities can arrive just after host loss, including after an empty
+ * entity table. Only resolve types for newly occupied or replaced slots.
+ * A slower rediscovery pass covers new components on surviving entities. */
+static void motion_spawns(void **entities,uint16_t *ids,int n) {
+    if (n==motion_watch.size && (!n ||
+        (!memcmp(motion_watch.keys,ids,n*sizeof *ids) &&
+         !memcmp(motion_watch.entities,entities,n*sizeof *entities)))) return;
+    for (int i=0;i<n || i<motion_watch.size;++i) {
+        void *p=i<n ? entities[i] : NULL;
+        uint16_t key=i<n ? ids[i] : 0;
+        if (i<motion_watch.size && p==motion_watch.entities[i] && key==motion_watch.keys[i]) continue;
+        if (motion_watch.index[i]) motion_retire(motion_watch.index[i]-1);
+        motion_watch.entities[i]=p;
+        motion_watch.keys[i]=key;
+        if (p && (key&0x8000)) motion_candidate(i,p,key);
+    }
+    motion_watch.size=n;
+}
+
+static int motion_eligible(struct MotionSlot *slot,struct MotionStamp *s,uint32_t frame,
+                           struct MotionSet *sample,int *armed,int *unseen) {
+    unsigned char *entity=(void *)slot->entity,*component=(void *)slot->component;
+    struct MotionSet *prior=&motion_sets[slot->slot];
+    int known=motion_known(s,slot->id,component,motion_watch.generation);
+    int native=known && __atomic_load_n(&s->native_seen,__ATOMIC_ACQUIRE);
+    if (!known) prior->count=0;
+    /* At discovery, allow an incomplete transform to register again. */
+    if (armed) prior->rejected_transform=0;
+    if (!native && ((slot->id&(MOTION_SLOTS-1))!=slot->slot ||
+        ((uintptr_t)ptr(entity,0x40)<0x10000 && !(entity[0x8c]&0x40)))) {
+        if (unseen) ++*unseen;
+        return 0;
+    }
+    /* A scan during a scripted pause must preserve the same baseline as
+     * a pause wholly between scans. Never advance the paused interval. */
+    if (!motion_enabled(entity,component)) return 0;
+    /* Discovery must still check live state and identity, but an unchanged
+     * controller set has the same validated layout as the last game tick. */
+    if (!(known && prior->count && motion_parts(component,sample,prior)) &&
+        !motion_parts(component,sample,NULL)) return 0;
+    int same=known && motion_retain(prior,sample);
+    if (sample->ending && !native && (!same || !(__atomic_load_n(&s->update,__ATOMIC_ACQUIRE)&motion_local)))
+        return 0;
+    if (!native && !same) {
+        motion_begin(s,slot->id,component,motion_watch.generation,frame,0);
+        if (armed) ++*armed;
+    }
+    if (!same) *prior=*sample;
+    track_mark(slot->id,component);
+    slot->watching=1;
+    ++motion_watch.count;
+    return 1;
+}
+
+static void scan_track_motion(uint32_t frame) {
     void **entities;
     uint16_t *ids;
     const int n=handoff_mask_entities(&entities,&ids);
-    motion_watch.count=0;
-    motion_watch.reported=0;
-    motion_watch.room=room;
-    motion_watch.race=race;
-    motion_watch.generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
-    motion_watch.polled=frame-1;
+    const int previous=motion_watch.count;
+    int live=0,components=0,unseen=0,armed=0,detail=0,pose=0,disabled=0;
+    unsigned kinds[MOVE_LIMIT]={0},scan=motion_watch.scans++;
+    motion_watch.count=motion_watch.candidates=0;
+    /* Drop incomplete registrations at each discovery pass. A different
+     * getter is considered immediately, even on a reused entity slot. */
+    unsigned keep=0;
+    for (unsigned i=0;scan && i<motion_watch.rejection_count;++i)
+        if (motion_watch.rejected[i].resolved)
+            motion_watch.rejected[keep++]=motion_watch.rejected[i];
+    motion_watch.rejection_count=keep;
+    memset(motion_watch.index,0,sizeof motion_watch.index);
+    runtime_host_readable_cache(1);
     for (int i=0;i<n;++i) {
         unsigned char *entity=entities[i];
+        if (i>=motion_watch.size || ids[i]!=motion_watch.keys[i] || entity!=motion_watch.entities[i]) {
+            motion_sets[i].count=0;
+            memset(track_layouts[i],0,sizeof track_layouts[i]);
+        }
+        motion_watch.keys[i]=ids[i];
+        motion_watch.entities[i]=entity;
         if (!(ids[i]&0x8000) || !entity) continue;
-        unsigned char *component=motion_component(entity,0);
-        if (!component) continue;
-        const uint32_t id=*(uint32_t *)(entity+0x88);
-        struct MotionStamp *s=motion_history(id);
-        unsigned char *driver=NULL;
-        /* A timeout can be reported many frames after delivery stops.
-         * Match the live identity and session instead of a frame cutoff. */
-        if (__atomic_load_n(&s->component,__ATOMIC_ACQUIRE)!=(uintptr_t)component ||
-            __atomic_load_n(&s->generation,__ATOMIC_ACQUIRE)!=motion_watch.generation ||
-            __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)!=id ||
-            !motion_active(entity,component) || racer_of_entity(entity,&driver)) continue;
-        motion_watch.slots[motion_watch.count++]=(struct MotionSlot){
-            (uintptr_t)entity,(uintptr_t)component,id,(uint16_t)i,ids[i]};
+        ++live;
+        struct MotionSlot *slot=motion_candidate(i,entity,ids[i]);
+        if (!slot) continue;
+        ++components;
+        struct MotionStamp *s=motion_history(slot->id);
+        struct MotionSet sample={0};
+        if (!motion_eligible(slot,s,frame,&sample,&armed,&unseen)) {
+            const unsigned char *part=(void *)slot->component;
+            if ((entity[0x38]&0x7a) || !(entity[0x39]&1) ||
+                (part[0x20]&0x59)!=0x41 || (*(uint32_t *)(part+0x20)&0x7f80)) ++disabled;
+            continue;
+        }
+        if (sample.transform) ++pose;
+        for (unsigned j=0;j<sample.count;++j) ++kinds[sample.parts[j].kind];
+        if (!motion_watch.preloss && scan<6 && detail++<12)
+            fprintf(stderr,"Matchmaking track motion: scan=%u slot=%d controllers=%u first=%u phase=%.4f native=%d local=%d\n",
+                    scan,i,sample.count,sample.parts[0].kind,sample.parts[0].phase,
+                    !!__atomic_load_n(&s->native_seen,__ATOMIC_ACQUIRE),
+                    !!(__atomic_load_n(&s->update,__ATOMIC_ACQUIRE)&motion_local));
     }
-    fprintf(stderr,"Matchmaking track motion: watching %d active movers at host loss\n",motion_watch.count);
+    runtime_host_readable_cache(0);
+    motion_watch.size=n;
+    int inactive=components-unseen-motion_watch.count;
+    if ((scan<4 || previous!=motion_watch.count || armed) && motion_watch.summaries<12) {
+        ++motion_watch.summaries;
+        fprintf(stderr,"%s: scan=%u live=%d candidates=%d inactive_or_unsupported=%d unseen=%d path=%u rotation=%u bob=%u offset=%u target=%u armed=%d watching=%d rejected_types=%u disabled=%d pose=%d\n",
+                motion_watch.preloss ? "Track cycles" : "Matchmaking track motion",
+                scan,live,components,inactive,unseen,kinds[MOVE_PATH],kinds[MOVE_SPIN],
+                kinds[MOVE_BOB],kinds[MOVE_OFFSET],kinds[MOVE_TARGET],armed,motion_watch.count,
+                motion_watch.rejection_count,disabled,pose);
+    }
+}
+
+static void begin_track_motion(uint64_t room,void *race,int preloss) {
+    unsigned char *clock=motion_clock ? *motion_clock : NULL;
+    const uint64_t generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
+    if (room!=motion_watch.room || race!=motion_watch.race || generation!=motion_watch.generation) {
+        for (int i=0;i<motion_watch.candidates;++i) track_mark(motion_watch.slots[i].id,NULL);
+        memset(motion_sets,0,sizeof motion_sets);
+        memset(track_layouts,0,sizeof track_layouts);
+    }
+    motion_watch.room=0;
+    motion_watch.count=0;
+    if (!clock || !motion_update_original || !room || !race) return;
+    const uint32_t frame=*(uint32_t *)(clock+0x10);
+    motion_watch.reported=0;
+    motion_watch.preloss=preloss;
+    motion_watch.room=room;
+    motion_watch.race=race;
+    motion_watch.generation=generation;
+    motion_watch.polled=frame-1;
+    motion_watch.scans=motion_watch.summaries=0;
+    motion_watch.until_scan=preloss ? 1.f : .1f;
+    scan_track_motion(frame);
+    if (!preloss) fprintf(stderr,"Matchmaking track motion: watching %d active movers at host loss\n",motion_watch.count);
+}
+
+static void watch_track_motion(uint64_t room,void *race) {
+    /* Keep the already trained time and the same per-entity history. */
+    begin_track_motion(room,race,0);
+}
+
+static void track_stop(void) {
+    if (!track_session.running) return;
+    __atomic_store_n(&track_instant,0,__ATOMIC_RELEASE);
+    __atomic_store_n(&track_path_us,0,__ATOMIC_RELEASE);
+    track_session.running=0;
+    if (motion_watch.preloss) motion_watch.room=0;
+}
+
+/* The race object and loaded world scope the clock. Changing the peer
+ * transport, including a second promotion, never changes its epoch. */
+static uint64_t track_frame(uint64_t room,uint64_t now) {
+    unsigned char *clock=motion_clock ? *motion_clock : NULL;
+    void *net=network_manager ? *network_manager : NULL;
+    void *race=net ? ptr(net,0x78) : NULL;
+    const int private_room=!room;
+    if (!clock || !motion_update_original || !race || handoff_given_up ||
+        __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) ||
+        !runtime_replay_race_active() ||
+        (private_room ? (!runtime_online_mode_race_running() || !runtime_online_mode_in_private()) :
+         room!=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE))) {
+        track_stop();
+        return room;
+    }
+    if (private_room) room=PRIVATE_TRACK_ROOM;
+    const uint32_t world=rr_world_id(),frame=*(uint32_t *)(clock+0x10);
+    const uint64_t generation=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE);
+    const float dt=*(float *)(clock+0x24);
+    if (!track_session.running || track_session.world!=world || track_session.room!=room ||
+        track_session.race!=race || track_session.generation!=generation) {
+        track_stop();
+        track_session.time=(struct TrackTime){0};
+        track_since=now;
+        track_epoch=0;
+        track_session.room=room;
+        track_session.generation=generation;
+        track_session.world=world;
+        track_session.race=race;
+        track_session.running=1;
+        track_session.frame=frame-1;
+    }
+    if (clock[0x28] || !(dt>0.f && dt<=.25f)) {
+        __atomic_store_n(&track_instant,0,__ATOMIC_RELEASE);
+        return room;
+    }
+    if (track_session.frame==frame) return room;
+    track_session.frame=frame;
+    const int first=!track_session.time.offset;
+    const double ms=track_advance(&track_session.time,now,runtime_track_offset(private_room,now),dt);
+    if (ms>0 && !track_epoch) {
+        const int64_t origin=runtime_track_epoch(private_room,track_since);
+        if (origin>0 && ms>=origin && ms-origin<86400000.) {
+            track_epoch=(uint64_t)origin;
+            fprintf(stderr,"Track cycles: received shared loop origin\n");
+        }
+    }
+    const double elapsed=ms-track_epoch;
+    __atomic_store_n(&track_path_us,track_epoch && elapsed>0 ? (uint64_t)(elapsed*1000.) : 0,__ATOMIC_RELEASE);
+    if (ms>0 && first) {
+        if (motion_watch.room!=room || motion_watch.race!=race || motion_watch.generation!=generation)
+            begin_track_motion(room,race,1);
+        fprintf(stderr,"Track cycles: shared time active, role=%s, world=%u\n",
+                private_room ? "private" : "public",world);
+    }
+    __atomic_store_n(&track_instant,(uint64_t)(ms*1000.),__ATOMIC_RELEASE);
+    return room;
 }
 
 static void poll_track_motion(uint64_t room) {
-    if (!motion_watch.count) return;
+    if (!motion_watch.room) return;
     void *net=network_manager ? *network_manager : NULL;
     unsigned char *clock=motion_clock ? *motion_clock : NULL;
     if (!room || room!=motion_watch.room || !clock || !net || ptr(net,0x78)!=motion_watch.race ||
         motion_watch.generation!=__atomic_load_n(&session_generation,__ATOMIC_ACQUIRE) ||
-        room!=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE) ||
+        (room!=PRIVATE_TRACK_ROOM && room!=__atomic_load_n(&left_room_pending,__ATOMIC_ACQUIRE)) ||
         __atomic_load_n(&local_race_quitting,__ATOMIC_ACQUIRE) || handoff_given_up ||
         !(runtime_replay_race_active() || runtime_online_mode_race_running())) {
+        motion_watch.room=0;
         motion_watch.count=0;
         return;
     }
@@ -2569,48 +3393,111 @@ static void poll_track_motion(uint64_t room) {
     const float dt=*(float *)(clock+0x24);
     if (frame==motion_watch.polled || clock[0x28] || !(dt>0 && dt<=0.25f)) return;
     motion_watch.polled=frame;
+    /* Revisit the live world even after an empty snapshot. The replication
+     * table can be transiently empty and script controllers can reappear. */
+    motion_watch.until_scan-=dt;
+    if (motion_watch.until_scan<=0.f) {
+        scan_track_motion(frame);
+        motion_watch.until_scan=motion_watch.preloss ? 2.f : (motion_watch.scans<8 ? .25f : .5f);
+    }
     void **entities;
     uint16_t *ids;
     int n=handoff_mask_entities(&entities,&ids);
-    for (int i=0;i<motion_watch.count;) {
+    motion_spawns(entities,ids,n);
+    for (int i=0;i<motion_watch.candidates;) {
         struct MotionSlot *slot=&motion_watch.slots[i];
         int index=slot->slot;
         struct MotionStamp *s=motion_history(slot->id);
         /* Always reacquire. Even a completion callback can remove another mover. */
-        if (index>=n || ids[index]!=slot->key || (uintptr_t)entities[index]!=slot->entity ||
-            __atomic_load_n(&s->id,__ATOMIC_ACQUIRE)!=slot->id ||
-            __atomic_load_n(&s->component,__ATOMIC_ACQUIRE)!=slot->component) goto retired;
-        uint64_t last=__atomic_load_n(&s->update,__ATOMIC_ACQUIRE);
-        uint32_t age=frame-(uint32_t)last;
-        if (!age || (!(last&motion_local) && age==1)) { ++i; continue; }
+        if (index>=n || ids[index]!=slot->key || (uintptr_t)entities[index]!=slot->entity) goto retired;
         unsigned char *entity=entities[index];
         if (*(uint32_t *)(entity+0x88)!=slot->id) goto retired;
+        /* Ordinary dispatch has already moved this live slot. Before a
+         * handoff avoid reclassifying it on every game tick. */
+        if (motion_watch.preloss && slot->watching &&
+            motion_known(s,slot->id,(void *)slot->component,motion_watch.generation) &&
+            frame-(uint32_t)__atomic_load_n(&s->update,__ATOMIC_ACQUIRE)<=1 &&
+            !(__atomic_load_n(&s->update,__ATOMIC_ACQUIRE)&motion_local)) { ++i; continue; }
         unsigned char *component=motion_component(entity,0);
         if ((uintptr_t)component!=slot->component) goto retired;
-        if (!motion_active(entity,component)) { ++i; continue; }
+        struct MotionSet *baseline=&motion_sets[index];
+        if (!slot->watching) {
+            struct MotionSet sample={0};
+            if (!motion_eligible(slot,s,frame,&sample,NULL,NULL)) { ++i; continue; }
+        }
+        if (!motion_known(s,slot->id,component,motion_watch.generation)) goto retired;
+        uint64_t last=__atomic_load_n(&s->update,__ATOMIC_ACQUIRE);
+        uint32_t age=frame-(uint32_t)last;
+        if (!motion_enabled(entity,component)) { ++i; continue; }
+        struct MotionSet current={0};
+        if (!motion_resample(component,baseline,&current)) goto dormant;
+        if (current.ending && !(last&motion_local) &&
+            !__atomic_load_n(&s->native_seen,__ATOMIC_ACQUIRE)) goto dormant;
+        current.delivered=baseline->delivered & current.ending;
+        const uint64_t instant=__atomic_load_n(&track_instant,__ATOMIC_ACQUIRE);
+        const int missed=age && ((last&motion_local) || age>1);
+        /* For a verified ambient rotor, replicated angle/slider traffic
+         * alone cannot stand in for a missing native body/child tick.
+         * External motion still wins for scripts and stateful paths. */
+        const int rotor_due=missed && instant && current.count==1 && !current.ending &&
+            current.parts[0].kind==MOVE_SPIN && track_prepare(entity,component,clock,instant,0);
+        if (current.delivered || (!rotor_due && motion_moved(baseline,&current))) {
+            *baseline=current;
+            ++i;
+            continue;
+        }
+        if (!missed) { ++i; continue; }
+        if (motion_watch.preloss && !rotor_due && !track_prepare(entity,component,clock,instant,0)) { ++i; continue; }
         if (!__atomic_compare_exchange_n(&s->update,&last,motion_local|frame,0,
                                          __ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) { ++i; continue; }
         if (!motion_watch.reported) {
             motion_watch.reported=1;
             fprintf(stderr,"Matchmaking track motion: local updates started after missed dispatch (first slot %d)\n",index);
         }
-        motion_update_original(NULL,component);
+        track_dispatch(NULL,entity,component,clock,instant);
         n=handoff_mask_entities(&entities,&ids);
+        {
+            struct MotionSet after={0};
+            if (index>=n || ids[index]!=slot->key || (uintptr_t)entities[index]!=slot->entity ||
+                *(uint32_t *)(entity+0x88)!=slot->id || motion_component(entity,0)!=component) goto retired;
+            current.delivered=current.ending;
+            if (!motion_resample(component,&current,&after)) goto dormant;
+            after.delivered=current.delivered & after.ending;
+            *baseline=after;
+        }
+        ++i;
+        continue;
+dormant:
+        /* Revalidate a scripted replacement next step. Keep its parent in
+         * the polling list even if its controller list is between cycles. */
+        slot->watching=0;
+        --motion_watch.count;
+        baseline->count=0;
         ++i;
         continue;
 retired:
-        *slot=motion_watch.slots[--motion_watch.count];
+        motion_retire(i);
     }
 }
 
+static _Thread_local int sync_read_cache;
 static uint64_t ABI handoff_take_ownership(void *objects, void *entity) {
     const int role=handoff_bind_role;
     if (!role || !entity) return take_ownership_original(objects,entity);
     unsigned char *player=NULL;
     unsigned char *racer=racer_of_entity(entity,&player);
-    unsigned char *mask=racer ? NULL : handoff_replica_mask(entity);
+    /* Share validated regions for this one ownership decision. Do not
+     * carry them across native ownership callbacks or entity lifetimes. */
+    unsigned char *mask=NULL;
+    int track=0;
+    if (!racer) {
+        if (!sync_read_cache) runtime_host_readable_cache(1);
+        mask=handoff_replica_mask(entity);
+        if (!mask) track=motion_record(entity);
+        if (!sync_read_cache) runtime_host_readable_cache(0);
+    }
     if (mask && mask_driver(mask)) return 0;
-    if (!racer && !mask && motion_record(entity)) {
+    if (track) {
         /* The drop has cleared the old owner. A return of 1 queues native
          * removal. Keep the scene instance on both roles. Only the successor
          * runs the normal authority callback for transferable actors. */
@@ -2909,12 +3796,13 @@ static void ABI handoff_add_peer(void *manager, void *net_peer) {
     sync_sent=sync_held=sync_held_other=sync_other_count=0;
     sync_peer=NULL;
     struct HandoffGrid grid={0};
-    if (sync_host_level || sync_guest_level) runtime_host_readable_cache(1);
+    const int cache_reads=sync_host_level || sync_guest_level;
+    if (cache_reads && sync_read_cache++==0) runtime_host_readable_cache(1);
     sync_grid=sync_host_level && handoff_grid_begin(&grid,net_peer) ? &grid : NULL;
     sync_manager=manager;
     add_peer_original(manager,net_peer);
     sync_manager=NULL;
-    if (sync_host_level || sync_guest_level) runtime_host_readable_cache(0);
+    if (cache_reads && --sync_read_cache==0) runtime_host_readable_cache(0);
     if (grid.record) {
         handoff_verify_next=now;
         handoff_verify_until=now+2000;
@@ -3488,6 +4376,17 @@ static void poll_guest_join_locked(uint64_t room, uint64_t now, void **race_netw
         void *network=network_manager ? *network_manager : NULL;
         void *race=network && ptr(network,0x90)==candidate ? ptr(network,0x78) : NULL;
         if (renewed && race && ptr(race,0x18) && ptr(race,0x20) && native_bind_race_connection) {
+            /* The switch callback can finish while the native join task
+             * still owns the manager. A second bind tears down that peer.
+             * Require the room, host and fresh binding proof as well as
+             * pointer identity, since the game reuses connections. */
+            if (guest_binding.room==room && guest_binding.host==race_lobby_host_pid &&
+                guest_binding.connection==connection && guest_binding.until>now &&
+                !handoff_host_lost && ptr(ptr(race,0x20),0x10)==connection) {
+                fprintf(stderr,"Matchmaking: room %" PRIu64 " retained completed guest bind\n",room);
+                clear_race_join_locked();
+                return;
+            }
             *race_network=race;
             *host_connection=connection;
             fprintf(stderr,"Matchmaking: room %" PRIu64 " guest reconnected to promoted host (join %d)\n",room,race_join_attempts);
@@ -3498,7 +4397,10 @@ static void poll_guest_join_locked(uint64_t room, uint64_t now, void **race_netw
          * without ever attempting to host. Give that silent failure one
          * retry at 9s within the existing 20s budget. Never replace a new
          * peer while the replication manager is still starting. */
-        const int silent=!peer && race_join_attempts==1 && now>=race_join_retry_at+7000;
+        const int stranded=peer && !renewed && handoff_host_lost && race &&
+            handoff_held_race==race && handoff_held_since && now>=handoff_held_since &&
+            now-handoff_held_since>=9000;
+        const int silent=(!peer || stranded) && race_join_attempts==1 && now>=race_join_retry_at+7000;
         if (renewed || (!race_join_blocked && !silent) || now<race_join_retry_at) return;
     }
     if (!race_join_self || !race_join_host || !race_join_doc) return;
@@ -3531,6 +4433,19 @@ void runtime_public_itemless_poll_race_host(void) {
     const int pending_vote_host=room && lobby_promotion.room==room && vote_recovery_room==room;
     const int pending_screen=vote_restore_screen;
     const int have_laps=pending_laps.count>0;
+    if (grid_progress.pending) {
+        pthread_mutex_unlock(&mode_lock);
+        const int loaded=runtime_replay_race_active() && !runtime_level_loading() && !runtime_online_mode_lobby_open();
+        const float timer=loaded ? rr_race_clock() : -1;
+        pthread_mutex_lock(&mode_lock);
+        const int retry=grid_retry_locked(room,check_clock(),timer);
+        pthread_mutex_unlock(&mode_lock);
+        if (retry) {
+            fprintf(stderr,"Ranked grid: room %" PRIu64 " stalled, returning to retry the locked track\n",room);
+            native_return_to_lobby();
+        }
+        return;
+    }
     void *manager=NULL, *race_network=NULL, *host_connection=NULL;
     poll_guest_join_locked(room,now,&race_network,&host_connection,&call);
     if (pending_host_room && pending_host_room==room) {
@@ -3580,7 +4495,7 @@ void runtime_public_itemless_poll_race_host(void) {
     restore_host_racers(room,now);
     if (have_guest_proof) restore_guest_racers(room,now);
     poll_handoff_masks(room,now);
-    poll_track_motion(room);
+    poll_track_motion(track_frame(room,now));
     if (have_laps) dispatch_laps(check_clock());
     handoff_watch(now);
     handoff_diag(now);
@@ -5093,7 +6008,6 @@ static void mm_values_load(void) {
 }
 static void (ABI *native_load_level)(const char *, void *); /* the zone loaded by name (0x1043dd0) */
 int runtime_online_mode_quit_race(void);                  /* runtime_online_mode.c */
-const char *rr_current_level(void);                       /* runtime_replay.c */
 
 void runtime_public_itemless_ranked_direct(int mode, uint64_t room) {
     direct_mode = mode & 1;
@@ -6681,6 +7595,12 @@ static void ABI start_match_host_guarded(void *manager) {
         pthread_mutex_unlock(&mode_lock);
         return;
     }
+    if (!lobby && handoff_host_lost && handoff_held_since && manager && match_session_manager &&
+        *match_session_manager==manager && retry_peer_locked(lap_race_locked(matchmaking_room)) &&
+        check_clock()-handoff_held_since<7000) {
+        pthread_mutex_unlock(&mode_lock);
+        return;
+    }
     const int joining=race_join_room && race_join_room==matchmaking_room && check_clock()<race_join_until &&
                       !local_race_quitting;
     int tell=0;
@@ -6842,6 +7762,25 @@ static void ABI updated(void *self, uint64_t room, uint64_t version, const char 
     }
     if (requeued || (current != room && (current || !tracked))) return; /* A delayed update must not replace a different lobby. */
     if (!confirmation_doc || bn>65536 || strnlen(confirmation_doc,(size_t)bn+1)!=bn) return;
+    const char *retry_seed=runtime_json_field(confirmation_doc,"octr_retry_seed");
+    if (retry_seed) {
+        if (!tracked || !room || !version || !host || !hn || hn>65536 || strnlen(host,(size_t)hn+1)!=hn ||
+            !runtime_replay_race_active() || !handoff_setting(&HO.enabled) ||
+            !accept(self,room,confirmation_doc,bn)) return;
+        const uint64_t leader=lobby_host_pid(host),seed=vote_number(retry_seed,0);
+        pthread_mutex_lock(&mode_lock);
+        struct LapRace retry=lap_race_locked(room);
+        if (retry_peer_locked(retry) && matchmaking_owner==self && leader==retry.host &&
+            seed==retry.seed && handoff_held_since && check_clock()-handoff_held_since<7000) {
+            queue_guest_join_locked(self,room,host,hn,confirmation_doc,bn,check_clock());
+            if (race_join_room==room) {
+                guest_binding.serial=0;
+                fprintf(stderr,"Matchmaking: room %" PRIu64 " retrying confirmed race host\n",room);
+            }
+        }
+        pthread_mutex_unlock(&mode_lock);
+        return;
+    }
     const char *waiting=runtime_json_field(confirmation_doc,"octr_listener_pending");
     const char *ready=runtime_json_field(confirmation_doc,"octr_listener_ready");
     if (waiting || ready) {
@@ -6912,12 +7851,15 @@ static void ABI updated(void *self, uint64_t room, uint64_t version, const char 
             const int racing=runtime_replay_race_active() || runtime_online_mode_race_running();
             int consumed=tracked && !racing && !runtime_room_mode_race_frozen() &&
                 stage_lobby_guest(self,room,version,new_host,host,hn,confirmation_doc,bn);
-            const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
-            const int changed=racing && new_host && previous && new_host!=previous;
-            const int enabled=changed && handoff_setting(&HO.enabled);
+            const int enabled=racing && handoff_setting(&HO.enabled);
             pthread_mutex_lock(&mode_lock);
             if (matchmaking_room==room && matchmaking_owner==self) {
-                if (changed) {
+                const uint64_t previous=__atomic_load_n(&race_lobby_host_pid,__ATOMIC_ACQUIRE);
+                if (room==last_departure_room && version<last_departure_version) {
+                    pthread_mutex_unlock(&mode_lock);
+                    return;
+                }
+                if (racing && new_host && previous && new_host!=previous) {
                     race_handoff_departed_pid=previous;
                     if (enabled) queue_guest_join_locked(self,room,host,hn,confirmation_doc,bn,check_clock());
                     else clear_race_join_locked();
@@ -7027,7 +7969,6 @@ static void ABI kicked(void *self, uint64_t room) {
     retire(self, room);
     native_kicked(self, room);
 }
-static size_t image_bytes;
 static void (ABI *native_party_reset_trace)(void *);
 static unsigned char (ABI *native_party_return_trace)(void *,void *,void *);
 typedef uint32_t (ABI *SessionInit)(void *,void *,void *,int);
@@ -7185,7 +8126,17 @@ static unsigned char ABI received_party_return(void *sender,void *message,void *
         unsigned char *party=party_manager ? *party_manager : NULL;
         int state=0;
         if (party) memcpy(&state,party+0x54,sizeof state);
+        const int alone=party && ranked_party_size()==1 && !runtime_room_mode_following();
         pthread_mutex_lock(&mode_lock);
+        /* A solo player who started a fresh search has no party leader.
+         * A return packet carries no session ID, and the queue can still
+         * report idle before the new startSearch reaches the server. */
+        if (alone && party_at_entry==1 && matchmaking_search && !entry_private &&
+            !matchmaking_room && !requeued_room && !match_found) {
+            pthread_mutex_unlock(&mode_lock);
+            fputs("Public matchmaking: ignored old party return during solo search\n",stderr);
+            return 1;
+        }
         const int public_session=matchmaking_search || search_server_active || matchmaking_room || (!entry_private && state==7);
         if (public_session) {
             /* Native return packets carry no room/search ID; corroborate against the current queue. */
@@ -7231,6 +8182,48 @@ static int mask_layout(const unsigned char *image,size_t shift) {
         !memcmp(end,"\x83\xbf\xa8\x00\x00\x00\x03\x74\x0f\xc7\x87\xa8\x00\x00\x00\x03\x00\x00\x00\xe9",20) &&
         next==(int32_t)(0xe3b5d0-(0xeb0fc0-shift+24)) && end[24]==0xc3;
 }
+/* Optional exclusion for the common velocity controller. The boot image
+ * size is checked by the caller. Unknown builds keep the normal type check. */
+static void *motion_velocity_getter(unsigned char *image,size_t shift) {
+    unsigned char *get=image+0xee7750-shift;
+    int32_t rel;
+    memcpy(&rel,get+3,4);
+    if (memcmp(get,"\x48\x8b\x05",3) || get[7]!=0xc3 ||
+        rel!=(int32_t)(0x2ade8b8-(0xee7750-shift+7))) return NULL;
+    return get;
+}
+
+/* 1.21 CSlider elapsed-time evaluator. Validate the caller as well as
+ * clamp, direction, easing and value store. Never guess a regional layout. */
+static MotionSeek motion_seek_layout(unsigned char *image,size_t shift) {
+    if (shift!=0 && shift!=0x10) return NULL;
+    unsigned char *seek=image+0xf93b70-shift,*call=image+0xf936e7-shift;
+    int32_t rel;
+    memcpy(&rel,call+1,4);
+    if (call[0]!=0xe8 || rel!=(int32_t)(seek-(call+5)) ||
+        memcmp(seek,"\x55\x48\x89\xe5\x53\x50\x48\x89\xfb\xc5\xfa\x10\x4b\x28",14) ||
+        memcmp(seek+0x2a,"\xc5\xfa\x11\x53\x48\x80\x7b\x40",8) ||
+        seek[0x4a]!=0xe8 || memcmp(seek+0x65,"\xc5\xfa\x11\x43\x44\x48\x83\xc4\x08\x5b\x5d\xc3",12)) return NULL;
+    return (MotionSeek)seek;
+}
+
+/* The relocated data table must still point at both known methods.
+ * Leave variant layouts and other mods intact. Never install by address
+ * alone. As with the existing race-event tables this runs before play. */
+static int track_bind_path(unsigned char *image,size_t shift) {
+    void *type=track_path_layout(image,shift);
+    if (!type) return 0;
+    /* RELRO is loaded as writable data. Its file offset and mapped
+     * address differ from the text segment by 0xc0000. */
+    unsigned char *vt=image+0x2566268;
+    if (ptr(vt,0)!=type || ptr(vt,0xb8)!=image+0xbf8480) return 0;
+    track_path_type=type;
+    TrackPathUpdate fn=track_move_path;
+    memcpy(&track_path_original,vt+0xb8,sizeof fn);
+    memcpy(vt+0xb8,&fn,sizeof fn);
+    return 1;
+}
+
 /* The movement callback has a 20-byte relocatable prefix. Check the
  * receiver, simulation clock and active-controller dispatch as well as
  * each metadata reference. EU 1.21 code is 16 bytes earlier here, all but
@@ -7530,6 +8523,12 @@ int runtime_public_itemless_start(unsigned char *image, size_t size) {
                 motion_types[0]=image+0xeccf60-shift;
                 motion_types[1]=image+0xed0ea0-shift;
                 motion_types[2]=image+0xec9990-shift;
+                motion_velocity_type=motion_velocity_getter(image,shift);
+                motion_seek=motion_seek_layout(image,shift);
+                puts(track_bind_path(image,shift) ? "Track cycles: native path layout verified" :
+                                                  "Track cycles: unsupported path, retaining native speed");
+                puts(motion_seek ? "Track cycles: native slider layout verified" :
+                                   "Track cycles: unsupported slider, retaining native timing");
                 handoff_entity_table=(void **)(image+0x2a92880);
                 handoff_component=native_dynamic_cast;
                 jump(tick,motion_update);

@@ -210,6 +210,25 @@ int main(void) {
     poll_guest(80000,NULL);
     CHECK(!race_join_room && !race_join_old_peer && !race_join_drained);
     puts("PASS silent idle failure retries once within original deadline, never over a busy task");
+    session[2]=previous;
+    previous[0x110]=2; /* previous test cleared the upstream */
+    queue_guest_join_locked(owner,room,c,sizeof c-1,"{}",2,91000);
+    poll_guest(91000,NULL);
+    handoff_host_lost=1;
+    handoff_held_race=race;
+    handoff_held_since=91001;
+    poll_guest(100000,NULL);
+    CHECK(joins==9);
+    poll_guest(100001,NULL);
+    poll_guest(110000,NULL);
+    CHECK(joins==10);
+    handoff_host_lost=0;
+    session[2]=replacement;
+    race_lobby_host_pid=33;
+    guest_binding=(struct GuestBinding){.room=room,.host=33,.connection=replacement,.until=120000};
+    poll_guest(110001,NULL);
+    CHECK(!race_join_room && joins==10);
+    puts("PASS stranded old peer retried once and callback's successful bind retained");
     return 0;
 #endif
 }

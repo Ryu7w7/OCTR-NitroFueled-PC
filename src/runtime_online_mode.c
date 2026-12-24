@@ -2219,16 +2219,21 @@ static int capture_finish_order(unsigned char *event) {
             saved->report.time : saved ? split_finish(saved,NULL,NULL) : lap_finish_stamp(items[i], NULL, NULL);
     }
     /* Correct delayed finish messages only when both racers have complete lap records.
-     * A missing remote timestamp is not proof of DNF: keep its host position. */
-    for (int i = 1; i < count; ++i)
-        for (int j = i; j > 0 && times[j] > 0 && times[j - 1] > 0 && times[j] < times[j - 1]; --j) {
-            const struct CupTotal key = order[j];
-            const int time = times[j];
-            order[j] = order[j - 1], times[j] = times[j - 1];
-            order[j - 1] = key, times[j - 1] = time;
-            printf("Race results: player %d (%d) ahead of player %d (%d): the host had them the other "
-                   "way round\n", key.id, time, order[j].id, times[j]);
-        }
+     * A missing remote timestamp is not proof of DNF: it never moves anyone on its own. But it must not
+     * stand between two known times either: after a host change the last finisher's time can still be on
+     * its way, and the winner stayed behind it, 6th with the best time. */
+    for (int i = 1; i < count; ++i) {
+        int j = 0;
+        while (j < i && !(times[i] > 0 && times[j] > times[i])) ++j;
+        if (j == i) continue;
+        const struct CupTotal key = order[i];
+        const int time = times[i];
+        printf("Race results: player %d (%d) ahead of player %d (%d): the host had them the other "
+               "way round\n", key.id, time, order[j].id, times[j]);
+        memmove(order + j + 1, order + j, (size_t)(i - j) * sizeof order[0]);
+        memmove(times + j + 1, times + j, (size_t)(i - j) * sizeof times[0]);
+        order[j] = key, times[j] = time;
+    }
     for (int i=count-2;i>=0;--i) {
         int dropped=0;
         for (int k=0;k<race_identity_count;++k)
@@ -5420,8 +5425,14 @@ static int lobby_timer_texts(unsigned char **desc, unsigned char **value) {
  * the one the race starts on, the same on every screen. */
 static float ranked_component_left = -1.0f;
 static uint64_t ranked_component_at;
+static uint64_t ranked_component_room;
 static uint64_t ranked_component_seed;
 static int ranked_component_held;
+
+static int ranked_timer_matches(uint64_t room,uint64_t seed) {
+    /* A legacy timer can still be drawn without a ballot seed. */
+    return room && room==ranked_component_room && seed==ranked_component_seed;
+}
 
 /* Ranked lobby timer, the timer artwork's own two lines (TimerDesc over TimerValue): while the room is
  * short of its minimum the label reads "WAITING" and the number below reads "2/3"; from the minimum the
@@ -5498,7 +5509,7 @@ static int ranked_retained_display(int survivor,struct ranked_hold_display *disp
     const int keep=guard && runtime_public_vote_recovering();
     if (!guard && !(runtime_ranked_active() && runtime_public_found_room())) return 0;
     const uint64_t seed=runtime_ranked_vote_seed();
-    const int current=seed && seed==ranked_component_seed;
+    const int current=seed && ranked_timer_matches(runtime_public_room(),seed);
     if (!keep && !survivor &&
         !(current && ranked_component_held && (guard || monotonic_ms()-ranked_component_at<1000))) return 0;
     *display=ranked_hold_display(runtime_public_vote_players(),ranked_waiting_players(),
@@ -5517,7 +5528,7 @@ static int ranked_retained_display(int survivor,struct ranked_hold_display *disp
 enum { RANKED_LOBBY_EXIT_SECONDS = 12, RANKED_REFILL_BACK_MS = 10000 };
 struct ranked_back_policy {
     uint64_t room, seed, unlock_at;
-    int counting;
+    int counting, locked;
 };
 static struct ranked_back_policy ranked_back;
 
@@ -5531,13 +5542,16 @@ static int ranked_back_step(struct ranked_back_policy *gate, uint64_t room, uint
          * host election during the same wait cannot extend the delay. */
         if (gate->counting) gate->unlock_at = now + RANKED_REFILL_BACK_MS;
         gate->counting = 0;
+        gate->locked = 0;
         return now < gate->unlock_at;
     }
-    /* A replacement timer may have no label for one frame. */
-    if (seconds < 0) return now < gate->unlock_at;
+    /* A missing tick or replacement timer is not a new countdown. Keep
+     * the last decision for this room and ballot until the clock returns. */
+    if (seconds < 0) return gate->locked || now < gate->unlock_at;
     gate->counting = 1;
     gate->unlock_at = 0;
-    return seconds <= RANKED_LOBBY_EXIT_SECONDS;
+    gate->locked = seconds <= RANKED_LOBBY_EXIT_SECONDS;
+    return gate->locked;
 }
 
 static int ranked_back_for_display(int retained, const struct ranked_hold_display *display) {
@@ -5549,8 +5563,13 @@ static int ranked_back_for_display(int retained, const struct ranked_hold_displa
     const uint64_t room = runtime_public_room(), seed = runtime_ranked_vote_seed();
     const uint64_t now = monotonic_ms();
     const int waiting = retained ? display->waiting : runtime_online_mode_ranked_waiting();
-    const int current = seed && seed == ranked_component_seed && ranked_component_at &&
-        now - ranked_component_at < 1000 && ranked_component_left >= 0.f && ranked_component_left <= 60.f;
+    /* Input may be the first callback after a long frame. A last-seconds
+     * sample from this ballot still counts, except across a refill wait. */
+    const int refilling = ranked_back.room==room && ranked_back.seed==seed && ranked_back.unlock_at;
+    const int current = ranked_timer_matches(room,seed) && ranked_component_at &&
+        ranked_component_left >= 0.f && ranked_component_left <= 60.f &&
+        (now - ranked_component_at < 1000 ||
+         (!refilling && ranked_component_left <= RANKED_LOBBY_EXIT_SECONDS));
     const int seconds = retained ? display->seconds : current ? (int)ceilf(ranked_component_left) : -1;
     return ranked_back_step(&ranked_back, room, seed, waiting, seconds, now);
 }
@@ -5615,7 +5634,8 @@ static void ranked_waiting_timer(void) {
         memcpy(timer_value_scale, value + 0x84, sizeof timer_value_scale);
     }
     const int waiting = retained ? display.waiting : runtime_online_mode_ranked_waiting();
-    const int timed = ranked_component_left >= 0.0f && monotonic_ms() - ranked_component_at < 1000;
+    const int timed = ranked_component_left >= 0.0f && monotonic_ms() - ranked_component_at < 1000 &&
+                      ranked_timer_matches(runtime_public_room(),runtime_ranked_vote_seed());
     if (active && (searching || retained || waiting || timed)) {
         if (!shown) {
             const char *d = pointer_at(desc, 0x30);
@@ -7015,6 +7035,8 @@ static int ranked_hold_countdown(unsigned char *self, int recovering) {
     players = runtime_online_mode_room_players();
     state = players > 0 && players < needed;   /* needed 0: the minimum not known yet, left alone */
     const uint64_t seed=runtime_ranked_vote_seed();
+    const uint64_t room=runtime_public_room();
+    if (room!=ranked_component_room) pause=(struct ranked_pause){0};
     const int64_t elapsed=seed ? runtime_public_vote_elapsed(seed) : -1;
     const int checkpoint=elapsed>=0 || (seed && seed==pause.seed && pause.left>=0.f);
     const int closing=seed && needed>0 && remaining<=RANKED_LOBBY_EXIT_SECONDS && !ranked_track_active;
@@ -7031,6 +7053,7 @@ static int ranked_hold_countdown(unsigned char *self, int recovering) {
     }
     float target = remaining;
     ranked_component_at = monotonic_ms();
+    ranked_component_room = room;
     ranked_component_seed = seed;
     ranked_component_held = hold;
     if (state==3) {
@@ -7950,16 +7973,19 @@ static int ranked_icon_logged;
  * controls which of those are still present and who wears the crown. These
  * display rows are never counted by voting, matchmaking, chat or racing. */
 struct ranked_name { uint64_t pid; char nick[17]; };
+/* At most eight admitted accounts and eight native rows. Both sets can
+ * coexist while the old peer list is torn down and replacements arrive. */
+enum { RANKED_NAME_CACHE = 16 };
 struct ranked_members {
     uint64_t room,seed,at;
-    struct ranked_name seen[8];
+    struct ranked_name seen[RANKED_NAME_CACHE];
     char missing[8][17], host[17];
-    int count;
+    int count, admitted;
 };
 static struct ranked_members ranked_members;
 
-static int ranked_name_index(const struct ranked_name rows[8],uint64_t pid) {
-    for (int i=0;pid && i<8;++i) if (rows[i].pid==pid) return i;
+static int ranked_name_index(const struct ranked_name *rows,int count,uint64_t pid) {
+    for (int i=0;pid && i<count;++i) if (rows[i].pid==pid) return i;
     return -1;
 }
 
@@ -7967,40 +7993,53 @@ static void ranked_members_refresh(struct ranked_members *m,uint64_t room,uint64
                                    unsigned char **players,int n,const uint64_t ids[8],int count,uint64_t host) {
     struct ranked_members next={.room=room,.seed=seed};
     if (!room || !seed) { *m=next; return; }
+    struct ranked_name native[8]={0};
     int live=0;
     for (int i=0;players && n<=8 && i<n;++i) {
         if (!players[i]) continue;
         uint64_t pid;
         memcpy(&pid,players[i]+0xa8,sizeof pid);
         const char *nick=pointer_at(players[i],0x68);
-        if (!pid || ranked_name_index(next.seen,pid)>=0 || (uintptr_t)nick<0x10000) continue;
-        const size_t len=strnlen(nick,sizeof next.seen[0].nick);
-        if (!len || len==sizeof next.seen[0].nick) continue;
-        next.seen[live].pid=pid;
-        memcpy(next.seen[live++].nick,nick,len+1);
+        if (!pid || ranked_name_index(native,live,pid)>=0 || (uintptr_t)nick<0x10000) continue;
+        const size_t len=strnlen(nick,sizeof native[0].nick);
+        if (!len || len==sizeof native[0].nick) continue;
+        native[live].pid=pid;
+        memcpy(native[live++].nick,nick,len+1);
     }
-    /* A leave callback can precede the admission update. Retain previous
-     * identities by value until then, preferring this frame's live names. */
-    int known=live;
-    if (m->room==room && m->seed==seed) {
-        for (int i=0;i<8 && known<8;++i)
-            if (m->seen[i].pid && ranked_name_index(next.seen,m->seen[i].pid)<0)
-                next.seen[known++]=m->seen[i];
+    const int same=m->room==room && m->seed==seed;
+    int valid=host && ids && count>0 && count<=8, leader=0;
+    for (int i=0;valid && i<count;++i) {
+        if (!ids[i]) valid=0;
+        if (ids[i]==host) leader=1;
+        for (int j=0;j<i;++j) if (ids[i]==ids[j]) valid=0;
     }
-    if (host && ids && count>0 && count<=8) {
-        for (int i=0;i<count;++i) {
-            if (!ids[i]) { *m=next; return; }
-            for (int j=0;j<i;++j) if (ids[i]==ids[j]) { *m=next; return; }
-        }
-        for (int i=0;i<count;++i) {
-            const int pos=ranked_name_index(next.seen,ids[i]);
-            if (pos<0) continue; /* never invent a name for a new player */
-            if (ids[i]==host) strcpy(next.host,next.seen[pos].nick);
-            if (pos>=live) strcpy(next.missing[next.count++],next.seen[pos].nick);
-        }
-        if (next.host[0]) next.at=now;
-        else next.count=0;
+    valid=valid && leader;
+    /* Resolve admitted accounts first. Native rows can still include the
+     * retired host. Never let those rows evict a survivor. A gap between
+     * admissions preserves the names without authorising any UI writes. */
+    const int seats=valid ? count : same ? m->admitted : 0;
+    for (int i=0;i<seats;++i) {
+        const uint64_t pid=valid ? ids[i] : m->seen[i].pid;
+        const int pos=ranked_name_index(native,live,pid);
+        const int old=same ? ranked_name_index(m->seen,RANKED_NAME_CACHE,pid) : -1;
+        if (pos<0 && old<0) continue; /* never invent a name for a new player */
+        const struct ranked_name *name=pos>=0 ? &native[pos] : &m->seen[old];
+        next.seen[next.admitted++]=*name;
+        if (!valid) continue;
+        if (pid==host) strcpy(next.host,name->nick);
+        if (pos<0) strcpy(next.missing[next.count++],name->nick);
     }
+    if (next.host[0]) next.at=now;
+    else next.count=0;
+    /* The new native peer can arrive before its admission, or disappear
+     * again before the next document. Keep both kinds of observation. */
+    int known=next.admitted;
+    for (int i=0;i<live;++i)
+        if (ranked_name_index(next.seen,known,native[i].pid)<0)
+            next.seen[known++]=native[i];
+    for (int i=0;same && i<RANKED_NAME_CACHE && known<RANKED_NAME_CACHE;++i)
+        if (m->seen[i].pid && ranked_name_index(next.seen,known,m->seen[i].pid)<0)
+            next.seen[known++]=m->seen[i];
     *m=next;
 }
 

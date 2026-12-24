@@ -65,6 +65,35 @@ static void test_menu_is_not_race(void) {
     network_state=NULL;network_race=NULL;test_level=NULL;
 }
 
+/* Room 63: the new host had the winner behind the last finisher, whose time had not arrived here. */
+static void test_unknown_time_is_no_barrier(void) {
+    enum { N=7 };
+    unsigned char manager[0x40]={0},list[0x28]={0},settings[0x30]={0},event[0x40]={0};
+    unsigned char racers[N][0x170]={{0}},players[N][0xd0]={{0}},handles[N][0x30]={{0}},laps[N][0x28]={{0}};
+    void *items[N],*manager_ptr=manager;
+    unsigned char *settings_ptr=settings;
+    const int last[N]={1600863,1617472,1638049,1707191,0,1534517,0};
+    int times[N][3];
+    *(void **)(manager+0x10)=list;*(int *)(list+12)=N;*(void ***)(list+0x20)=items;
+    *(int *)(settings+12)=3;racer_manager=&manager_ptr;race_settings=&settings_ptr;
+    for(int i=0;i<N;++i) {
+        items[i]=racers[i];times[i][0]=300000;times[i][1]=600000;times[i][2]=last[i];
+        *(void **)(racers[i]+0x10)=handles[i];*(void **)(handles[i]+0x28)=players[i];
+        *(int *)(players[i]+0xc8)=i+10;*(uint64_t *)(players[i]+0xa8)=i+100;
+        *(void **)(racers[i]+0x90)=laps[i];*(int *)(laps[i]+12)=3;
+        *(void **)(laps[i]+0x20)=times[i];*(int *)(event+0x20+i*4)=i+10;
+    }
+    public_match=ranked_match=1;
+    const int wanted[2][N]={{15,10,11,12,13,14,16},{15,10,11,12,13,14,16}};
+    for(int known=0;known<2;++known) {
+        times[4][2]=known ? 1778346 : 0;    /* with or without the last finisher's time: the same places */
+        assert(capture_finish_order(event));
+        for(int i=0;i<N;++i) assert(finish_order[i].id==wanted[known][i]);
+    }
+    racer_manager=NULL;race_settings=NULL;finish_order_count=0;public_match=ranked_match=0;
+    puts("a finish time still on its way does not hold back a faster racer: OK");
+}
+
 static void test_partial_finish_times(void) {
     unsigned char manager[0x40]={0},list[0x28]={0},settings[0x30]={0},event[0x40]={0};
     unsigned char racers[2][0x170]={{0}},players[2][0xd0]={{0}},handles[2][0x30]={{0}},laps[2][0x28]={{0}};
@@ -670,6 +699,7 @@ int main(void) {
     test_menu_is_not_race();
     test_ranked_intro();
     test_partial_finish_times();
+    test_unknown_time_is_no_barrier();
     test_departed_race_identity();
     test_verified_guest_returns();
     test_native_ai_survives_rehost();

@@ -20,8 +20,14 @@ static const char ready[]="{\"octr_listener_ready\":22}";
 static const char next_ready[]="{\"octr_listener_ready\":33}";
 static const char ranked[]="{\"octr_listener_ready\":22,\"octr_ranked_v1\":\"2/75/0/0000000000000007\"}";
 
+static int following;
+static const char *poll_body;
 int runtime_ryunet_request(const char *method,const char *target,char *body,size_t size) {
-    (void)body;(void)size;
+    if (!strcmp(method,"GET") && !strcmp(target,"/ryunet/matchmaking-status?name=Fixture")) {
+        CHECK(poll_body && strlen(poll_body)<size);
+        strcpy(body,poll_body);
+        return 200;
+    }
     CHECK(!strcmp(method,"POST") && strstr(target,"/ryunet/room-left?"));
     const char *via=strstr(target,"&via=");
     snprintf(last_via,sizeof last_via,"%s",via ? via+5 : "");
@@ -35,7 +41,9 @@ int runtime_online_mode_in_private(void) { return 0; }
 int runtime_party_server_enabled(void) { return 0; }
 int runtime_online_mode_race_running(void) { return racing; }
 int runtime_replay_race_active(void) { return 0; }
-int runtime_room_mode_following(void) { return 0; }
+int runtime_room_mode_following(void) { return following; }
+int runtime_party_server_promote(const char *who) { (void)who;return 0; }
+void runtime_party_server_defer_promote(const char *who) { (void)who; }
 int runtime_room_mode_race_frozen(void) { return frozen; }
 static int visible_players=3;
 int runtime_online_mode_room_players(void) { return visible_players; }
@@ -138,7 +146,79 @@ static void admitted(void) {
     CHECK(full_joins==1 && lobby_join_search==318 && !matchmaking_created);
     expected=22;
 }
+static void reply_to_search(const char *body) {
+    struct SearchPoll *job=calloc(1,sizeof *job);
+    CHECK(job);
+    job->generation=session_generation;
+    job->serial=search_poll_serial;
+    strcpy(job->target,"/ryunet/matchmaking-status?name=Fixture");
+    poll_body=body;
+    search_poll(job);
+    poll_body=NULL;
+}
+static void test_guest_to_ranked(void) {
+    unsigned char party[0x80]={0}, roster[0x28]={0}, peer[0x30]={0};
+    void *party_ptr=party,*rows[]={peer};
+    party_manager=&party_ptr;
+    *(void **)(party+0x18)=session;
+    *(void **)(party+0x30)=roster;
+    *(void ***)(roster+0x20)=rows;
+    *(int *)(roster+12)=1;
+    session[2]=old;
+    memcpy(old+0x118,&(int){2},4);
+    installed=following=menu_party_returned=party[0x6c]=1;
+    arm_private_room();
+    CHECK(entry_private && party_guest());
+    runtime_public_itemless_menu_return();
+    CHECK(menu_party_returned && !party[0x6c]);
+    *(int *)(roster+12)=0;
+    following=0;
+    const char *idle="{\"state\":\"idle\",\"elapsed\":0,\"timeout\":180,\"range\":0}";
+    for (int role=0;role<=2;++role) {
+        /* The native party can still be tearing down when the solo search
+         * starts. An idle sample may precede processing of startSearch. */
+        memcpy(old+0x118,&role,4);
+        runtime_public_itemless_reset();
+        arm_party_return();
+        searching=matchmaking_search=search_is_ranked=ranked_selected=1;
+        CHECK(party_at_entry==1 && !entry_private);
+        CHECK(received_party_return(NULL,NULL,NULL)==1);
+        reply_to_search(idle);
+        CHECK(matchmaking_search && !party_return_check && !party_return_received);
+    }
+    /* A current party leader still cancels a follower's queue after
+     * confirmation, but never on a still-searching status. */
+    runtime_public_itemless_reset();
+    *(int *)(roster+12)=1;
+    *(int *)(party+0x54)=7;
+    following=menu_party_returned=1;
+    arm_party_return();
+    CHECK(party_at_entry==2 && party_guest());
+    CHECK(received_party_return(NULL,NULL,NULL)==1 && party_return_check==1);
+    reply_to_search("{\"state\":\"searching\",\"elapsed\":1,\"timeout\":180,\"range\":0,\"ranked\":true}");
+    CHECK(!party_return_check && search_server_active);
+    CHECK(received_party_return(NULL,NULL,NULL)==1 && party_return_check==1);
+    reply_to_search(idle);
+    CHECK(party_return_check==2);
+    /* The premade search owner still observes a cancellation while
+     * a departure briefly reduces the visible roster to one. */
+    runtime_public_itemless_reset();
+    following=0;
+    *(int *)(roster+12)=0;
+    memcpy(old+0x118,&(int){1},4);
+    matchmaking_search=1;
+    CHECK(party_at_entry==2 && ranked_party_size()==1);
+    CHECK(received_party_return(NULL,NULL,NULL)==1 && party_return_check==1);
+    reply_to_search(idle);
+    CHECK(party_return_check==2);
+    party_manager=NULL;
+    menu_party_returned=party_at_entry=1;
+    guest_quit_at=0;
+    runtime_public_itemless_reset();
+    puts("PASS private guest to solo Ranked, stale party return, real leader cancellation");
+}
 int main(void) {
+    test_guest_to_ranked();
     CHECK(listener_pid("18446744073709551615}")==UINT64_MAX);
     CHECK(!listener_pid("18446744073709551616}") && !listener_pid("0}") && !listener_pid("-1}"));
     setup();

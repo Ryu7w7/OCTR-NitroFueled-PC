@@ -253,6 +253,88 @@ static void test_turns(unsigned char *image,unsigned char *asset,const uint32_t 
     memcpy(image+0xe45951,native,15);assert(!munmap(bridge,576));
 }
 
+/* Exercise the existing vector projection directly with the real driving data.
+ * For one step, compare with the SAME bank and lateral momentum but vz=0.
+ * A free hop must retain the vertical speed of the original step. */
+static void bank_step(unsigned char *image, unsigned char *archetype, float dt, int surface_on,
+                      float roll, float pitch, float yaw, float fwd, float side, float vz,
+                      int enabled, float out[3]) {
+    _Alignas(16) unsigned char kart[0x400]={0}, entity[0x400]={0}, message[0x40]={0};
+    unsigned char handle[0x40]={0}, boost_handle[0x40]={0}, boost[0x80]={0};
+    unsigned char clock[0x40]={0}, vtable[0x300]={0}, transform[0x80]={0};
+    unsigned char surface_handle[0x30]={0}, surface[0x30]={0};
+    void *frame_clock=clock;
+    timestep_clock=&frame_clock;
+    put_ptr(image,motion_clock_address,clock);
+    put_ptr(vtable,0xb8,entity_changed); put_ptr(entity,0,vtable);
+    put_ptr(handle,0x28,archetype); put_ptr(kart,0xb8,handle); put_ptr(kart,0x18,entity);
+    put_ptr(boost_handle,0x28,boost); put_ptr(kart,0x90,boost_handle); put_ptr(entity,0x100,boost);
+    put_float(kart,0x190,1); put_float(kart,0x198,1); put_float(kart,0x19c,1);
+    put_float(kart,0x210,1); put_float(kart,0x1b8,1); put_int(kart,0xe0,2);
+    if (surface_on) {
+        put_ptr(kart,0x180,surface_handle); put_ptr(surface_handle,0x28,surface);
+        put_float(surface,0x1c,.8f);
+    }
+    put_ptr(entity,0x30,transform); put_float(transform,0x60,roll);
+    put_float(transform,0x64,pitch); put_float(transform,0x68,yaw);
+    const float c=cosf(yaw),s=sinf(yaw);
+    put_float(entity,0x60,c*fwd-s*side); put_float(entity,0x64,s*fwd+c*side);
+    put_float(entity,0x68,vz); put_float(kart,0x248,dt);
+    put_float(clock,0x2c,1); put_float(clock,0x34,dt);
+    put_float(clock,0x24,dt); put_float(clock,0x18,dt);
+    put_float(message,0x18,dt); kart_motion_dt=dt;
+    neutral_hop_kart=enabled ? kart : NULL;
+    ((KartMotion)(image+0xe46250))(kart,entity,message);
+    neutral_hop_kart=NULL; timestep_clock=NULL; kart_motion_dt=0;
+    out[0]=c*real(entity,0x60)+s*real(entity,0x64);
+    out[1]=c*real(entity,0x64)-s*real(entity,0x60);
+    out[2]=real(entity,0x68);
+}
+
+static void bank_steps(unsigned char *image,unsigned char *asset,unsigned char *offsets,unsigned count) {
+    unsigned cases=0, amplified=0;
+    const float rates[]={30,60,144}, rolls[]={-.48f,-.26f,0,.14f,.38f};
+    const float speeds[]={-140,0,141,1700}, sides[]={-120,0,230}, rises[]={754,-390};
+    corrected=1;
+    for(unsigned a=0;a<count;++a) {
+        const uint32_t offset=(uint32_t)integer(offsets,4*a);
+        for(unsigned rate=0;rate<3;++rate) for(int surface=0;surface<2;++surface)
+        for(unsigned i=0;i<5;++i) for(unsigned v=0;v<4;++v)
+        for(unsigned j=0;j<3;++j) for(unsigned h=0;h<2;++h) {
+            float raw[3], horizontal[3], fixed[3];
+            const float yaw=i%2 ? -1.3814f : .73f, pitch=i%2 ? -.13f : .08f;
+            for(unsigned mode=0;mode<3;++mode)
+                bank_step(image,asset+offset,1.f/rates[rate],surface,rolls[i],pitch,yaw,
+                          speeds[v],sides[j],mode==1 ? 0 : rises[h],mode==2,
+                          mode==0 ? raw : mode==1 ? horizontal : fixed);
+            if (speeds[v]>50 || !rolls[i]) assert(!memcmp(raw,fixed,sizeof raw));
+            else {
+                amplified+=fabsf(raw[1]-horizontal[1])>100;
+                assert(fabsf(fixed[1]-horizontal[1])<.002f);
+                assert(fabsf(fixed[0]-raw[0])<.002f && fixed[2]==raw[2]);
+            }
+            ++cases;
+        }
+    }
+    assert(amplified>0);
+    printf("banked hop projection: %u cases, %u original lateral errors above 100\n",cases,amplified);
+    /* Same short upward sequence twice, carrying the resulting XY to the
+     * next step. Vertical inputs approximate a stationary hop in Test 6. */
+    const float rise[]={754.5f,694.f,630.f,537.75f};
+    float peak[2]={0,0};
+    for (int enabled=0;enabled<2;enabled++) {
+        float v[3]={0};
+        for (int k=0;k<4;k++) {
+            bank_step(image,asset+(uint32_t)integer(offsets,0),1.f/60,0,-.26f,-.13f,
+                      -1.3814f,v[0],v[1],rise[k],enabled,v);
+            assert(v[2]==rise[k]);
+            peak[enabled]=fmaxf(peak[enabled],fabsf(v[1]));
+        }
+    }
+    assert(peak[0]>400 && peak[1]<.002f);
+    printf("stationary hop (four 60 Hz steps): peak lateral %.3f -> %.3f\n",peak[0],peak[1]);
+}
+
 int main(int argc, char **argv) {
     assert(argc==3);
     size_t length;
@@ -338,6 +420,9 @@ int main(int argc, char **argv) {
     }
     const uint32_t count=(uint32_t)integer(fixture,at); at+=4;
     assert(count==8 && at+(uint64_t)count*4==length);
+    for (unsigned i=0;i<count;i++) assert((uint64_t)(uint32_t)integer(fixture,at+4*i)+0xb0<=asset_size);
+    bank_steps(image,asset,fixture+at,count);
+    corrected=0;
     const unsigned rates[]={30,32,60,64,120,128,144,240,256,0};
     const float scales[]={.25f,.5f,1,2};
     const float starts[]={0,1600,1600,1600,1600,4000,-500};

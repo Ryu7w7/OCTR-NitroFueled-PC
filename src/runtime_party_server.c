@@ -39,7 +39,7 @@ static unsigned long long seen_generation;
 static int pending_promote;       /* a promotion arrived while a race was frozen */
 static int was_racing;            /* last tick saw a race running */
 static char deferred_successor[24]; /* host: successor to promote once the race ends */
-static int matchmaking_mode;           /* this session backs a matchmaking queue, not a private room */
+static enum { PARTY_PRIVATE, PARTY_QUEUE_GROUP, PARTY_QUEUE_SOLO } matchmaking_mode;
 static int matchmaking_host_lost_done; /* requeue once when the queue's host disappears */
 
 /* The members poll runs on a thread of its own. runtime_party_server_tick runs on lobby frames and online race frames;
@@ -50,6 +50,15 @@ static int matchmaking_host_lost_done; /* requeue once when the queue's host dis
 static int poll_busy, poll_ready;
 static uint64_t poll_next;
 static char poll_target[512], poll_reply[2048];
+/* Session names are reusable. A private-room poll may arrive after a
+ * search starts, even when both sessions have the same name. */
+static uint64_t poll_epoch, poll_started_epoch;
+static void invalidate_members_locked(void) {
+    ++poll_epoch;
+    poll_ready=0;
+    poll_next=0;
+    /* The one outstanding worker owns poll_busy until it finishes. */
+}
 
 static void *poll_members(void *unused) {
     (void)unused;
@@ -60,7 +69,7 @@ static void *poll_members(void *unused) {
     body[0] = 0;
     const int status = runtime_ryunet_request("GET", target, body, sizeof body);
     pthread_mutex_lock(&lock);
-    if (status == 200) {
+    if (status == 200 && poll_started_epoch==poll_epoch) {
         memcpy(poll_reply, body, sizeof poll_reply);
         poll_reply[sizeof poll_reply - 1] = 0;
         poll_ready = 1;
@@ -234,6 +243,7 @@ int runtime_party_server_create(const char *sid) {
     }
     snprintf(my_name, sizeof my_name, "%s", me);
     snprintf(owner_name, sizeof owner_name, "%s", me); /* we just created it */
+    invalidate_members_locked();
     seen_generation = 0;
     pending_promote = 0;
     kicked_seen = 0;
@@ -275,6 +285,8 @@ int runtime_party_server_join(const char *sid) {
     }
     snprintf(my_name, sizeof my_name, "%s", me);
     owner_name[0] = 0; /* guest: learn the real owner from the first poll */
+    seen_generation = 0;
+    invalidate_members_locked();
     kicked_seen = 0;
     room_closed = 0;
     pthread_mutex_unlock(&lock);
@@ -288,20 +300,26 @@ int runtime_party_server_join(const char *sid) {
 void runtime_party_server_matchmaking(int i_am_host, const char *host_name) {
     if (!enabled) return;
     pthread_mutex_lock(&lock);
-    matchmaking_mode = 1;
+    /* A guest leaving a private race can have no role and no peer yet.
+     * Never turn the previous private session into a queue by default. */
+    matchmaking_mode = PARTY_PRIVATE;
     matchmaking_host_lost_done = 0;
+    invalidate_members_locked();
     pthread_mutex_unlock(&lock);
+    char sid[96];
     if (i_am_host) {
         const char *me = runtime_np_get_online_name();
         if (!me || !*me) return;
-        char sid[96];
         snprintf(sid, sizeof sid, "cusa13795-session-%s", me);
-        runtime_party_server_create(sid); /* dedupes: keeps the private-room session if already active */
+        if (!runtime_party_server_create(sid)) return;
     } else if (host_name && *host_name) {
-        char sid[96];
         snprintf(sid, sizeof sid, "cusa13795-session-%s", host_name);
-        runtime_party_server_join(sid);
-    }
+        if (runtime_party_server_join(sid)!=1) return;
+    } else return;
+    pthread_mutex_lock(&lock);
+    if (!strcasecmp(sid,session_id))
+        matchmaking_mode = host_name && *host_name ? PARTY_QUEUE_GROUP : PARTY_QUEUE_SOLO;
+    pthread_mutex_unlock(&lock);
 }
 
 struct Leave {
@@ -328,7 +346,8 @@ void runtime_party_server_matchmaking_leave(int keep_party) {
     char sid[96], me[24];
     snprintf(sid, sizeof sid, "%s", session_id);
     snprintf(me, sizeof me, "%s", my_name);
-    matchmaking_mode = 0;
+    matchmaking_mode = PARTY_PRIVATE;
+    if (mm) invalidate_members_locked();
     pthread_mutex_unlock(&lock);
     if (keep_party || !mm || !sid[0] || !me[0]) return;
     struct Leave *job = calloc(1, sizeof *job);
@@ -419,17 +438,21 @@ void runtime_party_server_tick(void) {
     char sid[96], me[24];
     snprintf(sid, sizeof sid, "%s", session_id);
     snprintf(me, sizeof me, "%s", my_name);
+    const uint64_t epoch = poll_epoch;
     pthread_mutex_unlock(&lock);
     if (!sid[0] || !me[0]) return;
 
-    /* Poll is read-only HTTP: safe even during a race. Only the role flip below is gated. */
+    /* Share a start reference without any extra request. Queue parties
+     * receive their race timing through room-alive instead. */
     char target[512], body[sizeof poll_reply];
-    snprintf(target, sizeof target, "/v1/sessions/%s/members?name=%s", sid, me);
+    snprintf(target, sizeof target, "/v1/sessions/%s/members?name=%s&race=%d", sid, me, !!racing);
     const uint64_t now = runtime_wait_clock();
     pthread_mutex_lock(&lock);
+    if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
     const int start = !poll_busy && now >= poll_next;
     if (start) {
         poll_busy = 1;
+        poll_started_epoch = epoch;
         poll_next = now + POLL_INTERVAL_NS;
         snprintf(poll_target, sizeof poll_target, "%s", target);
     }
@@ -490,6 +513,7 @@ void runtime_party_server_tick(void) {
         kicked_now = hit && end && hit < end;
     }
     pthread_mutex_lock(&lock);
+    if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
     room_closed = closed_now;
     /* The host's own room says otherwise than its choice (a send lost, or the server restarted and revived it
      * open): send the choice again, at most every 5 s. */
@@ -521,6 +545,7 @@ void runtime_party_server_tick(void) {
     }
 
     pthread_mutex_lock(&lock);
+    if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
     int changed = g != seen_generation;
     seen_generation = g;
     char prev_owner[24];
@@ -543,10 +568,11 @@ void runtime_party_server_tick(void) {
         /* This records the server owner. Native race transport promotion is handled separately. */
         /* A queue has no ctrRoom to push us: when the session owner changes away from the
          * host we were following, the survivor requeues in the same mode instead of bengong. */
-        if (mm && !mm_done && !racing && !runtime_public_found_room() &&
+        if (mm==PARTY_QUEUE_GROUP && !mm_done && !racing && !runtime_public_found_room() &&
             prev_owner[0] && ownern[0] &&
             strcasecmp(prev_owner, ownern)) {   /* "Ryu7w7" (ours) and "ryu7w7" (the server's) are one */
             pthread_mutex_lock(&lock);
+            if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
             matchmaking_host_lost_done = 1;
             pthread_mutex_unlock(&lock);
             fprintf(stderr, "Party server: queue host %s left (owner now %s), aborting queue\n",

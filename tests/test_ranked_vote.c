@@ -398,6 +398,47 @@ static void recovered_members(void) {
     puts("PASS public roster holds verified nicknames and host through 3-to-2 and 8-to-7 rebinds");
 }
 
+static void full_room_refill(void) {
+    struct ranked_members m={0};
+    unsigned char players[10][0xb8]={{0}}, *rows[10];
+    const char *names[]={"Retired","Guest","Three","Four","Five","Six","Seven","NextHost","New","Last"};
+    for (int i=0;i<10;++i) {
+        rows[i]=players[i];
+        *(const char **)(players[i]+0x68)=names[i];
+        *(uint64_t *)(players[i]+0xa8)=11+i;
+    }
+    const uint64_t first[8]={18,12,13,14,15,16,17,19}, second[8]={18,13,14,15,16,17,19,20};
+    unsigned char *partial[]={rows[1],rows[8]};
+    unsigned char *stale[]={rows[0],rows[1],rows[2],rows[3],rows[4],rows[5],rows[8],rows[9]};
+    /* The promoted host was last in a full roster. A replacement is
+     * already visible when the seven surviving peers start to rebind. */
+    ranked_members_refresh(&m,75,71,100,rows,8,NULL,0,0);
+    ranked_members_refresh(&m,75,71,101,partial,2,first,8,18);
+    assert(m.count==6 && m.at==101 && !strcmp(m.host,"NextHost"));
+    assert(!strcmp(m.missing[0],"NextHost"));
+    for (int i=1;i<6;++i) assert(!strcmp(m.missing[i],names[i+1]));
+    /* Two old peers still have native rows. Neither can displace an
+     * admitted nickname, even with the next update one frame late. */
+    ranked_members_refresh(&m,75,71,102,stale,8,NULL,0,0);
+    assert(!m.count && !m.at);
+    const uint64_t duplicate[8]={18,13,14,15,16,17,19,19};
+    ranked_members_refresh(&m,75,71,102,stale,8,duplicate,8,18);
+    assert(!m.count && !m.at && !m.host[0]);
+    ranked_members_refresh(&m,75,71,102,stale,8,second,8,11);
+    assert(!m.count && !m.at && !m.host[0]);
+    ranked_members_refresh(&m,75,71,103,stale,8,second,8,18);
+    assert(m.count==2 && !strcmp(m.host,"NextHost"));
+    assert(!strcmp(m.missing[0],"NextHost") && !strcmp(m.missing[1],"Seven"));
+    ranked_members_refresh(&m,75,71,104,NULL,0,second,8,18);
+    assert(m.count==8 && !strcmp(m.host,"NextHost"));
+    for (int i=0;i<8;++i) assert(!strcmp(m.missing[i],names[second[i]-11]));
+    ranked_members_refresh(&m,75,71,105,rows+2,8,second,8,18);
+    assert(!m.count && !strcmp(m.host,"NextHost"));
+    ranked_members_refresh(&m,76,71,106,NULL,0,second,8,18);
+    assert(!m.count && !m.at && !m.host[0]);
+    puts("PASS eight-seat refill preserves admitted names through partial and stale native rosters");
+}
+
 static char ids[42][24];
 static struct test_map maps[42];
 
@@ -559,17 +600,29 @@ static void exercise_screen(int seat,int initial,int minimum) {
         screen_admit(seat,0,0,0);
         screen_clock(initial,47000);
         ranked_component_seed=screen_seed;
+        ranked_component_room=75;
         ranked_component_at=monotonic_ms();
         ranked_component_held=0;
         ranked_component_left=12.01f;
         screen_label(desc,value,"Match Begins In","13");
+        ranked_component_at-=1001;
+        assert(!runtime_online_mode_ranked_exit_locked()); /* last shown value was 13 */
+        ranked_component_at=monotonic_ms();
         ranked_component_left=12.f;
-        screen_label(desc,value,"Match Begins In","12");
         ranked_component_seed=screen_seed+1;
         assert(!runtime_online_mode_ranked_exit_locked());
         ranked_component_seed=screen_seed;
-        ranked_component_at-=1001;
+        ranked_component_room=74; /* another room's timer with the same seed */
         assert(!runtime_online_mode_ranked_exit_locked());
+        ranked_component_room=75;
+        ranked_component_at-=1001;
+        assert(runtime_online_mode_ranked_exit_locked()); /* first input after a stalled tick */
+        ranked_component_at=monotonic_ms();
+        screen_label(desc,value,"Match Begins In","12");
+        ranked_component_at-=1001;
+        assert(runtime_online_mode_ranked_exit_locked()); /* stalled native timer */
+        ranked_component_at-=15000;
+        assert(runtime_online_mode_ranked_exit_locked());
         ranked_component_at=monotonic_ms();
         matchmaking_private_project=1;
         assert(!runtime_online_mode_ranked_exit_locked());
@@ -713,6 +766,7 @@ static void back_timing(void) {
     assert(!ranked_back_step(&gate,75,71,0,13,30));
     ranked_back_legend(&project,ranked_back_step(&gate,75,71,0,12,100));
     assert(back_removes==1 && !back_adds);
+    assert(ranked_back_step(&gate,75,71,0,-1,899));
     for (int i=0;i<10000;++i) {
         const int blocked=i==200 ? ranked_back_step(&gate,75,71,0,-1,1100) :
                                    ranked_back_step(&gate,75,71,1,5,900+i);
@@ -721,6 +775,7 @@ static void back_timing(void) {
     }
     assert(back_removes==1 && !back_adds);
     assert(!ranked_back_step(&gate,75,71,1,5,10900));
+    assert(!ranked_back_step(&gate,75,71,0,-1,10901));
     ranked_back_legend(&project,0);
     ranked_back_legend(&project,0);
     assert(back_removes==1 && back_adds==1);
@@ -733,6 +788,16 @@ static void back_timing(void) {
     assert(ranked_back_step(&gate,75,72,0,12,25000));
     assert(!ranked_back_step(&gate,77,72,1,-1,25001)); /* different room */
     assert(!ranked_back_step(&gate,0,0,0,0,26000));
+    assert(ranked_back_step(&gate,80,72,0,12,27000));
+    assert(!ranked_back_step(&gate,81,72,0,-1,28000));
+    assert(ranked_back_step(&gate,81,72,0,4,29000));
+    assert(!ranked_back_step(&gate,81,73,0,-1,30000));
+    assert(ranked_back_step(&gate,81,73,0,3,31000));
+    assert(ranked_back_step(&gate,81,73,0,-1,45000));
+    assert(ranked_back_step(&gate,81,73,1,-1,46000));
+    assert(ranked_back_step(&gate,81,73,1,-1,55999));
+    assert(!ranked_back_step(&gate,81,73,1,-1,56000));
+    puts("PASS Ranked Back stays locked through missing ticks, resets per ballot, returns after 10s waiting");
     add_legend=NULL;
     gui_manager=NULL;
 }
@@ -750,6 +815,7 @@ int main(void) {
     recovered_ballot();
     recovered_countdown();
     recovered_members();
+    full_room_refill();
     recovered_screen();
     const char *doc = "{\"octr_vote_seed\":18446744073709551615,\"update_id\":1}";
     const char *other = "{\"octr_vote_seed\": 12345 }";

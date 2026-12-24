@@ -18,7 +18,10 @@ static int g_requests;
 static char g_reply[2048];
 static char g_online_name[24] = "HostA";
 static char g_promote_request[512];
+static int g_kicks, g_hold_get;
 
+void runtime_friends_notice(int kind, const char *name) { (void)kind; (void)name; }
+void runtime_public_itemless_kicked(void) { ++g_kicks; }
 int runtime_room_mode_race_frozen(void) { return g_frozen; }
 int runtime_online_mode_race_running(void) { return g_native_racing; }
 const char *runtime_np_get_online_name(void) { return g_online_name; }
@@ -34,6 +37,10 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
         if (n >= size) n = size - 1;
         memcpy(body, g_reply, n);
         body[n] = 0;
+    }
+    if (!strcmp(method,"GET") && __atomic_load_n(&g_hold_get,__ATOMIC_ACQUIRE)==1) {
+        __atomic_store_n(&g_hold_get,2,__ATOMIC_RELEASE);
+        while (__atomic_load_n(&g_hold_get,__ATOMIC_ACQUIRE)==2) usleep(1000);
     }
     return 200;
 }
@@ -56,11 +63,79 @@ static void wait_poll(void) {
 static void reset(void) {
     g_frozen = g_native_racing = 0; g_requests = 0;
     g_last_request[0] = 0; g_reply[0] = 0;
+#ifdef _WIN32
+    assert(!_putenv_s("BB_PARTY_SERVER", "1"));
+#else
     setenv("BB_PARTY_SERVER", "1", 1);
+#endif
     runtime_party_server_init();
     /* seed a session so promote/tick have an id */
     strcpy(g_reply, "{\"sessionId\":\"cusa13795-session-HostA\"}");
     runtime_party_server_create("cusa13795-session-HostA");
+}
+
+static void deliver(const char *body) {
+    wait_poll();
+    pthread_mutex_lock(&lock);
+    assert(strlen(body)<sizeof poll_reply);
+    strcpy(poll_reply,body);
+    poll_ready=1;
+    poll_next=UINT64_MAX;
+    pthread_mutex_unlock(&lock);
+    runtime_party_server_tick();
+}
+
+static void test_guest_to_ranked(void) {
+    const char *first="{\"owner\":\"FormerHost\",\"generation\":7}";
+    const char *second="{\"owner\":\"Other\",\"generation\":8}";
+    g_found_room=g_native_racing=g_frozen=g_queue_aborts=0;
+    strcpy(g_reply,"{\"sessionId\":\"cusa13795-session-formerhost\"}");
+    assert(runtime_party_server_join("cusa13795-session-FormerHost")==1);
+    deliver(first);
+    /* No native role or remote name during private party teardown. */
+    runtime_party_server_matchmaking(0,"");
+    deliver(second);
+    assert(!g_queue_aborts && !matchmaking_mode);
+    /* A response already waiting from the private party must not carry
+     * over, even if the next party has the same deterministic id. */
+    strcpy(poll_reply,second);
+    poll_ready=1;
+    runtime_party_server_matchmaking(0,"FormerHost");
+    assert(!poll_ready && matchmaking_mode);
+    deliver(first);
+    assert(!g_queue_aborts);
+    deliver(second);
+    assert(g_queue_aborts==1);
+    deliver(first);
+    assert(g_queue_aborts==1);
+    runtime_party_server_matchmaking_leave(1);
+    /* Pause the real poll worker after the mock HTTP exchange and release
+     * it after a new queue has reused the old deterministic session ID. */
+    strcpy(g_reply,second);
+    __atomic_store_n(&g_hold_get,1,__ATOMIC_RELEASE);
+    poll_next=0;
+    runtime_party_server_tick();
+    for (int n=0;n<2000 && __atomic_load_n(&g_hold_get,__ATOMIC_ACQUIRE)!=2;++n) usleep(1000);
+    assert(__atomic_load_n(&g_hold_get,__ATOMIC_ACQUIRE)==2);
+    strcpy(g_reply,"{\"sessionId\":\"cusa13795-session-formerhost\"}");
+    runtime_party_server_matchmaking(0,"FormerHost");
+    __atomic_store_n(&g_hold_get,0,__ATOMIC_RELEASE);
+    wait_poll();
+    assert(!poll_ready && matchmaking_mode);
+    deliver(first);
+    assert(g_queue_aborts==1);
+    runtime_party_server_matchmaking_leave(1);
+    /* A host of a solo search is never following the previous owner. */
+    strcpy(g_reply,"{\"sessionId\":\"cusa13795-session-hosta\"}");
+    runtime_party_server_matchmaking(1,NULL);
+    assert(matchmaking_mode);
+    deliver(first);
+    assert(g_queue_aborts==1);
+    runtime_party_server_matchmaking_leave(1);
+    assert(runtime_party_server_join("cusa13795-session-HostA")==1);
+    deliver("{\"owner\":\"FormerHost\",\"generation\":9,\"kicked\":[\"hosta\"]}");
+    assert(g_kicks==1 && !session_id[0]);
+    puts("PASS stale private owner, in-flight reply, current queue follower, solo host and direct kick");
 }
 
 int main(void) {
@@ -142,7 +217,12 @@ int main(void) {
     runtime_party_server_matchmaking_leave(1);
     assert(!matchmaking_mode && !g_requests && !strcmp(session_id, "cusa13795-session-hosta"));
 
+    test_guest_to_ranked();
+#ifdef _WIN32
+    assert(!_putenv_s("BB_PARTY_SERVER", ""));
+#else
     unsetenv("BB_PARTY_SERVER");
+#endif
     puts("Party server: race-safety tests passed");
     return 0;
 }
