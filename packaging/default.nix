@@ -13,7 +13,7 @@ let
   # Only what the package needs (the tree also holds builds, profiles and captures).
   wanted = [
     "run.sh" "run.py" "out" "out/sacredfire" "out/bb-gpu-capabilities" "out/gpu" "out/gpu/libbbgpu.so"
-    "out/launcher" "out/launcher/sacredfire-launcher" "out/VERSION" "tools" "tools/gen_import_names.py" "tools/make_online_key_patch.py"
+    "out/launcher" "out/launcher/sacredfire-launcher" "out/VERSION" "tools" "tools/gen_import_names.py" "tools/make_online_key_patch.py" "out/aerolib.inl"
     # the native Vulkan engine's shaders are built on the player's PC (scripts/native_shaders.py)
     "tools/shaders" "tools/shaders/build_spirv.py" "third_party" "packaging" "packaging/windows"
     "out/eosbridge" "out/eosbridge/ryunet-bridge" "out/eosbridge/libEOSSDK-Linux-Shipping.so"
@@ -26,7 +26,8 @@ let
       in builtins.elem rel wanted
         || lib.any (dir: lib.hasPrefix (dir + "/") rel) assetDirs;
   };
-  python = pkgs.python3;
+  # Python without its static library (65 MB), tests, IDLE and Tkinter, which no script uses (27/11).
+  python = pkgs.python3.override { stripConfig = true; stripIdlelib = true; stripTests = true; stripTkinter = true; };
   # Mesa's Vulkan drivers come with the package (RADV and ANV); bbport_vulkan.py adds the host
   # NVIDIA ICD and only its vendor libraries (matching the host's kernel module). Only the two
   # drivers, not the whole Mesa: its OpenGL drivers and LLVM were ~800 MB of the package. RADV
@@ -92,6 +93,7 @@ let
   common = ''
       --prefix XDG_DATA_DIRS : ${mangohud}/share \
       --set-default FONTCONFIG_FILE ${fontsConf} \
+      --run 'export OCTR_ORIGINAL_LC_ALL="''${OCTR_ORIGINAL_LC_ALL-''${LC_ALL-}}"' \
       --set-default LC_ALL C.UTF-8 \
       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ pkgs.libglvnd pkgs.libx11 pkgs.libxext pkgs.libxcb ]} \
       --set BB_VULKANINFO ${pkgs.vulkan-tools}/bin/vulkaninfo \
@@ -121,8 +123,10 @@ pkgs.stdenv.mkDerivation {
     cp -r packaging/windows/steamgrid $d/art/steamgrid
     # The shader recipe (shaders/README.md): prepared for the player's GPU at the first start.
     if [ -d shaders ]; then cp -r shaders $d/; fi
-    # run.sh generates the eboot's import names with it (shadPS4's aerolib list, fetched once).
+    # run.sh generates the eboot's import names with it (shadPS4's aerolib list, out/aerolib.inl, which
+    # appimage.sh fetches once).
     install -Dm755 tools/gen_import_names.py $d/tools/gen_import_names.py
+    install -Dm644 out/aerolib.inl $d/tools/aerolib.inl
     # run.sh runs scripts/online_key_local.py (a non-production server's auth key), which imports it.
     install -Dm644 tools/make_online_key_patch.py $d/tools/make_online_key_patch.py
     # The native Vulkan engine's shader build: its translator and driver script (DXC: BB_DXC below).
@@ -133,7 +137,9 @@ pkgs.stdenv.mkDerivation {
     install -m755 out/bb-gpu-capabilities $d/bin/bb-gpu-capabilities
     install -Dm755 out/gpu/libbbgpu.so $d/bin/gpu/libbbgpu.so
     if [ -d out/dlss ]; then
-      cp -a out/dlss/*.so* $d/bin/
+      # the bridge only: NVIDIA's runtime (59 MB) is downloaded the first time DLSS is chosen (run.sh,
+      # scripts/components.py), as on Windows
+      cp -a out/dlss/libsacredfire_dlss.so $d/bin/
       mkdir -p $d/licenses
       cp out/dlss/*LICENSE.txt $d/licenses/
     fi
@@ -169,17 +175,17 @@ pkgs.stdenv.mkDerivation {
     makeShellWrapper ${python}/bin/python3 $out/libexec/sacredfire \
       ${common}      --add-flags "$out/share/sacredfire/launcher/bbport_vulkan.py $out/share/sacredfire/bin/sacredfire-launcher" \
       --set BB_PREBUILT 1 \
-      --set PYTHON ${pkgs.python3}/bin/python3 \
+      --set PYTHON ${python}/bin/python3 \
       --set BB_DXC ${pkgs.directx-shader-compiler}/bin/dxc \
       --set BB_BUNDLED_VK_DRIVER_FILES ${icds} \
       --prefix PATH : ${lib.makeBinPath [ pkgs.glib pkgs.fontconfig pkgs.bash pkgs.coreutils pkgs.util-linux pkgs.procps
                                           pkgs.gawk pkgs.gnused pkgs.gnugrep ]} \
       --run 'export BB_DATA_DIR=''${BB_DATA_DIR:-''${RECOMPLAUNCHER_DATA:-''${XDG_DATA_HOME:-$HOME/.local/share}/sacredfire}}; mkdir -p "$BB_DATA_DIR"'
     # The game alone, without the launcher (settings from the data directory's bbport.ini).
-    makeShellWrapper ${pkgs.python3}/bin/python3 $out/bin/sacredfire-game \
+    makeShellWrapper ${python}/bin/python3 $out/bin/sacredfire-game \
       ${common}      --add-flags "$out/share/sacredfire/launcher/bbport_vulkan.py ${pkgs.bash}/bin/bash $out/share/sacredfire/run.sh" \
       --set BB_PREBUILT 1 \
-      --set PYTHON ${pkgs.python3}/bin/python3 \
+      --set PYTHON ${python}/bin/python3 \
       --set BB_DXC ${pkgs.directx-shader-compiler}/bin/dxc \
       --set BB_BUNDLED_VK_DRIVER_FILES ${icds} \
       --prefix PATH : ${lib.makeBinPath [ pkgs.bash pkgs.coreutils pkgs.procps ]} \

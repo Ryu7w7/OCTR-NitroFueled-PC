@@ -42,11 +42,22 @@ _PERF = re.compile(r'^Perf: frames (\d+) ms ([\d.]+) worst ([\d.]+) long (\d+) h
 _LEVEL = re.compile(r"LOADING LEVEL: '([^']+)'")
 _LOADED = re.compile(r'level finished loading in ([\d.]+) secs')
 _GPU = re.compile(r'^GPU: (.+?), (\d+) MiB VRAM; (.+?), Vulkan ([\d.]+)\s*$')
+# The DirectX 11 engine's (bbport_d3d11.cpp LogAdapter); the driver is there from v0.9.10 on
+_GPU_D3D11 = re.compile(r'^GPU: (.+?), (\d+) MiB VRAM; (?:driver ([\d.]+), )?Direct3D 11, feature level (\w+)\s*$')
 # probe.c's fatal_exception and runtime_kernel.c: the first one is the crash
 _FAULT_ACCESS = re.compile(r'^Fault: (read|write|execute) access to (?:0x)?([0-9a-fA-F]+) at (.+?) \(thread \d+\)')
 _FAULT_ABORT = re.compile(r'^Fault: abort\(\) called \((.*)\) at (.+?) \(thread \d+\)')
 _FAULT_OTHER = re.compile(r'^Fault: exception (0x[0-9a-fA-F]+) at (.+?) \(thread \d+\)')
 _GUEST_STOP = re.compile(r'^STOP: guest raised debug exception code=(0x[0-9a-fA-F]+)')
+# bbport_d3d11.cpp StopIfLost and Stop; the reason is GetDeviceRemovedReason's
+_D3D11_LOST = re.compile(r'^STOP: Direct3D 11: the GPU was lost \((0x[0-9a-f]+), reason (0x[0-9a-f]+)\)')
+_D3D11_STOP = re.compile(r'^STOP: Direct3D 11: (.+?) failed \((0x[0-9a-f]+)\)')
+# our own C++ exception reached the game's code, which cannot take it (exit code 541541187): where it called us
+_UNCAUGHT = re.compile(r'^libunwind:\s+pc not in table, pc=0x([0-9a-fA-F]+)')
+# renderer.cpp GfxNoteCrash: which shaders a driver that crashed had (Intel's compiler, igc64.dll)
+_CRASH_SHADERS = re.compile(r'^D3D11: shaders at the crash: drawing((?: \w+)*); given to the driver last:((?: \w+\*?)*) \(')
+_D3D11_REASONS = {'0x887a0001': 'invalid call', '0x887a0005': 'removed', '0x887a0006': 'hung', '0x887a0007': 'reset',
+                  '0x887a0020': 'driver internal error'}
 _CORRUPT_FREE = re.compile(r'^Runtime: bailing corrupt free at guest offset (0x[0-9a-fA-F]+)')
 # probe.c heap_summary: the kinds of the words around the first corrupt block, and its callers
 _CORRUPT_WORDS = re.compile(r'^Runtime: corrupt block words \(block-0x40\.\.\+0x18\):((?: \S+)*); callers:((?: 0x[0-9a-f]+)*)\s*$')
@@ -93,6 +104,14 @@ def fault_of(line):
     m = _GUEST_STOP.match(line)
     if m:
         return {'kind': 'guest debug exception ' + m[1].lower()}
+    m = _D3D11_LOST.match(line)
+    if m:
+        reason = m[1] if m[2] == '0x00000000' else m[2]  # Present can say it before the device does
+        return {'kind': 'gpu device lost', 'where': 'Direct3D 11',
+                'cause': f'{_D3D11_REASONS.get(reason, "unknown")} ({reason})'}
+    m = _D3D11_STOP.match(line)
+    if m:
+        return {'kind': 'Direct3D 11 stopped', 'where': scrub(m[1], 60), 'cause': m[2]}
     return None
 
 
@@ -243,10 +262,21 @@ class Collector:
                     self.fault = crash
                     self.fault_detail = 60
                 continue
+            m = _UNCAUGHT.match(line) if self.fault is None else None
+            if m:
+                pc = int(m[1], 16) - 0x800000000
+                self.fault = {'kind': 'uncaught C++ exception',
+                              'where': f'guest offset 0x{pc:x}' if 0 <= pc < 1 << 32 else 'unknown'}
+                continue
             if self.fault_detail:
                 self.fault_detail -= 1
                 if _FAULT_CALLERS.match(line):
                     self.fault.setdefault('callers', ['0x' + c for c in _CALLER.findall(line)[:12]])
+                    continue
+                m = _CRASH_SHADERS.match(line)
+                if m:
+                    if not self.fault.get('where', '').startswith(('guest ', 'sacredfire')):
+                        self.fault.setdefault('shaders', {'drawing': m[1].split()[:2], 'last': m[2].split()[:16]})
                     continue
                 m = _FAULT_THREAD.match(line)
                 if m:
@@ -260,6 +290,11 @@ class Collector:
                 if m:
                     self.gpu = {'model': m[1][:80], 'vram_mib': int(m[2]), 'driver': m[3][:60],
                                 'vulkan': m[4][:16]}
+                    continue
+                m = _GPU_D3D11.match(line)
+                if m:
+                    self.gpu = {'model': m[1][:80], 'vram_mib': int(m[2]), 'driver': (m[3] or '')[:60],
+                                'd3d11': m[4][:16]}
 
     def report(self, meta):
         tracks = {name: lv.summary() for name, lv in self.levels.items() if lv.frames}
@@ -420,15 +455,18 @@ def _collector_of(state):
 
 def tee(state_path, source=None, sink=None):
     """Passes every line from `source` to `sink` as it comes, feeding a Collector; its state goes
-    to `state_path` at the end of the stream."""
+    to `state_path` at the end of the stream. The frame time lines only feed it, unless BB_PERF_LOG=1
+    (run.py's emit does the same)."""
     import sys
     source = source or sys.stdin.buffer
     sink = sink or sys.stdout.buffer
     c = Collector()
+    frame_times = os.environ.get('BB_PERF_LOG') == '1'
     for raw in iter(source.readline, b''):
         try:
-            sink.write(raw)
-            sink.flush()
+            if frame_times or not raw.startswith(b'Perf: frames '):
+                sink.write(raw)
+                sink.flush()
         except OSError:
             pass  # the launcher went away: keep reading so the game is never blocked
         try:
@@ -449,7 +487,7 @@ def finish(state_path, code, config, data, octr, edition, say=print):
         'online': os.environ.get('BB_ONLINE') == '1',
         'settings': settings_of(config),
         'exit': {'code': code, 'meaning': exit_meaning(code)},
-        'mods': mods_in_use(data),
+        'mods': mods_in_use(data, os.environ),
     })
     if not report.get('overall') and not report.get('fault'):
         return

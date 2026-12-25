@@ -179,6 +179,7 @@ class Igz:
             block += bytes(start - 16) + raw + bytes(pad)
             fixups += block
         header = bytearray(self.blob[:0x800])
+        struct.pack_into('<I', header, 0x10, len(self.fixups))
         data_off = 0x800 + len(fixups)
         struct.pack_into('<4I', header, 0x14, self.sections[0][0], 0x800, len(fixups), self.sections[0][3])
         struct.pack_into('<4I', header, 0x24, self.sections[1][0], data_off, len(self.data), self.sections[1][3])

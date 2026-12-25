@@ -11,7 +11,7 @@ When two or more enabled mods ship a registration, the launcher builds one: the 
 registration (the newest copy in archives/update.pak, update2.pak), plus every racer the mods add.
 Each racer is taken from the mod that ships its archive (archives/driver<name>.pak), else from
 the last registration that has it, so a copy of another mod's racer never hides that mod's own
-newer one. A racer is copied object by object: its CRacerDriverData, skin list, skins, outfits
+newer one. The skins each mod adds to a racer the game (or another mod) has are added to that racer. A racer is copied object by object: its CRacerDriverData, skin list, skins, outfits
 and material packages, with their strings, references and handles renumbered for the merged
 file; objects with a name the merged file already has (shared game objects) are referenced, not
 copied. Its names go into the root object and name lists, its texts into each .lng file, its name
@@ -224,6 +224,8 @@ class Copier:
             at = new + site - off
             if tag == 'RSTT':
                 t.set_u64(at, t.string_index(s.strings[s.u64(site)]))
+            elif tag == 'RPID' and not s.u64(site) & MASK:
+                pass  # an empty memory reference: its size and flags, no pointer
             elif tag in ('ROFS', 'RPID'):
                 value = s.u64(site)
                 ref = value & MASK
@@ -273,20 +275,7 @@ def add_racer(merged, source, racer):
     t.grow(names, [n for n, _ in added], 16)
     merged[SYSTEM] = t.build()
     named = {n for n, _ in added}
-    # Its texts: every string of a named object of the racer.
-    for path in sorted(p for p in source if LANGUAGE.match(p) and p in merged):
-        ls, lt = File(source[path]), File(merged[path])
-        have = {(lt.handle(lt.u32(o + 0x18)), lt.handle(lt.u32(o + 0x20)))
-                for o in lt.items(lt.find('igLocalizedStringDataList'))}
-        copier = Copier(ls, lt)
-        texts = []
-        for o in ls.items(ls.find('igLocalizedStringDataList')):
-            key = (ls.handle(ls.u32(o + 0x18)), ls.handle(ls.u32(o + 0x20)))
-            if key[0][0] in named and key not in have:
-                texts.append(copier.object(o))
-        if texts:
-            lt.grow(lt.find('igLocalizedStringDataList'), texts)
-            merged[path] = lt.build()
+    add_texts(merged, source, named)
     if LISTING in merged:
         z = File(merged[LISTING])
         lst = z.find('igStringRefList')
@@ -301,6 +290,59 @@ def add_racer(merged, source, racer):
             z.set_u64(lst + 0x18, (z.u64(lst + 0x18) & ~0xFFFFFFFF) | 8 * (count + 1))
             z.set_u64(lst + 0x20, at)
             merged[LISTING] = z.build()
+
+
+def add_texts(merged, source, named):
+    """The texts of source's objects `named` (racers, skins), in each language merged has."""
+    for path in sorted(p for p in source if LANGUAGE.match(p) and p in merged):
+        ls, lt = File(source[path]), File(merged[path])
+        have = {(lt.handle(lt.u32(o + 0x18)), lt.handle(lt.u32(o + 0x20)))
+                for o in lt.items(lt.find('igLocalizedStringDataList'))}
+        copier = Copier(ls, lt)
+        texts = []
+        for o in ls.items(ls.find('igLocalizedStringDataList')):
+            key = (ls.handle(ls.u32(o + 0x18)), ls.handle(ls.u32(o + 0x20)))
+            if key[0][0] in named and key not in have:
+                texts.append(copier.object(o))
+        if texts:
+            lt.grow(lt.find('igLocalizedStringDataList'), texts)
+            merged[path] = lt.build()
+
+
+SKINS = 0x98   # CRacerDriverData: its CDriverSkinDataList
+
+
+def add_skins(merged, source):
+    """The skins `source` adds to racers `merged` already has (a skin mod for one of the game's racers ships the
+    whole registration too). A skin is known by its object's name; one merged has stays as it is there.
+    Returns [(racer, skin name)]."""
+    s, t = File(source[SYSTEM]), File(merged[SYSTEM])
+    names = {o: n for n, o in s.roots()[2]}
+    known = {n for n, _ in t.roots()[2]}
+    drivers = {t.string_at(o + 0x58): o for o in t.items(t.drivers())}
+    copier, added, grown = Copier(s, t), [], {}
+    for driver in s.items(s.drivers()):
+        racer = s.string_at(driver + 0x58)
+        if racer not in drivers or not s.ref(driver + SKINS) or not t.ref(drivers[racer] + SKINS):
+            continue
+        for skin in s.items(s.ref(driver + SKINS)):
+            name = names.get(skin)
+            if name and name not in known:
+                known.add(name)
+                grown.setdefault(racer, []).append(copier.object(skin))
+                added.append((racer, name))
+    if not added:
+        return []
+    for racer, skins in grown.items():
+        t.grow(t.ref(drivers[racer] + SKINS), skins)
+    root, name_list, _ = t.roots()
+    fresh = [(n, copier.copies[o]) for n, o in s.roots()[2]
+             if o in copier.copies and copier.copies[o] != copier.existing.get(n)]
+    t.grow(root, [o for _, o in fresh])
+    t.grow(name_list, [n for n, _ in fresh], 16)
+    merged[SYSTEM] = t.build()
+    add_texts(merged, source, {n for n, _ in fresh})
+    return added
 
 
 def owned(racer, archives):
@@ -328,6 +370,10 @@ def merge(game_entries, registrations, log=print):
     merged = {p: d for p, d in game_entries.items() if p in (SYSTEM, LISTING) or LANGUAGE.match(p)}
     for racer, (mod, entries, _) in racers.items():
         add_racer(merged, entries, racer)
+    for mod, entries, _ in registrations:
+        if SYSTEM in entries:
+            for racer, skin in add_skins(merged, entries):
+                log(f'Racer registration: {racer.removeprefix("Driver")} gets {skin} ({mod})')
     # Other entries (HUD materials, portraits, icon materials): the copy of a mod that ships a
     # racer named in the entry (its path or its content), else the last registration's.
     shorts = [r.casefold().removeprefix('driver') for r in racers]
@@ -340,7 +386,7 @@ def merge(game_entries, registrations, log=print):
             return any(owned(r, copy[1]) and s.encode() in text for r, s in zip(racers, shorts))
         merged[path] = ([c for c in copies if mine(c)] or copies)[-1][0]
     added = [(racer, mod) for racer, (mod, _, _) in racers.items()]
-    log('Racer registration: ' + ', '.join(f'{r.removeprefix("Driver")} ({m})' for r, m in added)
+    log('Racer registration: ' + (', '.join(f'{r.removeprefix("Driver")} ({m})' for r, m in added) or 'no new racers,')
         + ' merged into one')
     return merged, added
 
@@ -372,10 +418,12 @@ def write(dest, entries, template):
                   template)
 
 
-def prepare(game, files, sources, log=print):
+def prepare(game, files, sources, log=print, base_mods=()):
     """The merged registration written to files/<target> when two or more of the update archives
     the enabled mods add hold one. sources: [(mod, target, path, [archives the mod adds])] in mod
-    order. Returns the target it replaced (the highest-numbered archive), or None."""
+    order. Returns the target it replaced (the highest-numbered archive), or None.
+    base_mods: the port's own content (scripts/builtin_content.py): its registration, which also changes
+    the game's racers and karts (outfits, kart cosmetics), is the base instead of the game's."""
     found = []
     for mod, target, path, archives in sources:
         number = update_number(target)
@@ -387,8 +435,11 @@ def prepare(game, files, sources, log=print):
     if len(found) < 2:
         return None
     found.sort(key=lambda f: f[0])  # the game loads update archives by number
+    own = [e for _, _, _, m, e, _ in found if m in base_mods]
+    base = ({p: d for p, d in own[-1].items() if p in (SYSTEM, LISTING) or LANGUAGE.match(p)}
+            if own else game_registration(game))
     try:
-        merged, _ = merge(game_registration(game), [(m, e, a) for _, _, _, m, e, a in found], log)
+        merged, _ = merge(base, [(m, e, a) for _, _, _, m, e, a in found], log)
     except ValueError as error:
         raise ValueError('Racer mods ' + ', '.join(f[3] for f in found) +
                          ' each register racers, and they could not be merged: ' + str(error)) from error

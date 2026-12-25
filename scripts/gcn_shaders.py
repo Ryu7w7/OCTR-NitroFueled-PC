@@ -116,8 +116,9 @@ def archives(game):
 
 def stamp(paths):
     import hashlib
+    from mod_file_paths import file_stamp
     return {'format': FORMAT, 'code': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-            'archives': [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns] for p in paths]}
+            'archives': [file_stamp(p) for p in paths]}
 
 
 def build(game, out):

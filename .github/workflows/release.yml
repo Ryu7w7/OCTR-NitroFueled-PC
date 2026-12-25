@@ -64,7 +64,7 @@ jobs:
       - name: Build and test shared launcher
         env:
           VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-        run: nix-shell launcher/shell.nix --run 'cmake -S launcher -B out/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build out/launcher --parallel 2 && ctest --test-dir out/launcher --output-on-failure'
+        run: nix-shell launcher/shell.nix --arg headless true --run 'cmake -S launcher -B out/launcher -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON && cmake --build out/launcher --parallel 2 && ctest --test-dir out/launcher --output-on-failure'
 
   launcher-windows:
     name: Shared launcher (Windows)

@@ -107,7 +107,14 @@ static void attach(GuestThread *t) {
     current=t;
 }
 static GuestThread *new_thread(void) {
+    /* PS4 code may pack scePthreadSelf() into 40 bits (its hybrid locks do): a record from a worker's malloc
+     * arena lies higher on Linux, the thread then fails its own owner check and sleeps for good (from bbport).
+     * Records live until the process ends. Windows' heap is low (no high-entropy ASLR, as for the stacks). */
+#ifdef _WIN32
     GuestThread *t=calloc(1,sizeof(*t));
+#else
+    GuestThread *t=runtime_low_map(sizeof(*t),PROT_READ|PROT_WRITE);
+#endif
     if (!t) return NULL;
     t->attr=(ThreadAttr){.magic=ATTR_MAGIC,.policy=1,.prio=DEFAULT_PRIO,.stack=DEFAULT_STACK,.affinity=0x7f};
     return t;
@@ -275,6 +282,16 @@ static void set_host_name(const char *name) {
     char host[16]={0};
     memcpy(host,name,strnlen(name,sizeof(host)-1));
     pthread_setname_np(pthread_self(),host);
+#ifdef _WIN32
+    /* Windows' own name too (the stutter log and crash tools read it): the full guest name. */
+    wchar_t wide[64];
+    const int n=MultiByteToWideChar(CP_UTF8,0,name,-1,wide,(int)(sizeof(wide)/sizeof(wide[0])));
+    typedef HRESULT (WINAPI *SetDescription)(HANDLE,PCWSTR);
+    static SetDescription set_description;
+    if (!set_description)
+        set_description=(SetDescription)(void (*)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"),"SetThreadDescription");
+    if (n>0 && set_description) set_description(GetCurrentThread(),wide);
+#endif
 }
 #ifdef _WIN32
 #define exit_setjmp(t) bb_setjmp((t)->exit_jump)

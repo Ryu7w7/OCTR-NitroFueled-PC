@@ -103,6 +103,40 @@ class GrownPatchTests(unittest.TestCase):
             for i, h in enumerate(hashes):
                 self.assertLessEqual(abs(i - h // divider), slop)
 
+    def test_entries_over_a_grown_base(self):
+        """Issue #317: the 21:9 and 32:9 layouts' entries over the Christmas title's grown patch."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source = folder / 'title.pak'
+            files = {'a/one.igz': b'one', 'b/two.igz': b'two' * 10, 'd/four.igz': b'four'}
+            source.write_bytes(iga(files))
+            original = Archive(source)
+            index = {f['path']: f['index'] for f in original.files}
+            count = len(original.files)
+            original.data.close()
+            original._file.close()
+            guest = '/app0/archives/title.pak'
+            grown = folder / 'grown.bbpatch'
+            archive_patch.write_grown_patch(grown, source, guest, {index['b/two.igz']: b'TWO'},
+                                            {'c/Three.igz': b'three!', 'e/five.igz': b'5'})
+            self.assertEqual(archive_patch.replaced_entry(source, count, index['b/two.igz'], grown), b'TWO')
+            self.assertIsNone(archive_patch.replaced_entry(source, count, index['a/one.igz'], grown))
+            with self.assertRaises(ValueError):  # base's own entry, not named in override
+                archive_patch.write_entries_patch(folder / 'x', source, guest, {index['b/two.igz']: b'x'}, grown)
+            both = folder / 'both.bbpatch'
+            archive_patch.write_entries_patch(both, source, guest,
+                                              {index['a/one.igz']: b'ONE wide', index['b/two.igz']: b'TWO wide'},
+                                              grown, override={index['b/two.igz']})
+            size, _guest, ranges = archive_patch.read(both)
+            seen = folder / 'seen.pak'
+            seen.write_bytes(archive_patch.view(source, both, 0, max(o + len(d) for o, d in ranges)))
+            archive = Archive(seen)
+            got = {f['path']: bytes(archive.extract(f)) for f in archive.files}
+            archive.data.close()
+            archive._file.close()
+            self.assertEqual(got, {'a/one.igz': b'ONE wide', 'b/two.igz': b'TWO wide', 'd/four.igz': b'four',
+                                   'c/Three.igz': b'three!', 'e/five.igz': b'5'})
+
     def test_refuses_a_second_copy(self):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / 'title.pak'
@@ -110,6 +144,42 @@ class GrownPatchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 archive_patch.write_grown_patch(Path(folder) / 'p', source, '/app0/archives/title.pak', {},
                                                 {'A/One.igz': b'x'})
+
+
+def fake_stream(frames, name=b'mus'):
+    """An FSB5 MPEG stream (one sample, 10 channels) holding these 384-byte frames."""
+    header = struct.pack('<Q', 1 | 9 << 1 | (len(frames) // 5 * 1152) << 34) + struct.pack('<IB', 1 << 1 | 1 << 25, 10)
+    names = struct.pack('<I', 4) + name + b'\0'
+    data = b''.join(frames)
+    top = b'FSB5' + struct.pack('<6I', 1, 1, len(header), len(names), len(data), 11) + bytes(32)
+    return top + header + names + data
+
+
+def frame(tag):
+    # MPEG-1 layer III, 128 kbps, 48 kHz, no padding, joint stereo; the body tells frames apart
+    return struct.pack('>I', 0xFFFB9444) + bytes([tag % 256, tag // 256]) + bytes(378)
+
+
+class MusicTests(unittest.TestCase):
+    def test_glacier_is_the_fourth_zone(self):
+        zone = season_art.MUSIC_ZONE_FRAMES * season_art.MUSIC_STREAMS
+        hub = fake_stream([frame(i) for i in range(5 * zone)], b'mus_h100_hub')
+        title = fake_stream([frame(60000 + i % 5) for i in range(1000 * 5)], b'mus_frontscreen_menu_lp')
+        out = season_art.glacier_music(hub, title)
+        names, frames = season_art._fsb_frames(out)
+        self.assertEqual(frames, [frame(i) for i in range(3 * zone, 4 * zone)])
+        self.assertIn(b'mus_frontscreen_menu_lp', names)
+        sample, = struct.unpack_from('<Q', out, 60)
+        self.assertEqual(sample >> 34, 1250 * 1152)   # 30 s at 48 kHz
+        self.assertEqual((sample >> 1) & 0xf, 9)      # 48000 Hz
+        count = out.count(b'beat')
+        self.assertEqual(count, 20)                   # one every 1.5 s from 67500
+
+    def test_other_streams_refused(self):
+        with self.assertRaises(ValueError):
+            season_art.glacier_music(b'RIFF' + bytes(100), fake_stream([frame(0)] * 5))
+        with self.assertRaises(ValueError):   # too short to hold the 4th zone
+            season_art.glacier_music(fake_stream([frame(0)] * 50), fake_stream([frame(0)] * 5))
 
 
 if __name__ == '__main__':

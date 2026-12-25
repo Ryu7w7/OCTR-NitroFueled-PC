@@ -31,6 +31,8 @@ bool Visible();
 
 /// Present thread: draws into `view` (layout ColorAttachmentOptimal).
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent);
+/// A picture shown with nothing drawn over it: counted as Render counts the others (bbport_perf.h).
+void NotePlainPresent();
 
 /// The menu or the text dialog is open: the game's input is held neutral.
 bool CapturesInput();

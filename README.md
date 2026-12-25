@@ -2,6 +2,13 @@
   <img src="docs/images/octr-banner.webp" alt="CTR Nitro-Fueled PC">
 </p>
 
+<p align="center">
+  <a href="https://discord.gg/PAT5SJzdXw"><img src="https://img.shields.io/badge/Discord-Community-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Discord: Community"></a>
+  <a href="https://octr.ryu7w7.xyz/"><img src="https://img.shields.io/badge/Website-octr.ryu7w7.xyz-0B7DBE?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Website: octr.ryu7w7.xyz"></a>
+  <a href="https://ko-fi.com/ryu7w7"><img src="https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=for-the-badge&logo=kofi&logoColor=white" alt="Ko-fi: Support"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--2.0%2B-D9A400?style=for-the-badge" alt="License: GPL-2.0+"></a>
+</p>
+
 # OCTR
 
 <a href="https://recomplauncher.com/game/octr-nitrofueled-pc"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
@@ -310,6 +317,8 @@ legacy `patches/` folder is still read. See the
 - Multiple versions of a stable mod ID appear once, using the newest validated version; older
   inputs remain available for rollback. Different content claiming the same selected version is
   reported as a conflict.
+- When two enabled mods change the same file, the one higher in the list is used for that file
+  (the arrows change the order) and the rest of the other mod still loads.
 - Mods do not need an engine-version or hash allowlist. Older manifests with those fields still
   load; the fields are no longer a launch gate. Engine features are negotiated automatically,
   while game executable hashes, resource checksums, XML signatures, conflicts and online
@@ -377,6 +386,8 @@ This fork stands on the work of:
 - [Ryu7w7](https://github.com/Ryu7w7): online play in this fork and the RyuNET server, with Claude
   (Anthropic).
 - [leomoon](https://github.com/leomoon): Linux crash diagnostics.
+- [venvs](https://github.com/venvs): clans, the idea and the first version of clan tags in the game
+  ([#285](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/pull/285)), which the clans are built on.
 - Camiloop: the "Unlock Everything" patch.
 
 ### License
@@ -401,6 +412,32 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.10](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.10): online rooms go on
+  with a new host when theirs leaves; new track Barranco Wumpa (Tacho), Baku Christmas updated and Neo
+  City in place of Neo Bowser City; six shop karts with their own engine sounds; friend messages; watch a
+  record's replay or race its ghost; DirectX 11 faster and no longer experimental; the program and your
+  files in separate folders.
+- [v0.9.9](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.9): Grand Prix rewards
+  window, Nitro Fill Up, "+X%" bonus items and a daily Nitro boost; Hatsune Miku's own invincibility
+  mask with her song; Peru flag sticker; Baku Christmas and Neo Bowser City in every online room; faster
+  second start; mods up to 16 GB.
+- [v0.9.8](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.8): a new Grand Prix
+  season (nitro gauge, challenges and rewards); new track Baku Christmas; Hatsune Miku (GreenBlueBoost)
+  and Tacho's karts and outfits as the port's own content, downloaded on the first start; CNK Restored
+  and customisation loadouts (calum); free camera; Arabic and CJK text in the chat; games on
+  FAT32/exFAT drives start again.
+- [v0.9.7](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.7): closed groups and
+  kicks in private rooms and groups; Ranked background search with reserved seats in the room; the
+  lobby members list on the European game; 21:9/32:9 start crash fixed (#317); experimental DLSS/DLAA
+  with ultrawide layouts (#309, JustBuddy); character mods with Developer Mode (#307,
+  SoyAlejandroCalixto); Elimination fixes (Tacho).
+- [v0.9.6](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.6): hotfix: Neo Bowser
+  City loads on the European game; Elimination cuts on time before the first lap; the native renderer's
+  first shader build survives an antivirus or OneDrive holding its folder.
+- [v0.9.5](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.5): new track Neo Bowser
+  City (downloaded on the first start); clans on the website, their tag in front of names in the game
+  (idea by venvs, #285); Elimination private mode; Pack Tacho drift bar; Neo Bowser City crashes
+  fixed; Windows zip down to 47 MB.
 - [v0.9.4](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.4): Ranked results no
   longer stolen by a late finish (every game reports its own result; finishes recovered from the
   laps); custom FPS limit (#272); Linux launcher platform settings and KDE 125% scaling.

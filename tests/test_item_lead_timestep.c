@@ -18,6 +18,13 @@ void *rr_handle_object(void **slot) { (void)slot; return NULL; }
 void *rr_racer_of(void *kart) { (void)kart; return NULL; }
 int runtime_replay_playing(void) { return 0; }
 int runtime_net_ping_view(PingPeer *out, int max) { (void)out; (void)max; return 0; }
+static int hook_calls;
+int rr_redirect_lea(size_t site, size_t handler, void (*target)(void), void **original) {
+    (void)site; (void)handler; (void)target;
+    *original = NULL;
+    hook_calls++;
+    return 1;
+}
 
 static void setup(char *component, char *entity) {
     memset(items, 0, sizeof items);
@@ -41,6 +48,17 @@ static void setup(char *component, char *entity) {
 
 int main(void) {
     _Alignas(16) char component[0xc0], entity[0x40];
+    unsetenv("BB_ITEM_LEAD");
+    cfg.on = -1;
+    assert(!enabled());
+    runtime_item_lead_install(0);
+    assert(hook_calls == 0);
+    setenv("BB_ITEM_LEAD", "1", 1);
+    cfg.on = -1;
+    assert(enabled());
+    runtime_item_lead_install(0);
+    assert(hook_calls == 4);
+    unsetenv("BB_ITEM_LEAD");
     const int rates[] = {30, 60, 72, 90, 120, 144, 240};
     const float reference = 6400.f - 2400.f * powf(.8f, 30);
     /* Old update-count blend reaches a different speed after the same 0.1 s. */

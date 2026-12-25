@@ -59,6 +59,7 @@ enum {
     D_WORLD_NO_ID = 0x2a922d0, D_ENTITY_TABLE = 0x2a92880, D_SYSTEM_DATA = 0x2ad9c38, D_GHOST_MANAGER = 0x2abc3d0,
     D_SPAWNED_META = 0x2ad70d8,
 };
+#include "signals.h"
 #define RR_DRIVERS 0x130
 #define RR_KARTS 0x150
 
@@ -68,8 +69,10 @@ enum {
 static struct {
     struct rr_header header;
     struct rr_frame *frames;
+    float mean_step;            /* the frames' mean time */
     void *race;
     uint8_t uses[RR_RACERS];
+    struct rr_lap_writer laps[RR_RACERS];
     uint8_t pressed[RR_RACERS];         /* the item button with nothing stored since the last sample */
     uint8_t launch[RR_RACERS];          /* the direction of each racer's last use + 1 (RS_LAUNCH_SHIFT), 0 not known */
     struct { void *object; int32_t type; } made[RR_MADE];
@@ -223,6 +226,7 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
         s->slide_timer = clamp16(timer_seconds(AT(controller, 0xf8, void *)) * 1000.0f);
         s->air_time = clamp16(AT(controller, 0x248, float) * 1000.0f);
     }
+    int pad_contact=0;
     void *boosts = component(kart, D_BOOST_META);
     if (boosts) {
         s->reserves = clamp16(reserves(boosts) * 100.0f);
@@ -232,7 +236,10 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
             void *data = item(list, i) ? AT(item(list, i), 0x10, void *) : 0;
             if (!data) continue;
             s->flags |= RS_BOOSTING;
-            if (AT(data, 0x3c, uint8_t)) s->flags |= RS_PAD_BOOST;
+            if (AT(data, 0x3c, uint8_t)) {
+                s->flags |= RS_PAD_BOOST;
+                if(AT(item(list,i),0x30,uint8_t))pad_contact=1;
+            }
             if (AT(data, 0x3e, uint8_t)) s->flags |= RS_DRIFT_BOOST;
         }
     }
@@ -257,9 +264,25 @@ static void sample(struct rr_sample *s, void *kart, int slot) {
     if (respawn) s->respawn = (uint8_t)AT(respawn, 0x5c, int32_t);
     void *racer = racer_of(kart);
     if (racer) {
+        const struct rr_racer *driver=&rr.header.racer[slot];
+        int engine=driver->kind!=RR_LOCAL ? -1 :
+            !strcmp(driver->kart,"KartOtl") ? 0 :
+            !strcmp(driver->kart,"KartRgt") ? 1 :
+            !strcmp(driver->kart,"KartRnn") ? 2 : -1;
+        if(engine>=0
+            && (!bg.kart || bg.kart==kart))
+        {
+            grid=rr.header.go_time<0.0f;
+            voice=engine; struct rr_sample audio_row=*s;
+            if(AT(racer,0x8c,uint8_t) || driver->finished) audio_row.flags|=RS_FINISHED;
+            capture_outlaw(kart,&audio_row,pad_contact,AT(racer,0x10c,int32_t));
+        }
         s->rank = (uint8_t)AT(racer, 0x58, int32_t);
         s->lap = (uint8_t)AT(racer, 0x4c, int32_t);
         s->wumpa = (uint8_t)AT(racer, 0x9c, int32_t);
+        void *laps = AT(racer, 0x90, void *);           /* the race time at the end of each finished lap, 1/8192 s */
+        const int32_t *ends = laps ? AT(laps, 0x20, const int32_t *) : 0;
+        s->flags |= rr_lap_write(&rr.laps[slot], ends, ends ? count(laps) : 0);
         s->juiced = s->item >= 0 && s->wumpa > 9;
         if (AT(racer, 0x8c, uint8_t)) {
             s->flags |= RS_FINISHED;
@@ -410,6 +433,8 @@ static void start(void *race) {
     rr.header.version = RR_VERSION;
     rr.header.header_size = sizeof rr.header;
     rr.header.frame_size = sizeof(struct rr_frame);
+    rr.header.reserved[0] = 1;          /* frames stamped with the time their karts are at (below) */
+    rr.mean_step = 1.0f / 60.0f;
     char *game = PTR(D_GAME), *settings = PTR(D_RACE_SETTINGS);
     rr.header.mode = game ? AT(game, 0xd4c, int32_t) : -1;
     rr.header.go_time = -1.0f;
@@ -427,6 +452,7 @@ static void start(void *race) {
     rr.recording = 1;
     memset(rr.uses, 0, sizeof rr.uses);
     memset(rr.launch, 0, sizeof rr.launch);
+    memset(rr.laps, 0, sizeof rr.laps);
     memset(rr.pressed, 0, sizeof rr.pressed);
     pthread_mutex_lock(&live.lock);
     live.race_id++;
@@ -603,12 +629,13 @@ static void save(void) {
         }
         /* a Time Trial personal best: faster than every recording of that track */
         const size_t len = strlen(e->d_name);
-        if (best > 0.0f && len > 4 && !strcmp(e->d_name + len - 4, ".crr")) {
+        if (best > 0.0f && len > 4 && !strcmp(e->d_name + len - 4, ".crr") && !runtime_ttrun_is_download(e->d_name)) {
             snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
             FILE *f = fopen(path, "rb");
             struct rr_header h;
             if (f && fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, RR_MAGIC, 8)) {
                 h.level[sizeof h.level - 1] = 0;
+                rr_level_now(h.level);
                 const float t = trial_time(&h);
                 if (t > 0.0f && t <= best && !strcmp(h.level, rr.header.level)) best = 0.0f;
             }
@@ -691,7 +718,11 @@ const char *rr_current_level(void) {
 }
 
 /* ---- hooks: the game calls these on its own threads ---- */
+int runtime_quick_restart(int running);         /* Tacho: runtime_quick_restart.c */
+static int restarted;
+
 void ABI runtime_replay_level_end(void) {
+    blower_end(); bg=(struct BoostGate){0};
     runtime_replay_play_level_end();
     if (!rr.recording) return;
     rr.recording = 0;
@@ -701,7 +732,9 @@ void ABI runtime_replay_level_end(void) {
     live.frames = rr.header.frames;
     live.ended = 1;
     pthread_mutex_unlock(&live.lock);
-    if (rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
+    const int dropped = restarted;              /* a Time Trial given up with the restart button: no recording of it */
+    restarted = 0;
+    if (dropped || rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
     save();
 }
 
@@ -720,8 +753,10 @@ void ABI runtime_replay_race_frame(void *race) {
         start(race);
     }
     const float dt = frame && !AT(frame, 0x28, uint8_t) ? AT(frame, 0x24, float) : 0.0f;
+    if (runtime_quick_restart(dt > 0.0f && rr.end_local == 0.0f && race_clock() > 0.0f)) restarted = 1;
     if (dt <= 0.0f || rr.header.frames >= RR_MAX_FRAMES || rr.done) return;
     rr.time += dt;
+    if (dt < 0.1f) rr.mean_step += (dt - rr.mean_step) * 0.05f;
     for (int i = 0; i < RR_RACERS; i++) {
         void *kart = kart_of(i, 0), *input = kart ? AT(kart, 0x1a0, void *) : 0, *command = input ? AT(input, 0x10, void *) : 0;
         void *controller = kart ? component(kart, D_KART_CONTROLLER_META) : 0;
@@ -733,7 +768,10 @@ void ABI runtime_replay_race_frame(void *race) {
     rr.next += 1.0f / RR_RATE;
     if (rr.next < rr.time) rr.next = rr.time;
     struct rr_frame *f = &rr.frames[rr.header.frames++];
-    f->time = rr.time;
+    /* The karts have not moved by this frame's time yet: they are where they were at its start. Frames do not last the
+     * same, so stamped with its end a kart went ahead and back in the replay (the mean frame keeps the clock as it was) */
+    f->time = rr.time - dt + rr.mean_step;
+    if (rr.header.frames > 1 && f->time <= f[-1].time) f->time = f[-1].time + 0.0001f;
     f->race_time = race_clock();
     if (f->race_time > 0.0f && rr.header.go_time < 0.0f) rr.header.go_time = rr.time - f->race_time;
     int racers = 0, finished = 0, local_finished = 0;
@@ -742,7 +780,7 @@ void ABI runtime_replay_race_frame(void *race) {
         /* (again twice a second while a player has no name yet: online it can come after the racer) */
         const struct rr_racer *known = &rr.header.racer[i];
         const int unnamed = known->kind && known->kind != RR_AI && !known->name[0] && rr.header.frames % 30 == 0;
-        if (kart && (!known->kind || !known->driver[0] || unnamed) && PTR(D_RACER_MANAGER)) identify(i, kart);
+        if (kart && (!known->kind || !known->driver[0] || !known->kart[0] || unnamed) && PTR(D_RACER_MANAGER)) identify(i, kart);
         sample(&f->racer[i], kart, i);
         racers += !!kart;
         finished += !!(f->racer[i].flags & RS_FINISHED);
@@ -789,6 +827,7 @@ size_t runtime_replay_live_pack(uint32_t race_id, uint32_t from, uint32_t to, ui
  * runtime_replay_play.c), the game's function returns at once. */
 int ABI runtime_replay_item_gate(void);
 int ABI runtime_replay_item_used(void *controller) {
+    if (runtime_elimination_blocks_item(controller)) return 0;   /* elimination mode: the player out */
     if (!runtime_replay_item_gate()) return 0;
     if (!rr.recording || !controller) return 1;
     const int stored = handle_object(&AT(controller, 0x30, void *)) != 0;
@@ -823,9 +862,12 @@ void *runtime_replay_cont_race_frame, *runtime_replay_cont_level_exit, *runtime_
      *runtime_replay_cont_item_respawn, *runtime_replay_cont_item_finish, *runtime_replay_cont_item_update,
      *runtime_replay_cont_item_crate, *runtime_replay_cont_item_wumpa, *runtime_replay_cont_hud_lap,
      *runtime_replay_cont_crate, *runtime_replay_cont_hero, *runtime_replay_cont_damage, *runtime_replay_cont_power_event,
-     *runtime_replay_stack_guard;
-int ABI runtime_replay_on(void), runtime_replay_crate(void), runtime_replay_hud_lap(void);   /* the player */
+     *runtime_replay_stack_guard, *runtime_replay_cont_sound,
+     *runtime_replay_cont_drive_in, *runtime_replay_skip_drive_in;
+int ABI runtime_replay_on(void), runtime_replay_crate(void), runtime_replay_hud_lap(unsigned char *, int);   /* the player */
 int ABI runtime_replay_hero(void *entities, int index, char **hero, void **outfit);
+int ABI runtime_replay_quiet_sound(void **sound);                  /* runtime_replay_play.c */
+void *runtime_replay_no_sound;             /* a handle to nothing */
 int ABI runtime_replay_take_damage(void *damage, int type);        /* runtime_replay_play.c */
 int ABI runtime_replay_power_event(void *controller, void *event);
 extern char *runtime_replay_hero_name;     /* runtime_replay_play.c: what changeHeroAndOutfit gets instead */
@@ -895,6 +937,19 @@ __asm__(".text\n"
         "lea runtime_replay_hero_name(%rip), %rax\n mov %rax, 56(%rbx)\n"
         "lea runtime_replay_hero_outfit(%rip), %rax\n mov %rax, 64(%rbx)\n"
         "1:\n" RR_RESTORE "push %rbp\n mov %rsp, %rbp\n push %r15\n jmp *runtime_replay_cont_hero(%rip)\n"
+        /* 0x28a6b0(out, audio manager, handle &sound, entity, params, volume) starts every sound. While a replay
+         * starts (handler 1: a countdown's) the saved rdx, at rbx + 56, becomes our empty handle: the game starts
+         * nothing and gives back no sound, as for one it does not have. */
+        ".globl runtime_replay_stub_sound\n runtime_replay_stub_sound:\n"
+        RR_SAVE "mov %rdx, %rdi\n call runtime_replay_quiet_sound\n test %eax, %eax\n jz 1f\n"
+        "lea runtime_replay_no_sound(%rip), %rax\n mov %rax, 56(%rbx)\n"
+        "1:\n" RR_RESTORE "push %rbp\n mov %rsp, %rbp\n push %r15\n jmp *runtime_replay_cont_sound(%rip)\n"
+        /* 0xe7c5a1, in the kart's drive-in of the character screen (every frame): rbx is the player's driver, and the
+         * game reads it without looking whether it is there. It is not while it still loads and the kart was loaded
+         * already (a second replay in a row): that frame goes on after the driver's part, as without a player. */
+        ".globl runtime_replay_stub_drive_in\n runtime_replay_stub_drive_in:\n"
+        "test %rbx, %rbx\n jz 1f\n mov 0x1a0(%rbx), %rsi\n jmp *runtime_replay_cont_drive_in(%rip)\n"
+        "1:\n" RR_SAVE "call runtime_replay_no_driver\n" RR_RESTORE "jmp *runtime_replay_skip_drive_in(%rip)\n"
         /* A rewind clears the items: their components stay on the karts' message lists. An old item with no
          * entity left (+0x18) ends or updates as nothing; what items do on a respawn, finish, crate or wumpa
          * is skipped in a replay (it would run on freed memory). */
@@ -923,7 +978,15 @@ extern void runtime_replay_stub_race_frame(void), runtime_replay_stub_level_exit
     runtime_replay_stub_hud_lap(void), runtime_replay_stub_item_cancel(void), runtime_replay_stub_item_update(void),
     runtime_replay_stub_item_respawn(void), runtime_replay_stub_item_finish(void), runtime_replay_stub_item_crate(void),
     runtime_replay_stub_item_wumpa(void), runtime_replay_stub_hero(void), runtime_replay_stub_damage(void),
-    runtime_replay_stub_power_event(void);
+    runtime_replay_stub_power_event(void), runtime_replay_stub_sound(void),
+    runtime_replay_stub_drive_in(void);
+
+void ABI runtime_replay_no_driver(void) {
+    static int told;
+    if (told++) return;
+    puts("Kart drive-in: the driver is still loading, its part waits");
+    fflush(stdout);
+}
 
 static int writable(void *address, size_t length) {
 #ifdef _WIN32
@@ -1004,12 +1067,33 @@ static int hook_entry(size_t usa, void (*stub)(void), void **cont) {
     return rel32(at, 0xe9, t);
 }
 
+int rr_hook_entry(size_t usa, void (*stub)(void), void **cont) { return hook_entry(usa, stub, cont); }
+
 /* Replaces 6 known bytes at `at` (the same in both editions) by a jump to `stub`; it goes on at at + 6. */
 static int hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), void **cont) {
     unsigned char *p = G(at), *t;
     if (memcmp(p, expected, 6) || !(t = trampoline(stub))) return 0;
     *cont = p + 6;
     return rel32(p, 0xe9, t);
+}
+
+int rr_hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), void **cont) {
+    return hook_bytes(at, expected, stub, cont);
+}
+
+/* USA 0xe7c5a1, also looked for 0x10 lower (EU) */
+static int guard_drive_in(void) {
+    /* mov rsi, [rbx+0x1a0]; mov rdi, [r15+0x48]; call; (+0x10) mov rax, [r15+0x18] */
+    static const unsigned char READ[12] = {0x48, 0x8b, 0xb3, 0xa0, 0x01, 0, 0, 0x49, 0x8b, 0x7f, 0x48, 0xe8};
+    static const unsigned char AFTER[4] = {0x49, 0x8b, 0x47, 0x18};
+    for (size_t shift = 0; shift <= 0x10; shift += 0x10) {
+        unsigned char *at = G(0xe7c5a1 - shift), *t;
+        if (memcmp(at, READ, sizeof READ) || memcmp(at + 0x10, AFTER, sizeof AFTER)) continue;
+        runtime_replay_cont_drive_in = at + 7;
+        runtime_replay_skip_drive_in = at + 0x10;
+        return (t = trampoline(runtime_replay_stub_drive_in)) && rel32(at, 0xe9, t);
+    }
+    return 0;
 }
 
 int runtime_replay_start(unsigned char *base, size_t size) {
@@ -1080,6 +1164,13 @@ int runtime_replay_start(unsigned char *base, size_t size) {
     /* the player's kart: changeHeroAndOutfit (its callers, the map load among them, read the save's choice) */
     if (player && ai_t && !hook_entry(0xbd5b90, runtime_replay_stub_hero, &runtime_replay_cont_hero))
         printf("Native Replay: changeHeroAndOutfit not found: the player's kart keeps the viewer's driver\n");
+    /* the countdowns of a replay that starts (the menus' and the race's): not heard */
+    static const unsigned char SOUND_ENTRY[17] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53,
+                                                  0x48, 0x83, 0xec, 0x38};
+    if (player && ai_t && (memcmp(G(0x28a6b0), SOUND_ENTRY, sizeof SOUND_ENTRY) ||
+                           !hook_bytes(0x28a6b0, PROLOGUE, runtime_replay_stub_sound, &runtime_replay_cont_sound)))
+        puts("Native Replay: the sound start is not the expected code: a replay's countdown is heard");
+    if (!guard_drive_in()) puts("Native Replay: the kart's drive-in is not the expected code: not guarded");
     /* the items: the recorded hits only, and the watched racer's item events to the HUD */
     static const unsigned char GUARD_LOAD[7] = {0x48, 0x8b, 0x05, 0xa0, 0x3f, 0x9d, 0x01};   /* mov rax, [0x2807098] */
     static const unsigned char EVENT_PROLOGUE[6] = {0x55, 0x48, 0x89, 0xe5, 0x41, 0x56};
@@ -1095,6 +1186,9 @@ int runtime_replay_start(unsigned char *base, size_t size) {
     if (player && ai_t && !items) printf("Native Replay: the item hooks are not there: items in replays are the game's own\n");
     runtime_item_lead_install(eu);
     runtime_tips_install(eu);
+    runtime_tacho_options_start(eu);   /* Tacho: options 14.. (runtime_tacho_options.c) */
+    runtime_menu_music_install(eu);    /* Tacho: the Sound page's "Menu music" (runtime_menu_music.c) */
+    runtime_loadouts_install(eu);
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif

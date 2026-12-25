@@ -217,6 +217,17 @@ static int follow_live(void) {
     snprintf(who, sizeof who, "%s", live_host);
     pthread_mutex_unlock(&lock);
     if (!who[0]) return 0;
+    /* The game's thread has not put this race in place of the last one yet: the frames there are the last one's, and
+     * new ones asked from their count were unpacked onto the wrong frame ("LIVE (WAITING)" for ever) */
+    const int swap = runtime_replay_live_swap();
+    if (swap > 0) return 0;
+    if (swap < 0) {                         /* it could not start: again when it can */
+        pthread_mutex_lock(&lock);
+        live_host[0] = 0;
+        pthread_mutex_unlock(&lock);
+        seen_race = seen_frames = 0;
+        return 0;
+    }
     const uint32_t have = runtime_replay_live_count();
     if (!have) {                            /* the viewer left the replay */
         pthread_mutex_lock(&lock);

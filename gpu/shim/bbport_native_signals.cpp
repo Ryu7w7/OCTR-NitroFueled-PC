@@ -454,6 +454,12 @@ bool EarlyLabels() {
     return on;
 }
 
+/// Ops that wait for the GPU while the others go on: with BB_VK_EARLY_LABELS the flips and the frame ends;
+/// in the Direct3D 11 engine, which draws as the game records, the frame ends (BbD3d11::WaitPicture).
+bool Gated(Kind kind) {
+    return kind == Retire || (kind == Flip && !BbD3d11::On());
+}
+
 struct GatedOp {
     u64 k;
     Kind kind;
@@ -474,6 +480,10 @@ void GatedWorker() {
             gated.pop_front();
         }
         const auto start = std::chrono::steady_clock::now();
+        if (BbD3d11::On()) {
+            BbD3d11::WaitPicture(op.k);
+            op.k = 0; // no native submission
+        }
         while (!BbNativeVk::WaitSubmissionDone(op.k, 5'000'000'000ull)) {
             gpu_timeouts.fetch_add(1, std::memory_order_relaxed);
             std::printf("Native signals: native submission %llu not done after 5 s\n",
@@ -493,9 +503,10 @@ void GatedWorker() {
 
 void Worker() {
     BbCpu::Register("bb:NativeSignals");
-    if (EarlyLabels()) {
-        std::printf("Native signals: BB_VK_EARLY_LABELS=1: labels written once a submission is "
-                    "captured; flips and frame ends after the GPU\n");
+    const bool gate = EarlyLabels() || BbD3d11::On();
+    if (gate) {
+        std::printf("Native signals: labels written once a submission is captured; %s after the GPU\n",
+                    Gated(Flip) ? "flips and frame ends" : "frame ends");
         std::thread(GatedWorker).detach();
     }
     for (;;) {
@@ -510,9 +521,9 @@ void Worker() {
             g = std::move(queue.front());
             queue.pop_front();
         }
-        if (EarlyLabels()) {
+        if (gate) {
             for (const Op& op : g->ops) {
-                if (op.kind == Flip || op.kind == Retire) {
+                if (Gated(op.kind)) {
                     {
                         std::lock_guard lk(gated_mutex);
                         gated.push_back(GatedOp{g->k, op.kind, g->frame});
@@ -577,7 +588,7 @@ bool Decide() {
         }
         const char* why = nullptr;
         if (BbD3d11::On()) {
-            // the Direct3D 11 engine: no native submissions to wait for (k stays 0)
+            // the Direct3D 11 engine: no native submissions to wait for (k is 0, or BbD3d11::PictureMark)
         } else if (!BbNativeVk::DrawsAlone() || !BbNativeVk::Drawing()) {
             why = "the native renderer does not draw alone (BB_VK_ALONE=1, BB_VK_SHOW=1)";
         } else if (!BbNativeVk::GpuTimeline()) {
@@ -613,7 +624,7 @@ void Submit(std::span<const std::uint32_t> dcb) {
 
 void FrameDone(std::uint64_t frame) {
     auto g = std::make_unique<Group>();
-    g->k = BbNativeVk::SubmissionsQueued();
+    g->k = BbD3d11::On() ? BbD3d11::PictureMark() : BbNativeVk::SubmissionsQueued();
     g->frame = frame;
     g->ops.push_back({Retire, 0});
     Push(std::move(g));

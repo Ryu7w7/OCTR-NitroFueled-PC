@@ -359,7 +359,7 @@ bool IsProtected(const fs::path& relative) {
         // out/aerolib.inl is the package's (the symbol names it ships); the rest of out/ is generated.
         if (first == "out") return !(parts.size() == 2 && parts[1] == "aerolib.inl");
         // The player's data, the update's own work folder and game dumps kept next to the port.
-        static const char* const kFolders[] = {"user", "backups", "dlc", "logs", "update"};
+        static const char* const kFolders[] = {"data", "user", "backups", "dlc", "logs", "update"};
         for (const char* folder : kFolders)
             if (first == folder) return true;
         return first.rfind("cusa", 0) == 0;
@@ -383,6 +383,26 @@ std::vector<fs::path> PackageFiles(const fs::path& package) {
     }
     std::sort(files.begin(), files.end());
     return files;
+}
+
+fs::path LongPath(const fs::path& path) {
+    const std::wstring given = path.wstring();
+    if (given.rfind(L"\\\\?\\", 0) == 0) return path;
+    const DWORD need = GetFullPathNameW(given.c_str(), 0, nullptr, nullptr);
+    if (!need) return path;
+    std::wstring full(need, L'\0');
+    const DWORD got = GetFullPathNameW(given.c_str(), need, full.data(), nullptr);
+    if (!got || got >= need) return path;
+    full.resize(got);
+    if (full.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + full.substr(2));
+    return fs::path(L"\\\\?\\" + full);
+}
+
+std::string LastLine(const std::string& output) {
+    const size_t end = output.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos) return {};
+    const size_t before = output.find_last_of("\r\n", end);
+    return output.substr(before == std::string::npos ? 0 : before + 1, end - (before == std::string::npos ? 0 : before + 1) + 1);
 }
 
 std::string Install(const fs::path& package, const fs::path& port, const fs::path& rollback) {

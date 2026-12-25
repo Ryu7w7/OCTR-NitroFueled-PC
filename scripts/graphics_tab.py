@@ -15,7 +15,8 @@ to a small update3.pak (uncompressed, the archives' own format) that the game lo
 Diagnostics: the Options menu files of every archive searched are copied to
 OUT/graphics-tab/dump/<archive>/ (a few hundred kilobytes).
 
-Prints "archives/update3.pak=<file>" for scripts/mods.py --replace, or nothing when the
+Prints "archives/update<N>.pak=<file>" (update3.pak, or the first free number after a mod's own
+update archives) for run.py/run.sh, or nothing when the
 graphics_tab setting is off or the files are not found.
 
 usage: graphics_tab.py GAME --out OUT [--settings bbport.ini]
@@ -52,12 +53,18 @@ def fnv1a(text):
     return h
 
 
+class Incomplete(ValueError):
+    """An archive cut short: a copy or download of the game that did not finish."""
+
+
 class Archive:
     """An igArchive (IGA version 13) read in place: the header and tables, then file data."""
 
     def __init__(self, path):
         self.f = open(path, 'rb')
         head = self.f.read(0x38)
+        if len(head) != 0x38:
+            raise Incomplete(f'{path.name} is incomplete ({len(head)} bytes)')
         (magic, version, _toc, count, sector, self.divider, self.slop, n_large, n_medium, n_small,
          name_off, name_size, self.flags) = struct.unpack('<IIIIIIIIIIQII', head)
         if magic != 0x1A414749 or version != 13 or sector != SECTOR:
@@ -71,6 +78,9 @@ class Archive:
         self.small = tables[pos:pos + n_small]
         self.f.seek(name_off)
         names = self.f.read(name_size)
+        if len(names) != name_size:     # the names are the archive's last part
+            raise Incomplete(f'{path.name} is incomplete ({self.f.seek(0, 2)} bytes, at least '
+                             f'{name_off + name_size} expected)')
         self.names = []
         for i in range(count):
             o = struct.unpack_from('<i', names, 4 * i)[0]
@@ -114,7 +124,13 @@ class Archive:
             elif comp == 2:
                 csize = struct.unpack_from('<I', src, 0)[0]
                 alone = src[4:9] + struct.pack('<Q', dsize) + src[9:9 + csize]
-                chunk = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone, dsize)
+                try:
+                    chunk = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone, dsize)
+                except lzma.LZMAError:
+                    # a block ending in an end marker (some mod packers' archives, 01/12), refused
+                    # with its size given: read with the size unknown, up to the marker (the game reads both)
+                    alone = src[4:9] + struct.pack('<q', -1) + src[9:9 + csize]
+                    chunk = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(alone, dsize)
             else:
                 raise ValueError(f'compression {comp}')
             out[b * 0x8000:b * 0x8000 + dsize] = chunk[:dsize]
@@ -434,18 +450,42 @@ WIDGET_RESOURCES = {
     'textures/guistandard_diffuse,textures@!ui!octane!icons!octane_ui_ico_singlerace`tga,101.igz',
 }
 
-def build(game, dest, dump, *, asset_transform=None):
+def search_archives(game):
+    """The archives searched for each file, newest first: a mod's own update3.pak... (its track lists,
+    its menus), then the game's."""
+    from mod_file_paths import extra_updates
+    return list(reversed(extra_updates(game))) + list(ARCHIVES)
+
+
+def slot(game):
+    """The port's update archive's name: update3.pak, or the first number after a mod's own (25/11: a mod
+    with an update3.pak turned off the Graphics tab and with it the new tracks)."""
+    from mod_file_paths import extra_updates
+    return f'update{3 + len(extra_updates(game))}.pak'
+
+
+def build(game, dest, dump, *, asset_transform=None, tracks=None, menus=True):
     # Compose layout corrections before adding widgets: the generated update3 archive
     # loads after the native archives and would otherwise hide their layout changes.
     def source(archive, index, name, logical):
         data = archive.read(index)
         return asset_transform(name, logical, data) if asset_transform else data
 
+    if tracks is None:
+        # Every build carries the new tracks (scripts/track_content.py), also the ones rebuilt with
+        # other menus (Pack Tacho's, widescreen.py's): without them the tracks were gone.
+        try:
+            import track_content
+            tracks = track_content.entries(game)
+        except (OSError, ValueError, KeyError, StopIteration, struct.error, ImportError) as error:
+            print(f'Tracks: not added ({error})')
+            tracks = []
+    from mod_file_paths import resolve
     with ExitStack() as stack:
         found = {}  # logical name (lower case) -> (archive, index, archive name)
         archives = []
-        for name in ARCHIVES:
-            path = game / 'archives' / name
+        for name in search_archives(game):
+            path = resolve(game / 'archives' / name)
             if not path.is_file():
                 continue
             archive = Archive(path)
@@ -466,38 +506,61 @@ def build(game, dest, dump, *, asset_transform=None):
                         print(f'Graphics tab: diagnostic copy of {logical} not written ({error})')
                 if (low in CHANGES or low in OPTIONAL or low in WIDGET_RESOURCES) and low not in found:
                     found[low] = (archive, i, name)
-        # Each edition ships a different language set; the graph/scripts and English are required.
-        required = {name for name in CHANGES if not name.endswith('.lng')} | WIDGET_RESOURCES
-        required.add('ui/octane_options_menu_en.lng')
-        if not required <= set(found):
-            missing = ', '.join(sorted(required - set(found)))
-            raise ValueError(f'not found: {missing}')
         files = []
-        for low in sorted((set(CHANGES) | WIDGET_RESOURCES) & set(found)):
-            archive, i, name = found[low]
-            full, logical = archive.names[i]
-            data = source(archive, i, name, low)
-            files.append((full, logical, archive.infos[i][1] & ~0xFF, (CHANGES[low](data) if low in CHANGES else data)))
-            print(f'Graphics tab: {logical} from {name}')
-        # Quit is all-or-nothing for the languages present in this edition, after the Graphics files.
-        quit_required = {name for name in OPTIONAL if not name.endswith('.lng')}
-        quit_required.update(f'ui/octane_mainmenu_{lang}.lng' for lang in LABELS
-                             if f'ui/octane_options_menu_{lang}.lng' in found)
-        if quit_required <= set(found):
-            try:
-                quit_files = []
-                for low in sorted(quit_required):
-                    archive, i, name = found[low]
-                    full, logical = archive.names[i]
-                    if low == quit_confirmation.SOURCE:
-                        full = full.replace(quit_confirmation.ORIGINAL, quit_confirmation.NAME)
-                        logical = logical.replace(quit_confirmation.ORIGINAL, quit_confirmation.NAME)
-                    quit_files.append((full, logical, archive.infos[i][1] & ~0xFF,
-                                       OPTIONAL[low](source(archive, i, name, low))))
-                files += quit_files
-                print('Graphics tab: Quit Game button in the main menu')
-            except (ValueError, KeyError, IndexError, struct.error, ImportError) as error:
-                print(f'Graphics tab: no Quit Game button ({type(error).__name__}: {error})')
+        # graphics_tab=0: no menu of the Options tab or Quit (the engine leaves them alone, so the game's own
+        # menus stay), only the new tracks and the game fixes, which every player needs (29/11: with the setting
+        # off the archive was not served and Neo Bowser City was missing).
+        if menus:
+            # Each edition ships a different language set; the graph/scripts and English are required.
+            required = {name for name in CHANGES if not name.endswith('.lng')} | WIDGET_RESOURCES
+            required.add('ui/octane_options_menu_en.lng')
+            if not required <= set(found):
+                missing = ', '.join(sorted(required - set(found)))
+                raise ValueError(f'not found: {missing}')
+            files = []
+            for low in sorted((set(CHANGES) | WIDGET_RESOURCES) & set(found)):
+                archive, i, name = found[low]
+                full, logical = archive.names[i]
+                data = source(archive, i, name, low)
+                files.append((full, logical, archive.infos[i][1] & ~0xFF, (CHANGES[low](data) if low in CHANGES else data)))
+                print(f'Graphics tab: {logical} from {name}')
+            # Quit is all-or-nothing for the languages present in this edition, after the Graphics files.
+            quit_required = {name for name in OPTIONAL if not name.endswith('.lng')}
+            quit_required.update(f'ui/octane_mainmenu_{lang}.lng' for lang in LABELS
+                                 if f'ui/octane_options_menu_{lang}.lng' in found)
+            if quit_required <= set(found):
+                try:
+                    quit_files = []
+                    for low in sorted(quit_required):
+                        archive, i, name = found[low]
+                        full, logical = archive.names[i]
+                        if low == quit_confirmation.SOURCE:
+                            full = full.replace(quit_confirmation.ORIGINAL, quit_confirmation.NAME)
+                            logical = logical.replace(quit_confirmation.ORIGINAL, quit_confirmation.NAME)
+                        quit_files.append((full, logical, archive.infos[i][1] & ~0xFF,
+                                           OPTIONAL[low](source(archive, i, name, low))))
+                    files += quit_files
+                    print('Graphics tab: Quit Game button in the main menu')
+                except (ValueError, KeyError, IndexError, struct.error, ImportError) as error:
+                    print(f'Graphics tab: no Quit Game button ({type(error).__name__}: {error})')
+        # The port's new tracks (scripts/track_content.py): the track lists with them, their files.
+        if tracks:
+            taken = {f[1].lower() for f in files}
+            for full, logical, data in tracks:
+                if logical.lower() in taken:
+                    raise ValueError(f'tracks: {logical} is a Graphics tab file too')
+                files.append((full, logical, 0, data))
+            print(f'Graphics tab: {len(tracks)} files of the new tracks')
+        # Fixes to the game's own levels (scripts/game_fixes.py): in this archive, the last one the game
+        # loads, so every player has them whatever mods are on.
+        try:
+            import game_fixes
+            fixes = game_fixes.entries(game)
+        except (OSError, ValueError, KeyError, struct.error, ImportError) as error:
+            print(f'Game fixes: none ({error})')
+            fixes = []
+        taken = {f[1].lower() for f in files}
+        files += [(full, logical, 0, data) for full, logical, data in fixes if logical.lower() not in taken]
         dest.parent.mkdir(parents=True, exist_ok=True)
         write_archive(dest, files, archives[0])
 
@@ -518,32 +581,61 @@ def main():
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--settings', type=Path)
     args = parser.parse_args()
-    if not enabled(args.settings):
+    import track_content
+    # The port's tracks are part of the game (track_content.sync makes them mandatory): their lists are in
+    # this archive, so it is made with graphics_tab=0 too, and without them nothing is made (the launch
+    # stops: run.py, run.sh). 26/11: a player entered online without Neo Bowser City.
+    required = bool(track_content.packages())
+    if not enabled(args.settings) and not required:
         return
-    if (args.game / OUTPUT).exists():
-        print(f'Graphics tab: the game already has {OUTPUT}, off')
-        return
+    from mod_file_paths import resolve, file_stamp
+    archive_paths = [(a, resolve(args.game / 'archives' / a)) for a in search_archives(args.game)]
     stamp = hashlib.sha256(repr([
-        (a, str((args.game / 'archives' / a).resolve()),
-         (args.game / 'archives' / a).stat().st_size,
-         (args.game / 'archives' / a).stat().st_mtime_ns,
-         (args.game / 'archives' / a).stat().st_ctime_ns)
-        for a in ARCHIVES if (args.game / 'archives' / a).is_file()]).encode()).hexdigest()[:16]
+        (a, *file_stamp(p))
+        for a, p in archive_paths if p.is_file()]).encode()).hexdigest()[:16]
+    output = 'archives/' + slot(args.game)
+    if output != OUTPUT:
+        print(f"Graphics tab: a mod has its own update archives; the port's goes after them ({output})")
     folder = args.out / 'graphics-tab'
     scripts = Path(__file__).resolve().parent
     digest = hashlib.sha256(b''.join((scripts / name).read_bytes() for name in
-        ('graphics_tab.py', 'graphics_widgets.py', 'igz_file.py', 'quit_confirmation.py'))).hexdigest()[:16]
-    dest = folder / f'update3-{digest}-{stamp}.pak'
+        ('graphics_tab.py', 'graphics_widgets.py', 'igz_file.py', 'quit_confirmation.py', 'game_fixes.py'))
+        + track_content.digest().encode()).hexdigest()[:16]
+    menus = enabled(args.settings)
+    dest = folder / f'update3-{digest}-{stamp}{"" if menus else "-tracks"}.pak'
     try:
         if not dest.is_file():
-            build(args.game, dest, folder / 'dump')
+            try:
+                tracks = track_content.entries(args.game)
+            except (OSError, ValueError, KeyError, StopIteration, struct.error) as error:
+                print(f'Tracks: not added ({error})')
+                if required:
+                    sys.exit(3)
+                tracks = []
+            try:
+                build(args.game, dest, folder / 'dump', tracks=tracks, menus=menus)
+            except (struct.error, ValueError, IndexError, KeyError) as error:
+                # An Options menu that is not the one the tab is made for (another edition or dump of the game,
+                # 02/12: "pack_into requires a buffer of at least 23918 bytes ... 23890"): the game started with
+                # neither the tab nor the new tracks, which share this archive. The tracks and fixes without the tab.
+                if not menus:
+                    raise
+                print(f"Graphics tab: this game's Options menu is not the expected one ({error}); "
+                      'the tab is left out, the new tracks and game fixes are added')
+                menus = False
+                dest = folder / f'update3-{digest}-{stamp}-tracks.pak'
+                if not dest.is_file():
+                    build(args.game, dest, folder / 'dump', tracks=tracks, menus=False)
         from cache_cleanup import discard_files
         discard_files(folder, [old for old in folder.glob('update3-*.pak') if old != dest])
     except (OSError, ValueError, lzma.LZMAError, zlib.error) as error:
         print(f'Graphics tab: {error}, off')
+        if required:
+            sys.exit(3)
         return
-    print(f'Graphics tab: Options menu tab relabelled ({dest.name})')
-    print(f'{OUTPUT}={dest}')
+    print(f'Graphics tab: Options menu tab relabelled ({dest.name})' if menus else
+          f'Graphics tab: off; the new tracks and game fixes only ({dest.name})')
+    print(f'{output}={dest}')
 
 
 if __name__ == '__main__':

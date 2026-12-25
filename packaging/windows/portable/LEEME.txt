@@ -19,7 +19,17 @@ REQUISITOS (no incluidos, los pones tu)
      region o edicion (EU CUSA14876, JP...) ni archivos cifrados ("eboot.bin
      could not be read as a decrypted PS4 executable").
 2. GPU con Vulkan 1.3 y sus drivers al dia.
-Python ya viene incluido (carpeta python\): no hay que instalar nada.
+Python ya viene incluido (carpeta app\python\): no hay que instalar nada.
+
+LA CARPETA
+----------
+Crash™ Team Racing Nitro-Fueled.exe   el launcher
+app\                                  el programa (se reemplaza entero al actualizar)
+data\                                 lo tuyo: ajustes, partidas, mods, descargas,
+                                      cache y registros (nunca se toca al actualizar)
+Si descomprimes esta version encima de una anterior, el launcher mueve tus
+ajustes, partidas y mods a data\ la primera vez y manda el programa viejo
+a la Papelera de reciclaje.
 
 PUESTA EN MARCHA
 ----------------
@@ -30,7 +40,7 @@ PUESTA EN MARCHA
    doble ni cambia tus carpetas). Solo se hace una vez.
    Si ya tienes el juego mergeado, usa "Ya tengo el juego preparado".
 3. Pulsa JUGAR. El primer arranque tarda (compila shaders; se guarda
-   cache en user\ y los siguientes son rapidos).
+   cache en data\user\ y los siguientes son rapidos).
 En la pestana Ajustes estan el limite de FPS, la pantalla completa, el
 monitor, el mando, el idioma del juego y la imagen:
   - Resolucion interna: de 480p (PCs modestos) a 4K nativo; por encima
@@ -54,8 +64,8 @@ parches del juego; en Guardados, copias de seguridad e importar partidas;
 en DLC, tus paquetes DLC de PS4 (.pkg), opcionales: el juego funciona
 igual sin ellos.
 
-Sin launcher (avanzado): python\python.exe run.py en esta carpeta arranca
-.\CUSA13795-1.21 (o la ruta de BB_GAME_DIR).
+Sin launcher (avanzado): app\python\python.exe app\run.py arranca
+CUSA13795-1.21 (o la ruta de BB_GAME_DIR).
 
 CONTROLES
 ---------
@@ -65,7 +75,7 @@ Mando Xbox / SDL (recomendado) y teclado al mismo tiempo:
   R/F = L2/R2, Z/C = L3/R3, Enter = Options, IJKL = cruceta.
   Las teclas se cambian en la pestana Teclado del launcher.
 LOGROS: se desbloquean jugando, como en la PS4 (aviso en pantalla, el
-  platino llega solo) y se guardan en user\trophies. La pestana Logros
+  platino llega solo) y se guardan en data\user\trophies. La pestana Logros
   del launcher los muestra con su imagen, progreso y fecha. Los nombres
   vienen cifrados en el juego: se ven si pones la clave de trofeos de tu
   PS4 (la misma de shadPS4; se puede importar de shadPS4).
@@ -73,26 +83,31 @@ Menu del port (parches 60 FPS, sin motion blur, resolucion interna, escalado
 FSR 1 / FSR 3 / DLSS, limite FPS hasta 240, pantalla completa, FPS, idioma del
 menu): tecla Insert o L3+R3. "Apply and restart" reinicia solo.
 Por defecto arranca en ventana y a 60 FPS; la pantalla completa y el limite de FPS
-(60/72/144/240...) se cambian en ese menu y se guardan en bbport.ini.
+(60/72/144/240...) se cambian en ese menu y se guardan en data\bbport.ini.
 
-ARCHIVOS QUE GENERA
+ARCHIVOS QUE GENERA (todos en data\)
 -------------------
 user\           partidas guardadas y cache de shaders
 bbport.ini      ajustes del juego (los mismos que el menu Insert); se crea
-                desde bbport.default.ini la primera vez
-ACTUALIZAR: descomprime la version nueva encima de esta carpeta; tus
-ajustes, partidas, DLC y la carpeta del juego se conservan.
+                desde app\bbport.default.ini la primera vez
 launcher.ini    ajustes del launcher (carpetas del juego, idioma...)
+mods\           tus mods
+patches\        los parches del juego (los incluidos y los tuyos)
+content\        el contenido nuevo del port y las pistas, descargados
 dlc\            tus DLC (.pkg), si los anades desde el launcher
 backups\        copias de seguridad de las partidas
 out\            imagen preparada del juego (se regenera sola)
 last_run.log    salida del ultimo arranque (para reportar fallos)
 logs\           solo con "Guardar registro detallado" (Herramientas)
+ACTUALIZAR: el launcher se actualiza solo; tambien puedes descomprimir la
+version nueva encima de esta carpeta. data\ y la carpeta del juego se
+conservan.
 
 PROBLEMAS COMUNES
 -----------------
 - "No eboot.bin in ...": falta CUSA13795-1.21 o BB_GAME_DIR mal.
-- "sacredfire.exe not found": no muevas el launcher fuera de esta carpeta.
+- "sacredfire.exe not found": no muevas el launcher fuera de esta carpeta
+  (tiene que estar junto a app\).
 - Tirones la primera vez en cada pista: normal, son shaders nuevos.
 - Pantalla negra con sonido: actualiza drivers Vulkan de tu GPU.
 - El launcher no abre: necesita Direct3D 11 (cualquier GPU actual).
@@ -100,12 +115,12 @@ PROBLEMAS COMUNES
 Fallos y dudas: https://github.com/Ryu7w7/OCTR-NitroFueled-PC/issues
 (adjunta last_run.log).
 
-NVIDIA DLSS: bin\nvngx_dlss.dll es del SDK de NVIDIA DLSS, redistribuido
-segun su licencia (licenses\NVIDIA-DLSS-SDK-LICENSE.txt); bin\sacredfire_dlss.dll
+NVIDIA DLSS: app\bin\nvngx_dlss.dll es del SDK de NVIDIA DLSS, redistribuido
+segun su licencia (app\licenses\NVIDIA-DLSS-SDK-LICENSE.txt); app\bin\sacredfire_dlss.dll
 es el puente de IFreemz (MIT). NVIDIA, DLSS y GeForce RTX son marcas de
 NVIDIA Corporation. Sin afiliacion con NVIDIA ni AMD.
 
 Proyecto: https://github.com/GetLostIn/CTR-NitroFueled-PC
 Sin afiliacion con Sony, Activision o Beenox. Necesitas tu propia copia
-del juego. Licencia GPL v2 o posterior: ver LICENSE. Las librerias de bin\
-(SDL3, FFmpeg, x264, x265...) y sus licencias estan en licenses\THIRD-PARTY.txt.
+del juego. Licencia GPL v2 o posterior: ver app\LICENSE. Las librerias de app\bin\
+(SDL3, FFmpeg, x264, x265...) y sus licencias estan en app\licenses\THIRD-PARTY.txt.

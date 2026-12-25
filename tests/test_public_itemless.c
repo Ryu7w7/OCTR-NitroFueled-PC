@@ -15,6 +15,10 @@ static void ABI rejoin_players_mock(void *manager) {
     }
 }
 void runtime_online_mode_racer_left(uint64_t pid) { (void)pid; }
+int runtime_online_mode_racer_rejoined(uint64_t pid,void *racer) { (void)pid; (void)racer; return 0; }
+void runtime_online_lap_sync(uint64_t room,uint64_t seed,uint64_t pid,const int *ticks,int count) {
+    (void)room; (void)seed; (void)pid; (void)ticks; (void)count;
+}
 #undef runtime_party_server_matchmaking_leave
 #include "../src/runtime_text.c"
 #include <assert.h>
@@ -29,7 +33,16 @@ void runtime_online_mode_show_placeable(void *placeable, int shown) { (void)plac
 int runtime_room_mode_following(void) { return party_guest; }
 static int frozen_race;
 int runtime_room_mode_race_frozen(void) { return frozen_race; }
+int runtime_online_mode_ranked_exit_locked(void) { return 0; }
 int runtime_online_mode_race_running(void) { return frozen_race; }
+void runtime_ranked_queue_tick(void) {}
+int runtime_ranked_queue_state(void) { return 0; }
+void runtime_ranked_queue_leave(const char *why) { (void)why; }
+int runtime_ranked_queue_available(void) { return 0; }
+void runtime_ranked_queue_join(int mode) { (void)mode; }
+const char *rr_current_level(void) { return NULL; }
+int runtime_online_mode_quit_race(void) { return 0; }
+int runtime_online_mode_mode_select_index(void) { return 0; }
 static int kart_racing, departures;
 static uint64_t ranked_finished_room;
 int runtime_ranked_result_copy(struct runtime_ranked_result *out) {
@@ -63,8 +76,16 @@ static int ranked_status_state = 1;
 int runtime_ranked_status(int fresh) { (void)fresh; return ranked_status_state; }
 static int ranked_account_state = 1;
 int runtime_ranked_account(void) { return ranked_account_state; }
+/* runtime_net.c: offline here, so the host handoff keeps its built-in settings (no /ryunet/handoff ask) */
+int runtime_net_is_online(void) { return 0; }
+int runtime_net_peer_stats(char *out, size_t cap) { if (out && cap) out[0] = 0; return 0; }
+int runtime_host_readable(const void *p, size_t n) { (void)n; return p != NULL; }
+void runtime_host_readable_cache(int on) { (void)on; }
+/* runtime_ranked.c: a ban from Ranked only (none here) */
+int runtime_ranked_ban(char *reason, size_t size, long *left) { (void)reason; (void)size; (void)left; return 0; }
 static const char *online_content_state = "clean";
 const char *runtime_online_content(void) { return online_content_state; }
+int runtime_port_content_ok(void) { return 1; }
 int runtime_private_difficulty_modified(void) { return modified_difficulty; }
 int runtime_online_mode_private_cup(void) { return private_cup; }
 int runtime_online_mode_private_teams(void) { return private_teams; }
@@ -2151,6 +2172,73 @@ static uint64_t ABI take_racer_mock(void *manager,void *entity) {
     ++ownership_calls;
     return 0;
 }
+static void *handoff_sync_test_records[4], *handoff_sync_test_peers[2];
+static int handoff_sync_test_sent[2][4];
+static void ABI handoff_sync_queue_mock(void *peer,void *record,int sender) {
+    (void)sender;
+    int p=peer==handoff_sync_test_peers[0] ? 0 : peer==handoff_sync_test_peers[1] ? 1 : -1;
+    int r=0;
+    while (r<4 && record!=handoff_sync_test_records[r]) ++r;
+    assert(p>=0 && r<4);
+    ++handoff_sync_test_sent[p][r];
+}
+static void ABI handoff_sync_add_peer_mock(void *manager,void *peer) {
+    (void)manager;
+    for (int i=0;i<4;++i) handoff_queue_record(peer,handoff_sync_test_records[i],0);
+}
+static void test_handoff_host_sync_owners(void) {
+    unsigned char racers[4][0x30]={0}, players[4][0xb0]={0}, entities[4][0x40]={0};
+    unsigned char objects[4][0x20]={0}, records[4][0x50]={0}, manager[0x100]={0}, peers[2][0x20]={0};
+    void *entity_handles[4][6]={{0}}, *player_handles[4][6]={{0}}, *rows[4], *record_owner;
+    unsigned char list[0x28]={0};
+    void *racer_root[3]={NULL,NULL,list}, *racer_manager=racer_root;
+    for (int i=0;i<4;++i) {
+        rows[i]=racers[i];
+        entity_handles[i][5]=entities[i];
+        void *handle=entity_handles[i];
+        memcpy(racers[i]+0x20,&handle,sizeof handle);
+        memcpy(objects[i]+0x18,&handle,sizeof handle);
+        player_handles[i][5]=players[i];
+        handle=player_handles[i];
+        memcpy(racers[i]+0x10,&handle,sizeof handle);
+        *(unsigned *)(players[i]+0x20)=i ? 8 : 0;
+        *(uint64_t *)(players[i]+0xa8)=(uint64_t)i+1;
+        void *object=objects[i];
+        memcpy(records[i]+0x10,&object,sizeof object);
+        handoff_sync_test_records[i]=records[i];
+    }
+    *(int *)(list+12)=4;
+    void *items=rows;
+    memcpy(list+0x20,&items,sizeof items);
+    handoff_sync_test_peers[0]=peers[0];
+    handoff_sync_test_peers[1]=peers[1];
+    record_owner=manager; memcpy(records[0]+0x48,&record_owner,sizeof record_owner); /* promoted host */
+    record_owner=peers[0]; memcpy(records[1]+0x48,&record_owner,sizeof record_owner); /* guest A */
+    record_owner=peers[1]; memcpy(records[2]+0x48,&record_owner,sizeof record_owner); /* guest B */
+    memset(handoff_sync_test_sent,0,sizeof handoff_sync_test_sent);
+    race_racers=&racer_manager;
+    add_peer_original=handoff_sync_add_peer_mock;
+    queue_record_original=handoff_sync_queue_mock;
+    handoff_sync_role=1;
+    handoff_sync_until=1; /* Already expired: promoted-host filtering lasts until session reset. */
+    const int old_host_sync=HO.host_sync;
+    HO.host_sync=1;
+    handoff_add_peer(manager,peers[0]);
+    handoff_add_peer(manager,peers[1]);
+    /* Each guest gets the host and the other guest, never its own or an ownerless third guest. */
+    assert(handoff_sync_test_sent[0][0]==1 && handoff_sync_test_sent[0][1]==0 &&
+           handoff_sync_test_sent[0][2]==1 && handoff_sync_test_sent[0][3]==0);
+    assert(handoff_sync_test_sent[1][0]==1 && handoff_sync_test_sent[1][1]==1 &&
+           handoff_sync_test_sent[1][2]==0 && handoff_sync_test_sent[1][3]==0);
+    assert(handoff_sync_until==1); /* Filtering covers every surviving guest, not only the first. */
+    HO.host_sync=old_host_sync;
+    race_racers=NULL;
+    add_peer_original=NULL;
+    queue_record_original=NULL;
+    diag_manager=NULL;
+    runtime_public_itemless_reset();
+    assert(!handoff_sync_role && !handoff_sync_until);
+}
 static void test_handoff_racer_ownership(void) {
     unsigned char racers[5][0x30]={0}, players[3][0xb0]={0}, entities[5][0x40]={0};
     void *entity_handles[5][6]={{0}}, *player_handles[3][6]={{0}}, *rows[5];
@@ -2199,6 +2287,7 @@ static void test_handoff_racer_ownership(void) {
 int main(void) {
     test_handoff_without_departure_field();
     test_handoff_roster();
+    test_handoff_host_sync_owners();
     test_handoff_racer_ownership();
     test_failed_race_join_cleanup();
     test_promoted_host_security();

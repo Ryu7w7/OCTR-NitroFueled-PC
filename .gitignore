@@ -71,3 +71,5 @@ gpu/shim/bbport_gnm_table.inc
 !scripts/assets/*.png
 # The EOS bridge's settings: the Epic product's ids (eosbridge/eosbridge.ini.example)
 /eosbridge/eosbridge.ini
+# The shop karts' engine sounds (src/bank.S builds without them)
+src/bank.pcm

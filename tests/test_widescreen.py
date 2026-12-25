@@ -259,6 +259,21 @@ class WidescreenTests(unittest.TestCase):
                         self.assertIn('combined.bbpatch', widescreen.archive_list(base, result))
                         self.assertIn('BB_HUD_SCALE', result['env'])
 
+    def test_layout_keeps_dlss_only(self):
+        manifest = fmt.validate_folder(widescreen.DATA / 'ultrawide-21x9')
+        for temporal, expected in (('dlss', 'dlss'), ('fsr3', 'off'), ('fsr4', 'off'), ('off', 'off'), (None, 'off')):
+            with self.subTest(temporal=temporal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                ini = root / 'bbport.ini'
+                ini.write_text('widescreen_layout=21x9\nwidescreen_output=3440x1440\nrender_res=1440\n'
+                               + (f'temporal={temporal}\n' if temporal else ''))
+                with patch.object(widescreen, 'sha', return_value=manifest['compatibility']['eboot_sha256'][0]), \
+                     patch.object(widescreen, 'misfit', return_value=None), \
+                     patch.object(widescreen, 'archive_patches', return_value={}):
+                    result = widescreen.prepare(root / 'game', root / 'out', ini, {}, 'CUSA13795', '01.21', {})
+                self.assertIsNotNone(result)
+                self.assertEqual(result['env']['BB_TEMPORAL'], expected)
+
     def test_eu_data(self):
         sets = json.loads((widescreen.EU / 'assets.json').read_text(encoding='utf-8'))['sets']
         self.assertEqual(sorted(sets), ['assets-2560', 'assets-32x9', 'assets-3440'])

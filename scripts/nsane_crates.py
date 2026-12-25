@@ -5,7 +5,8 @@ a row of 2 gets 2; where in front would leave the track they go nearer the middl
 originals do not move. Crates are map entities in maps/Octane/<track>/<track>_(Power_Up|Design).igz: CGameEntity
 (+0x18 igComponentList, +0x20 position, +0x30 igEntityTransform, +0x40 data), with igObjectList and igNameList
 side by side. The race direction comes from the CRaceTrackSplineComponentData splines. The Grand Prix tracks are
-archives nested in update2.pak and are not changed: there src/runtime_nsane.c gives both items from one crate.
+archives nested in update2.pak and the port's new tracks are their own archives: neither is changed, there
+src/runtime_nsane.c gives both items from one crate.
 """
 import bisect
 import itertools

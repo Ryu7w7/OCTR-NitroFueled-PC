@@ -101,7 +101,10 @@ int main(int argc,char **argv) {
         content("/app0/archives/update3.pak","MENUS");
         char own[1024];snprintf(own,sizeof(own),"%s/archives/update3.pak",argv[1]);
         FILE *f=fopen(own,"w");assert(f);assert(fputs("OWN",f)>=0);assert(!fclose(f));
-        content("/app0/archives/update3.pak","OWN");
+        /* The slot is fixed on first use: a file added later cannot hide the port's content. */
+        content("/app0/archives/update3.pak","MENUS");
+        f=fopen(own,"r");assert(f);char original[4]={0};
+        assert(fread(original,1,3,f)==3 && !strcmp(original,"OWN"));assert(!fclose(f));
         return 0;
     }
     if (!strcmp(argv[3],"broken")) { assert(do_open("/app0/data.txt",0,0)==-EIO);return 0; }

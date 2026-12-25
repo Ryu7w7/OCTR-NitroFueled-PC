@@ -514,6 +514,7 @@ static float catchup_for_kart(void *kart) {
     return 0;
 }
 
+#include "blower.h"
 typedef int (ABI *ExhaustState)(void *);
 static ExhaustState native_exhaust_state;
 /* Native exhaust update copies this result to its replicated next-state field. */
@@ -522,6 +523,7 @@ static int ABI exhaust_state(void *self) {
     void *effects=race_handle((void **)((char *)self+0x18));
     void *entity=effects ? ptr(effects,0x18) : NULL;
     if (!entity) return state;
+    blower_exhaust(entity,state);
     for (unsigned i=0;i<8;++i) if (ai_physics[i].entity==entity &&
         registered_ai_level(ai_physics[i].kart)>=0) {
         const uint64_t now=runtime_ai_catchup_now();
@@ -758,6 +760,20 @@ native:
     return 0;
 }
 
+/* While boosted, e4a220 starts from a speed that already carries the last boost (kart +0x174) and e46250 adds
+ * the boost again: the kart gains one whole boost per call, so it launched faster above 30 FPS. Leave only this
+ * frame's share of it in. Top speed is unchanged (e4a220 clamps to the limit before the boost is added). */
+static float boost_feedback(void *kart, int kind, float speed, float dt) {
+    const float frames=timestep_frames();
+    if (!kart || (kind!=0 && kind!=1) || !(frames<1) || !(frames>0) || !(dt>0) || !(kart_motion_dt>0) ||
+        !(speed>0) || !isfinite(speed) || !(real(kart,0x190)>=1) || !(real(kart,0x1a0)<=0) ||
+        !component || !boost_type || !*boost_type) return 0;
+    void *entity=ptr(kart,0x18), *boost=entity ? component(entity,*boost_type,0) : NULL;
+    const float last=real(kart,0x174);
+    if (!boost || !(real(boost,0x38)>0) || !(last>0) || !isfinite(last)) return 0;
+    return fminf(speed,last*(1-frames));
+}
+
 /* e4a220 selects natural decay for unboosted overspeed above 1.05 times the speed limit. */
 static float kart_speed_timestep(void *kart, void *data, int kind, float speed, float dt) {
     float acceleration;
@@ -779,7 +795,7 @@ static float kart_speed_timestep(void *kart, void *data, int kind, float speed, 
             }
         }
     }
-    return native_kart_speed(kart,data,kind,speed,dt);
+    return native_kart_speed(kart,data,kind,speed-boost_feedback(kart,kind,speed,dt),dt);
 }
 
 /* Native e4a220 reads speed-data +c and curve pointers +18/+20/+28.
@@ -805,6 +821,124 @@ static float ABI kart_speed(void *kart, void *data, int kind, float speed, float
  * flight time assumed by the recording, even at the correct planar speed. */
 static float ABI jump_impulse(void *kart) { return native_jump_impulse(kart); }
 static float ABI trick_jump_impulse(void *kart) { return native_trick_impulse(kart); }
+
+/* 1 for a player's kart not hit by an item: what the corrections below are for. */
+static int player_driving(void *kart) {
+    if (!kart || physics_ai_level(kart)>=0) return 0;
+    void *handle=ptr(kart,0x98);
+    if (!handle) return 1;
+    if ((unsigned)integer(handle,0)&0x30000000) return 0;
+    void *damage=ptr(handle,0x28);
+    return !damage || integer(damage,0x40)==-1;
+}
+static int player_on_ground(void *kart) {
+    return player_driving(kart) && ((unsigned char *)kart)[0x214] && integer(kart,0xe0)!=2;
+}
+
+/* Each frame e46250 sends the kart where it points and the physics takes out what goes into a wall; the next frame starts
+ * from what is left. Above 30 FPS that happened more often in the same time, so walls slowed the kart more. Of what a kept
+ * contact takes, only this frame's share counts. A single blow counts whole. */
+typedef struct { void *kart; float velocity[2]; unsigned frame, lost; } WallStep;
+static _Thread_local WallStep wall_steps[16];
+static _Thread_local unsigned wall_next;
+
+static WallStep *wall_step(void *kart) {
+    for (unsigned i=0;i<16;++i) if (wall_steps[i].kart==kart) return &wall_steps[i];
+    return NULL;
+}
+/* 1 when the entity's velocity was changed; met: what the physics left. */
+static int wall_contact(void *kart, void *entity, float met[2]) {
+    const float frames=timestep_frames();
+    WallStep *s=wall_step(kart);
+    if (!s || !entity || !(frames>0) || !(frames<1) || !player_driving(kart)) return 0;   /* in the air too */
+    const unsigned frame=(unsigned)integer(*timestep_clock,0x10);
+    const float speed=hypotf(s->velocity[0],s->velocity[1]);
+    if (frame-s->frame!=1 || !(speed>60) || !isfinite(speed)) return 0;
+    float v[2]; memcpy(v,(unsigned char *)entity+0x60,sizeof v);
+    memcpy(met,v,sizeof v);
+    const float x=s->velocity[0]/speed, y=s->velocity[1]/speed, ahead=v[0]*x+v[1]*y, side=v[1]*x-v[0]*y;
+    if (!isfinite(ahead) || !isfinite(side) || speed-ahead<.004f*frames*speed) return 0;
+    const int kept=frame-s->lost<=2;
+    s->lost=frame;
+    if (!kept || !(ahead>0)) return 0;
+    if (integer(kart,0xe0)==2) {
+        /* In the air e46250 turns the kart toward its nose every frame and the wall takes what goes into it: of the
+         * speed it takes, only this frame's share counts. */
+        const float now=hypotf(v[0],v[1]);
+        if (!(now>0) || !(now<speed)) return 0;
+        const float k=speed*powf(now/speed,frames)/now;
+        v[0]*=k; v[1]*=k;
+    } else {
+        const float a=speed*powf(ahead/speed,frames), b=side*frames;
+        v[0]=a*x-b*y; v[1]=a*y+b*x;
+    }
+    memcpy((unsigned char *)entity+0x60,v,sizeof v);
+    return 1;
+}
+/* The velocity each frame began with (+0xcc), a few frames back: the wall check below reads it as at 30 FPS. Written on
+ * the game's thread, read from the physics callbacks, which may run elsewhere: plain statics. */
+typedef struct { void *kart; unsigned frame[8]; float velocity[8][3]; } FrameVelocity;
+static FrameVelocity frame_velocities[8];
+static void frame_velocity_record(void *kart, const void *entity) {
+    if (!kart || !entity || !(timestep_frames()<1)) return;
+    FrameVelocity *h=NULL;
+    for (unsigned i=0;i<8 && !h;++i) if (frame_velocities[i].kart==kart) h=&frame_velocities[i];
+    for (unsigned i=0;i<8 && !h;++i) if (!frame_velocities[i].kart) h=&frame_velocities[i];
+    if (!h) { h=&frame_velocities[0]; memset(h,0,sizeof *h); }
+    h->kart=kart;
+    const unsigned frame=(unsigned)integer(*timestep_clock,0x10);
+    h->frame[frame%8]=frame;
+    memcpy(h->velocity[frame%8],(const unsigned char *)entity+0x60,sizeof h->velocity[0]);
+}
+/* The velocity a 30 FPS frame would have begun with: 1/30 s before this frame's end. 0 if not kept. */
+static int frame_velocity_at_30(void *kart, float out[3]) {
+    const float frames=timestep_frames();
+    if (!(frames>0) || !(frames<1)) return 0;
+    FrameVelocity *h=NULL;
+    for (unsigned i=0;i<8 && !h;++i) if (frame_velocities[i].kart==kart) h=&frame_velocities[i];
+    if (!h) return 0;
+    const unsigned frame=(unsigned)integer(*timestep_clock,0x10);
+    const float back=1/frames-1;                       /* frames before this one's start */
+    if (!(back>=0) || !(back<6)) return 0;
+    const unsigned a=(unsigned)back, b=a+1;
+    const float w=back-(float)a;
+    if (h->frame[(frame-a)%8]!=frame-a || h->frame[(frame-b)%8]!=frame-b) return 0;
+    for (unsigned i=0;i<3;++i) out[i]=h->velocity[(frame-a)%8][i]*(1-w)+h->velocity[(frame-b)%8][i]*w;
+    return isfinite(out[0]) && isfinite(out[1]) && isfinite(out[2]);
+}
+
+static void wall_sent(void *kart, void *entity) {
+    if (!kart || !entity || !(timestep_frames()<1)) return;
+    WallStep *s=wall_step(kart);
+    if (!s) { s=&wall_steps[wall_next++%16]; s->kart=kart; s->lost=0; }
+    memcpy(s->velocity,(unsigned char *)entity+0x60,sizeof s->velocity);
+    s->frame=(unsigned)integer(*timestep_clock,0x10);
+}
+
+/* State 2 is the airborne part of a hop. Authority also covers bots and
+ * reclaimed karts, so require an active local player as in replay identify(). */
+static int neutral_local_hop(unsigned char *kart, unsigned char *entity) {
+    if (!kart || !entity || integer(kart,0xe0)!=2 || kart[0x214] || !(entity[0x3b]&1) ||
+        kart[0x34] || kart[0x35] || kart[0x36] || real(kart,0x174)!=0 ||
+        !(real(kart,0x1a0)<=0) || ptr(kart,0xa0)) return 0;
+    const float air=real(kart,0x248);
+    if (!(air>=0 && air<=.35f) || !(fabsf(real(entity,0x68))<=1000) ||
+        !(hypotf(real(entity,0x60),real(entity,0x64))<=850)) return 0;
+    void *input=ptr(entity,0x1a0), *command=input ? ptr(input,0x10) : NULL;
+    if (!command || real(command,0x68)!=0 || !player_driving(kart)) return 0;
+    void *list=racer_manager && *racer_manager ? ptr(*racer_manager,0x10) : NULL;
+    int count=list ? integer(list,12) : 0;
+    unsigned char **racers=list ? ptr(list,0x20) : NULL;
+    if (!racers || count<1 || count>8) return 0;
+    for (int i=0;i<count;++i) {
+        unsigned char *r=racers[i];
+        if (!r || r[0x8c] || race_handle((void **)(r+0x20))!=entity) continue;
+        void *player=race_handle((void **)(r+0x10));
+        return player && (unsigned)integer(player,0x20)<8;
+    }
+    return 0;
+}
+static _Thread_local void *neutral_hop_kart;
 
 /* e46250 reads the per-kart boost contribution and its native speed limits.
  * Scale all three for this call, then restore them; reserves never change. */
@@ -885,7 +1019,17 @@ static void ABI kart_motion(void *kart, void *data, void *velocity) {
     const float saved_motion_dt=kart_motion_dt, saved_speed_scale=kart_motion_speed_scale;
     kart_motion_dt=velocity ? real(velocity,0x18) : 0;
     kart_motion_speed_scale=kart_base_speed_scale(kart,level,runtime_speed_race_active());
+    float met[2];
+    if (level<0) frame_velocity_record(kart,data);
+    const int altered=level<0 && wall_contact(kart,data,met);
+    void *saved_hop=neutral_hop_kart;
+    neutral_hop_kart=level<0 && !altered && entity==data && kart_motion_dt>0 && isfinite(kart_motion_dt) &&
+                     neutral_local_hop(kart,entity) ? kart : NULL;
     native_kart_motion(kart, data, velocity);
+    neutral_hop_kart=saved_hop;
+    /* e46250 keeps the velocity it began with (+0xcc): the wall check (0xe91ee2) takes the boosts by it */
+    if (altered) memcpy((unsigned char *)kart+0xcc,met,sizeof met);
+    if (level<0) wall_sent(kart,data);
     kart_motion_dt=saved_motion_dt; kart_motion_speed_scale=saved_speed_scale;
     /* The recorded landing corridor has a speed budget. Catch-up must not
      * carry several times that speed over an edge; only the native owner writes velocity. */
@@ -2460,6 +2604,27 @@ native:
     return 0;
 }
 static void ABI ground_speed_project(TimestepRegisters *r) {
+    /* Both checked lateral paths load the temporary right vector from
+     * rbp-0x40. On a bank the solver retains (vx*rx+vy*ry+vz*rz)*right.xy
+     * while retaining vz separately. The repeated vz term drives an idle hop
+     * sideways. Omit only that term during a neutral hop at rest or rolling
+     * backwards. Keep the original XY weights, damping and vertical impulse. */
+    if (neutral_hop_kart && (void *)r->r14==neutral_hop_kart && r->rbp &&
+        !ground_speed_pending && r->ymm[8][0]==0 && r->ymm[0][0]<=50.f &&
+        r->ymm[0][0]>=-850.f) {
+        float right[3];
+        memcpy(right,(const void *)(r->rbp-0x40),sizeof right);
+        const float len2=right[0]*right[0]+right[1]*right[1]+right[2]*right[2];
+        if (fabsf(len2-1)<.002f && fabsf(right[2])>.0001f) {
+            const float zero=0;
+            memcpy((void *)(r->rbp-0x38),&zero,sizeof zero);
+            static _Thread_local int reported;
+            if (!reported && fabsf(right[2])>.05f) {
+                reported=1;
+                puts("Native kart: neutral banked hop corrected");
+            }
+        }
+    }
     motion_lateral_cap=r->rsi ? 1 : fmaxf(1,r->ymm[3][0]);
     if(ground_speed_pending) {
         r->ymm[0][0]=ground_speed_output;
@@ -2492,6 +2657,65 @@ static void ABI deceleration_timestep(TimestepRegisters *r) {
 
 static void ABI ground_speed_selected(TimestepRegisters *r) {
     if (!ground_speed_timestep(r)) deceleration_timestep(r);
+}
+
+/* e46250 takes the speed along the kart's nose and keeps the velocity along its up axis. Where the ground falls away the two
+ * do not agree, and each call takes part of the speed across that axis: above 30 FPS a kart lost it faster past a crest.
+ * xmm9 (the speed) ends as after this frame's share of that. */
+static const unsigned char nose_speed_code[]={0xc5,0xfb,0x10,0x8d,0xe4,0xfe,0xff,0xff,0xc5,0xe8,0x59,0xc9,
+    0xc5,0xfa,0x58,0xc1,0xc5,0xfa,0x16,0xc9,0xc5,0x7a,0x58,0xc9};
+static void ABI nose_speed(TimestepRegisters *r) {
+    const float frames=timestep_frames();
+    void *kart=(void *)r->r14;
+    if (!(frames>0) || !(frames<1) || !player_on_ground(kart)) return;
+    const float *nose=(const float *)(r->rbp-0x120), *up=(const float *)((unsigned char *)kart+0x1b0);
+    const float v[3]={r->ymm[14][0],r->ymm[15][0],r->ymm[13][0]};
+    const float speed=v[0]*nose[0]+v[1]*nose[1]+v[2]*nose[2], rise=v[0]*up[0]+v[1]*up[1]+v[2]*up[2];
+    const float tilt=nose[0]*up[0]+nose[1]*up[1]+nose[2]*up[2], unit=up[0]*up[0]+up[1]*up[1]+up[2]*up[2];
+    const float across=1-tilt*tilt;
+    if (!(fabsf(unit-1)<.02f) || !(across>.2f) || !isfinite(speed)) return;
+    const float c=sqrtf(across), flat=(speed-rise*tilt)/c;
+    const float share=across<.9999f ? (1-powf(across,frames))/(1-across) : frames;
+    const float out=(flat+share*(c*speed-flat))/c;
+    if (isfinite(out)) r->ymm[0][0]+=out-speed;      /* the displaced code adds the rest of the dot product to xmm0 */
+}
+
+/* 0xe91ed6 sums the velocity into a wall the kart touches; past the limit the wall takes the drift and the boosts.
+ * It is asked each frame the kart touches a wall, so above 30 FPS a kart running along a wall was asked more often
+ * and lost them sooner. Along a wall it counts 30 times a second; a first touch and a hard blow always count.
+ * At 30 FPS a kart flying past a wall's corner barely touches it: in the air the wall leaves them. */
+typedef struct { void *kart; unsigned frame; float share; int counts; } WallAsk;
+static WallAsk wall_asks[8];
+static const unsigned char wall_check_code[]={0xc5,0xf2,0x58,0xc8,0xc5,0xfa,0x16,0xc0,0xc5,0xf2,0x58,0xc0,0xc5,0xfa,0x10,0x48,0x14};
+static void ABI wall_check(TimestepRegisters *r) {
+    void *kart=(void *)r->rbx;
+    const float frames=timestep_frames();
+    if (!(frames>0) || !(frames<1) || !player_driving(kart)) return;
+    float dot=r->ymm[1][0]+r->ymm[0][0]+r->ymm[0][1], before[3];
+    const float limit=real((const void *)r->rax,0x14);
+    if (frame_velocity_at_30(kart,before)) {          /* the velocity a 30 FPS frame would have begun with */
+        const float *normal=(const float *)(r->rbp-0x120);
+        dot=before[0]*normal[0]+before[1]*normal[1]+before[2]*normal[2];
+        if (isfinite(dot)) { r->ymm[1][0]=dot; r->ymm[0][0]=0; r->ymm[0][1]=0; }
+    }
+    int counts=integer(kart,0xe0)!=2;
+    if (counts) {
+        WallAsk *w=NULL;
+        for (unsigned i=0;i<8 && !w;++i) if (wall_asks[i].kart==kart) w=&wall_asks[i];
+        if (!w) { for (unsigned i=0;i<8 && !w;++i) if (!wall_asks[i].kart) w=&wall_asks[i]; }
+        if (!w) w=&wall_asks[0];
+        const unsigned frame=(unsigned)integer(*timestep_clock,0x10);
+        const float since=(float)(frame-w->frame)*frames;   /* in frames at 30 FPS */
+        if (w->kart!=kart || !(since<=1.01f)) { w->kart=kart; w->share=0; w->counts=1; }   /* a first touch */
+        else if (frame!=w->frame) {
+            w->share+=since;
+            w->counts=w->share>=1;
+            if (w->counts) w->share-=1;
+        }
+        w->frame=frame;
+        counts=w->counts || dot<-2*limit;
+    }
+    if (!counts) { r->ymm[1][0]=0; r->ymm[0][0]=0; r->ymm[0][1]=0; }
 }
 
 static int deceleration_timestep_contract(const unsigned char *image,size_t size) {
@@ -3224,7 +3448,7 @@ int runtime_race_options_start(unsigned char *image, size_t size) {
     const unsigned char rotation_step[]={0xc5,0xf8,0x28,0x8d,0xf0,0xfd,0xff,0xff,
         0xc5,0xf0,0x59,0x49,0x20,0xc5,0xc8,0x59,0xc9};
     if (memcmp(image+0x8790eb,rotation_step,sizeof rotation_step)) return 0;
-    enum { CAMERA_BRIDGE = 2912, CONTACT_BRIDGE = 10656, CONTACT_ENTRY = 11168, COLD_SIZE = 11232 };
+    enum { CAMERA_BRIDGE = 2912, CONTACT_BRIDGE = 10656, CONTACT_ENTRY = 11168, NOSE_BRIDGE = 11232, WALL_CHECK_BRIDGE = 11744, COLD_SIZE = 12288 };
     _Static_assert(CONTACT_BRIDGE >= CAMERA_BRIDGE + 2048, "contact bridge overlaps camera bridge");
     _Static_assert(CONTACT_ENTRY >= CONTACT_BRIDGE + 512, "contact bridge exceeds allocation");
     _Static_assert(COLD_SIZE >= CONTACT_ENTRY + 64, "contact entry exceeds allocation");
@@ -3253,6 +3477,19 @@ int runtime_race_options_start(unsigned char *image, size_t size) {
     install_deceleration_timestep(image,cold+6048);
     install_scaled_clock(image,cold+6560);
     install_ground_speed_project(image,cold+7072);
+    if (!memcmp(image+0xe466e1,nose_speed_code,sizeof nose_speed_code) && writable(image+0xe466e1,sizeof nose_speed_code)) {
+        register_timestep_bridge(cold+NOSE_BRIDGE,nose_speed_code,sizeof nose_speed_code,image+0xe466f9,nose_speed);
+        jump(image+0xe466e1,cold+NOSE_BRIDGE);
+        unsigned char *wall=image+0xe91ed6-shift;   /* EU 1.21: 0x10 lower, the same code */
+        if (!memcmp(wall,wall_check_code,sizeof wall_check_code) && writable(wall,sizeof wall_check_code)) {
+            register_timestep_bridge(cold+WALL_CHECK_BRIDGE,wall_check_code,sizeof wall_check_code,wall+0x11,wall_check);
+            jump(wall,cold+WALL_CHECK_BRIDGE);
+            memset(wall+14,0x90,sizeof wall_check_code-14);
+            puts("Native kart: a wall takes the boosts as often as at 30 FPS; touched in the air it keeps them");
+        }
+        memset(image+0xe466e1+14,0x90,sizeof nose_speed_code-14);
+        puts("Native kart: walls and crests take as much speed as at 30 FPS");
+    }
     if (freeflight) install_freeflight_timestep(image,cold+7584);
     puts("Native steering: nonlinear angular acceleration follows the 30 FPS reference");
     /* Gameplay validation found visible shake and stutter; retain the native camera path. */

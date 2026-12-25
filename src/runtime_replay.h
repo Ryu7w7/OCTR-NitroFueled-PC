@@ -6,6 +6,8 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define RR_MAGIC "CTRRPLAY"
 #define RR_VERSION 5
@@ -27,6 +29,23 @@ struct rr_racer {
 };
 _Static_assert(sizeof(struct rr_racer) == 116, "racer layout");
 enum { RR_EMPTY, RR_LOCAL, RR_REMOTE, RR_AI };
+
+/* A track of the port that changed its level's name (Neo City, 19/12/2026): the recordings and ghosts made with the other
+ * name play on the one this launch has (BB_CONTENT_FILES). Same length both. 1: level was changed. */
+static inline int rr_level_now(char *level) {
+    static const char *const NAMES[2] = {"t929_neo_bowser_city", "t929_neo_cortex_city"};
+    const char *files = getenv("BB_CONTENT_FILES");
+    for (int i = 0; files && i < 2; i++) {
+        const char *other = NAMES[!i];
+        char archive[64] = "archives/";
+        const size_t n = strlen(other);
+        if (!strstr(level, NAMES[i]) || strstr(files, NAMES[i]) || !strstr(files, strcat(strcat(archive, other), ".pak=")))
+            continue;
+        for (char *at = level; (at = strstr(at, NAMES[i])); at += n) memcpy(at, other, n);
+        return 1;
+    }
+    return 0;
+}
 
 struct rr_header {
     char magic[8];
@@ -81,6 +100,34 @@ enum { RS_PRESENT = 1, RS_FINISHED = 2, RS_ON_GROUND = 4, RS_BOOSTING = 8, RS_DR
 #define RS_LAUNCH_MASK (3u << RS_LAUNCH_SHIFT)
 /* flags bit 14: the item button with nothing stored (a bubble up: it throws it) */
 #define RS_PRESSED (1u << 14)
+/* flags bit 15: the racer's finished laps as the game timed them, one bit a frame. For each lap a 1, then the 24 bits
+ * (highest first) of the race time at its end, in 1/8192 s: a frame only knows it to 1/60 s. 0 in older files. */
+#define RS_LAP_TIME (1u << 15)
+#define RR_LAP_BITS 24
+/* the reader of those bits; 1 when one more time is complete (*ticks) */
+struct rr_lap_reader { uint32_t value; uint8_t left; };
+static inline int rr_lap_read(struct rr_lap_reader *r, uint16_t flags, uint32_t *ticks) {
+    const uint32_t bit = !!(flags & RS_LAP_TIME);
+    if (!r->left) {
+        if (bit) r->left = RR_LAP_BITS, r->value = 0;
+        return 0;
+    }
+    r->value = r->value << 1 | bit;
+    if (--r->left) return 0;
+    *ticks = r->value;
+    return 1;
+}
+/* the writer: `laps` times are known (ends[]); the bit of this frame */
+struct rr_lap_writer { uint32_t word; uint8_t left, sent; };
+static inline uint16_t rr_lap_write(struct rr_lap_writer *w, const int32_t *ends, int laps) {
+    if (!w->left && w->sent < laps && w->sent < 16) {
+        const int32_t end = ends[w->sent++];
+        w->word = 1u << RR_LAP_BITS | (end > 0 && end < 1 << RR_LAP_BITS ? (uint32_t)end : 0);
+        w->left = RR_LAP_BITS + 1;
+    }
+    if (!w->left) return 0;
+    return w->word >> --w->left & 1 ? RS_LAP_TIME : 0;
+}
 
 struct rr_frame {
     float time;
@@ -100,6 +147,8 @@ size_t runtime_replay_live_pack(uint32_t race_id, uint32_t from, uint32_t to, ui
 /* The live viewer (runtime_replay_play.c): plays a friend's race while it is sent (runtime_spectate.c). */
 int runtime_replay_play_live(const struct rr_header *header, const uint8_t *packed, size_t size, uint32_t frames);
 int runtime_replay_live_append(const struct rr_header *header, const uint8_t *packed, size_t size, uint32_t frames, int ended);
+/* 1 while the race given to runtime_replay_play_live has not started yet (no appending), -1 when it was refused */
+int runtime_replay_live_swap(void);
 uint32_t runtime_replay_live_count(void);   /* frames the viewer has, 0 when no live replay is on */
 /* 1 when a replay is over on screen: runtime_replay_play_live then plays the next race in its place */
 int runtime_replay_can_chain(void);

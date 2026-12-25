@@ -181,14 +181,26 @@ def render_patches(settings):
 # EOctaneHiddenObjectGameplayModes: eOOGM_None 0, eOOGM_SpookyGhost 1, eOOGM_GoldenWumpa 2 (the
 # game itself swaps golden Wumpa for ghosts on Twilight Tour). BB_THEME (run.py: the season the
 # online server announces) or bbport.ini theme= picks it.
-THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':0}  # christmas: the title screen's (season_art.py)
+# christmas: golden Wumpa (v0.9.9) besides the title screen's (season_art.py)
+THEME_VALUES={'default':0,'halloween':1,'golden':2,'christmas':2}
 THEME_SIGNATURE='49 8b 87 30 01 00 00 4c 89 ef 8b 70 18 e8'
+
+
+def season_event(settings, env=None):
+    """(theme, hidden-object mode: 0 none, 1 Spooky ghosts, 2 golden Wumpa) for this launch."""
+    env=os.environ if env is None else env
+    theme=(env.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
+    value=THEME_VALUES.get(theme,0)
+    # The server may name the event apart from the theme (run.py, /ryunet/theme hidden_objects: 0, 1 or 2).
+    chosen=env.get('BB_HIDDEN_OBJECTS','').strip()
+    if chosen in ('0','1','2'):
+        value=int(chosen)
+    return theme,value
 
 
 def theme_patches(settings):
     """The built-in patch element for the season event (none for the normal season)."""
-    theme=(os.environ.get('BB_THEME') or (settings or {}).get('theme') or 'default').strip().lower()
-    value=THEME_VALUES.get(theme,0)
+    theme,value=season_event(settings)
     if not value:
         return []
     meta=ET.Element('Metadata',Name=f'Season event {theme}',AppVer=APP_VERSION,AppElf='eboot.bin')
@@ -219,6 +231,60 @@ def end_race_patches():
     ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x01d6b610',
                   Value='4b8bbcfe60020000c745cc'+value,Signature=END_RACE_SIGNATURE,SignatureOffset='0x0')
     return [(f'end_race/{seconds:g}',None,meta)]
+
+
+# The Grand Prix's end. 1.21 repeats its last one for ever: the end comes from the first gauge challenge's period (84
+# days, again and again), in 0xfb1ff0 (eboot.elf; kind 7 is the gauge's), which the menus' countdown, "is it on?" and
+# the "is over" screens ask. The RyuNET server has its own dates, so BB_GP_END (run.py: what it announces, unix time)
+# answers for kind 7, past or not; other kinds go on as before. The answer takes the room of the function's stack
+# check, which goes: mov r14,rdi; cmp esi,7; jne +10; mov eax,<end>; jmp <its return>.
+GP_END_SIGNATURES=('4c 8b 2d ?? ?? ?? ?? 49 89 fe 49 8b 45 00 48 89 45 d0 89 f0 89 75 c4 c1 e0 0f 49 8b 7e 38',
+                   '49 8b 45 00 48 3b 45 d0 75 17 4c 89 f0 48 83 c4 18 5b 41 5c 41 5d 41 5e 41 5f 5d c3 45 31 f6 eb df')
+
+
+def gp_end_patches():
+    """The built-in patch element for the Grand Prix's end (none when the server announces no date)."""
+    try:
+        end=int(os.environ.get('BB_GP_END') or 0)
+    except ValueError:
+        return []
+    if not 1_500_000_000<=end<1<<31:
+        return []
+    meta=ET.Element('Metadata',Name=f'Grand Prix end {end}',AppVer=APP_VERSION,AppElf='eboot.bin')
+    lines=ET.SubElement(meta,'PatchList')
+    answer='4989fe83fe07750ab8'+struct.pack('<I',end).hex()+'e9aa000000'
+    for address,value,signature in zip(('0x013b2001','0x013b20b0'),(answer,'0f1f4000'+'0f1f4000'+'6690'),
+                                       GP_END_SIGNATURES):
+        ET.SubElement(lines,'Line',Type='bytes',Address=address,Value=value,Signature=signature,SignatureOffset='0x0')
+    return [(f'gp_end/{end}',None,meta)]
+
+
+# Nitro Fill Up after the Grand Prix, a tab of the Pit Stop: the game offers it when its network config allows it
+# (CNetworkConfig _nitroFillUpEnabled, +0x12) and no Grand Prix is on (0xfe6760). The RyuNET server sends no network
+# config, and without one, or with the game's own (off), the tab never showed. Four places read the flag, each on its
+# own: the menus' scripts (getFillUpEnabled_VSC -> 0xb39950), the tab (CGuiOctanePitstopTabFill's "is it shown?",
+# 0x1105500), the list of tabs, which opens the Pit Stop on it until it was seen (0x9c0630), and the purchase, which
+# otherwise does nothing (0xaa2b20: the event fillup_commit). With the server's date the first three go straight to
+# their Grand Prix check, so during the season the page stays off, and the purchase is always sent.
+FILL_UP_SITES=(    # address in the image, new bytes, signature, where in it
+    ('0x00f39968','eb10','48 85 c0 74 24 48 8b 80 30 01 00 00 80 78 12 00 74 17 e8','0x0'),
+    ('0x01505506','eb24','80 7f 18 00 74 20 48 8b 05 ?? ?? ?? ?? 48 8b 40 40 48 85 c0 74 13 48 8b 80 30 01 00 00 '
+                         '80 78 12 00 75 09 31 c0 c3','0x6'),
+    ('0x00dc07ee','e911010000','48 8b 05 ?? ?? ?? ?? 48 8b 40 40 48 85 c0 0f 84 42 ff ff ff 48 8b 80 30 01 00 00 '
+                               '80 78 12 00 0f 84 31 ff ff ff e9 ec 00 00 00','0x0'),
+    ('0x00ea2b34','eb19','48 8b 05 ?? ?? ?? ?? 41 89 f6 48 89 fb 48 8b 40 40 48 85 c0 74 12 48 8b 80 30 01 00 00 '
+                         '80 78 12 00 75 05 5b 41 5e 5d c3','0xd'))
+
+
+def fill_up_patches():
+    """The built-in patch element for Nitro Fill Up once the season is over (none without the server's date)."""
+    if not gp_end_patches():
+        return []
+    meta=ET.Element('Metadata',Name='Nitro Fill Up without a network config',AppVer=APP_VERSION,AppElf='eboot.bin')
+    lines=ET.SubElement(meta,'PatchList')
+    for address,value,signature,shift in FILL_UP_SITES:
+        ET.SubElement(lines,'Line',Type='bytes',Address=address,Value=value,Signature=signature,SignatureOffset=shift)
+    return [('gp_end/fill_up',None,meta)]
 
 
 def read_settings(path):
@@ -686,7 +752,7 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches(),
+                            +theme_patches(settings)+end_race_patches()+gp_end_patches()+fill_up_patches(),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

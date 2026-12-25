@@ -2,6 +2,7 @@
  * runtime_ryunet_request), which must come before any system header. */
 #include "runtime_net.h"
 #include "runtime_http.h"
+#include "runtime_track_time.h"
 #include "runtime_net_overrides.h"
 #include "runtime_net_bridge.h"
 #include "bb_sha256.h"
@@ -521,6 +522,13 @@ static char items_id[48];
  * (private rooms only), "unknown" not checked (offline, or an older launcher). */
 const char *runtime_online_content(void) {
     static const char *const known[] = {"clean", "characters", "modified"};
+    /* The port's tracks missing from this game (runtime_file.c): online it would break the races on them. */
+    if (!runtime_port_content_ok()) {
+        static int told;
+        if (!__atomic_exchange_n(&told, 1, __ATOMIC_ACQ_REL))
+            puts("Online content: the port's new tracks are not loaded in this game: modified (private rooms only)");
+        return "modified";
+    }
     const char *v = getenv("BB_ONLINE_CONTENT");
     for (unsigned i = 0; v && i < sizeof known / sizeof *known; ++i)
         if (!strcmp(v, known[i])) return known[i];
@@ -596,6 +604,50 @@ static SOCKET ryunet_open(const struct sockaddr_in *sin, int io_ms) {
 static __thread uint64_t ryunet_sent_ms;
 uint64_t runtime_ryunet_last_sent_ms(void) { return ryunet_sent_ms; }
 
+/* Poll workers choose samples. The game thread only reads two integers.
+ * Keep private and matchmaking clocks separate even on the same server. */
+static struct {
+    struct TrackSample best;
+    int64_t offset;
+    uint64_t at;
+    int64_t epoch;
+    uint64_t epoch_sent;
+} track_sources[2];
+static pthread_mutex_t track_sample_lock=PTHREAD_MUTEX_INITIALIZER;
+
+static void note_track_clock(int kind,const char *body) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC,&ts)) return;
+    const uint64_t now=(uint64_t)ts.tv_sec*1000+ts.tv_nsec/1000000;
+    const int i=kind-1;
+    pthread_mutex_lock(&track_sample_lock);
+    const int64_t epoch=track_epoch_ms(body);
+    if (epoch && ryunet_sent_ms && ryunet_sent_ms<=now && now-ryunet_sent_ms<=400 &&
+        ryunet_sent_ms>__atomic_load_n(&track_sources[i].epoch_sent,__ATOMIC_RELAXED)) {
+        __atomic_store_n(&track_sources[i].epoch,epoch,__ATOMIC_RELAXED);
+        __atomic_store_n(&track_sources[i].epoch_sent,ryunet_sent_ms,__ATOMIC_RELEASE);
+    }
+    if (track_sample(&track_sources[i].best,ryunet_sent_ms,now,body)) {
+        __atomic_store_n(&track_sources[i].offset,track_sources[i].best.offset,__ATOMIC_RELAXED);
+        __atomic_store_n(&track_sources[i].at,now,__ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&track_sample_lock);
+}
+
+int64_t runtime_track_offset(int private_room,uint64_t now) {
+    const int i=!!private_room;
+    const uint64_t at=__atomic_load_n(&track_sources[i].at,__ATOMIC_ACQUIRE);
+    if (!at || now<at || now-at>60000) return 0;
+    return __atomic_load_n(&track_sources[i].offset,__ATOMIC_RELAXED);
+}
+
+int64_t runtime_track_epoch(int private_room,uint64_t since) {
+    const int i=!!private_room;
+    const uint64_t sent=__atomic_load_n(&track_sources[i].epoch_sent,__ATOMIC_ACQUIRE);
+    if (!sent || sent<since) return 0;
+    return __atomic_load_n(&track_sources[i].epoch,__ATOMIC_RELAXED);
+}
+
 int runtime_ryunet_request(const char *method, const char *target, char *body, size_t body_size) {
     ryunet_sent_ms = 0;
     if (body_size) body[0] = '\0';
@@ -647,6 +699,10 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
         return 0;
     const char *start = strstr(reply, "\r\n\r\n");
     if (start && body_size) snprintf(body, body_size, "%s", start + 4);
+    if (status==200 && start) {
+        const int kind=track_poll_kind(method,target);
+        if (kind) note_track_clock(kind,start+4);
+    }
     return status;
 }
 
@@ -836,10 +892,12 @@ static int http_exchange(const HttpConnection *c, const HttpRequest *r, const st
                          "Cache-Control: no-cache\r\nX-RyuNET-Clock: %s\r\n", ryunet_clock_token());
     }
     /* The player chose to keep their save's Pit Stop items (BB_ONLINE_INVENTORY=save, from the
-     * launcher's Online tab): the server then leaves the game its save's inventory. */
+     * launcher's Online tab): the server then leaves the game its save's inventory. "save-gp": this game adds
+     * the server's items to its save's (runtime_save_inventory.c), and the server sends the Grand Prix items won. */
     const char *inventory = c->is_plain_http ? getenv("BB_ONLINE_INVENTORY") : NULL;
     if (inventory && strcmp(inventory, "save") == 0 && hlen < (int)sizeof(header_buf) - 48) {
-        hlen += snprintf(header_buf + hlen, sizeof(header_buf) - hlen, "X-RyuNET-Inventory: save\r\n");
+        hlen += snprintf(header_buf + hlen, sizeof(header_buf) - hlen, "X-RyuNET-Inventory: %s\r\n",
+                         runtime_save_inventory_merge() ? "save-gp" : "save");
     }
     /* v0.8: this port's version (BB_OCTR_VERSION) and the server's item-box rules it plays with
      * (BB_ITEM_RULES_ID: the id /ryunet/theme gave them, set by run.py/run.sh only once they

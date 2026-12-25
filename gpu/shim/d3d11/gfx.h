@@ -45,6 +45,8 @@ void GfxTrapFinal(ID3D11Texture2D* back_buffer);
 /// Something else used the device context (the overlay), holding GfxMutex: the renderer's record
 /// of what is bound no longer holds.
 void GfxForgetState();
+/// The game crashed: the shaders the driver had, into the log. Takes no lock and no memory.
+void GfxNoteCrash();
 /// How long a Present took (no lock needed).
 void GfxNotePresent(double ms);
 

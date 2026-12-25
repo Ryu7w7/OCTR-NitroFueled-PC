@@ -32,6 +32,7 @@ USA_TITLE, EU_TITLE = 'CUSA13795', 'CUSA14876'
 CODE_END = 0x233c078       # the end of the 1.21 code (both builds); the mod code area follows it
 MD = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
 MD.detail = True
+PROLOGUE = bytes.fromhex('554889e5')
 
 
 class Image:
@@ -132,10 +133,11 @@ class Porter:
     def data_target(self, va):
         return va  # the data is at the same addresses in both builds (checked by port())
 
-    def relocate(self, value, old_site, new_site):
-        """value (bytes written at old_site in USA) for new_site in EU."""
+    def relocate(self, value, old_site, new_site, code=None):
+        """value (bytes written at old_site in USA) for new_site in EU; code: its instructions, when known
+        (reachable()), else all of it read in order."""
         out = bytearray(value)
-        for insn in MD.disasm(bytes(value), old_site):
+        for insn in MD.disasm(bytes(value), old_site) if code is None else code:
             for kind, offset, size, target in references(insn):
                 if size not in (1, 4):
                     continue
@@ -165,6 +167,64 @@ class Porter:
             raise ValueError(f'data at {va:#x} differs')
 
 
+def reachable(blob, base, roots):
+    """The instructions of the mod code blob (placed at base) that run from roots (addresses in it) and from each
+    function in it (push rbp; mov rbp, rsp: also one only the port or a pointer calls): the code after its strings
+    too, which a read in order loses."""
+    end, seen, todo = base + len(blob), {}, list(roots)
+    at = blob.find(PROLOGUE)
+    while at >= 0:
+        todo.append(base + at)
+        at = blob.find(PROLOGUE, at + 1)
+    while todo:
+        va = todo.pop()
+        while base <= va < end and va not in seen:
+            insn = next(MD.disasm(bytes(blob[va - base:va - base + 16]), va, 1), None)
+            if insn is None:
+                raise ValueError(f'mod code at {va:#x}: not an instruction')
+            seen[va] = insn
+            for kind, _, _, target in references(insn):
+                if base <= target < end and kind == 'branch':
+                    todo.append(target)
+            if insn.mnemonic in ('jmp', 'ret', 'ud2', 'int3'):
+                break
+            va += insn.size
+    return [seen[va] for va in sorted(seen)]
+
+
+def cave_blobs(lines, porter):
+    """{line: its ported bytes} for the fixed-address lines: the ones that follow each other are one piece of code
+    (an instruction can be in two of them), read from where the hooks enter it"""
+    placed = sorted(((int(line.get('Address'), 0) - EBOOT_BASE, encode(line), line)
+                     for line in lines if not line.get('Signature')), key=lambda x: x[0])
+    groups = []
+    for site, value, line in placed:
+        if groups and groups[-1][0] + len(groups[-1][1]) == site:
+            groups[-1][1].extend(value)
+            groups[-1][2].append((site, len(value), line))
+        else:
+            groups.append((site, bytearray(value), [(site, len(value), line)]))
+    entries = set()
+    for line in lines:
+        if line.get('Signature'):
+            site, value = int(line.get('Address'), 0) - EBOOT_BASE, encode(line)
+            entries.update(t for i in MD.disasm(bytes(value), site) for _, _, _, t in references(i))
+            entries.update(int.from_bytes(value[k:k + 8], 'little') - b for k in range(0, len(value) - 7, 8)
+                           for b in (0, EBOOT_BASE))
+    out = {}
+    for _ in groups:      # a piece entered from another one: until no entry is new
+        for base, blob, _parts in groups:
+            roots = [e for e in entries if base <= e < base + len(blob)]
+            entries.update(t for i in reachable(blob, base, roots) for k, _, _, t in references(i) if k == 'branch')
+    for base, blob, parts in groups:
+        roots = [e for e in entries if base <= e < base + len(blob)]
+        code = reachable(blob, base, roots) if roots else None
+        ported = porter.relocate(bytes(blob), base, base, code)
+        for site, size, line in parts:
+            out[line] = ported[site - base:site - base + size]
+    return out
+
+
 def cave_ranges(lines):
     out = []
     for line in lines:
@@ -179,6 +239,7 @@ def port(usa_eboot, eu_eboot, out_dir, files):
     trees = [(Path(f), ET.parse(f)) for f in files]
     all_lines = [line for _, t in trees for line in t.getroot().iter('Line')]
     porter = Porter(usa, eu, cave_ranges(all_lines))
+    fixed = cave_blobs(all_lines, porter)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     report = []
@@ -212,7 +273,7 @@ def port(usa_eboot, eu_eboot, out_dir, files):
                 original = eu.at(eu_site, len(value))
                 if original is not None and any(original) and original != usa.at(usa_site, len(value)):
                     raise ValueError(f'{path.name}: the EU bytes at {usa_site:#x} are not free space')
-            new_value = porter.relocate(value, usa_site, eu_site)
+            new_value = fixed[line] if line in fixed else porter.relocate(value, usa_site, eu_site)
             original = eu.at(eu_site, len(new_value))
             if original is None:
                 original = bytes(len(new_value))  # the mod code area: zeros

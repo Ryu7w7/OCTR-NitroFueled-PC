@@ -23,6 +23,7 @@
 #include <time.h>
 #include <SDL3/SDL.h>
 
+#include "blower.h"
 #define PORTS 25
 #define ERR_NOT_OPENED ((int32_t)0x80260001)
 #define ERR_INVALID_PORT ((int32_t)0x80260003)
@@ -149,6 +150,7 @@ static ABI int32_t audio_open(int32_t user, int32_t type, int32_t index, uint32_
         if (p->stream) SDL_ResumeAudioStreamDevice(p->stream);
         else fprintf(stderr,"Runtime: SDL audio stream failed (%s); port %d uses the timer sink\n",SDL_GetError(),id);
     }
+    if(id==0)puts("Kart audio: primary mixer ready (Outlaw B / Blackout A / J-Raiju / pad / Perfect / blue)");
     p->stats=getenv("BB_AUDIO_STATS")!=NULL;
     const char *dump=getenv("BB_AUDIO_DUMP");
     if (dump) {
@@ -194,6 +196,9 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         unsigned char converted[2048*8*4];
         static const int remap[8]={0,1,2,3,6,7,4,5};
         const float player=player_gain();
+        static float extra[2048*2];
+        int add=(p==ports && p->channels>=2);
+        if(add)blower_render(extra,(unsigned)p->frames);
         float gain[8];
         for (int c=0;c<p->channels;++c) gain[c]=(float)p->volume[c]/VOLUME_0DB*player;
         for (size_t f=0;f<(size_t)p->frames;++f) {
@@ -202,6 +207,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
                 const size_t at=f*(size_t)p->channels+(size_t)c;
                 if (p->is_float) memcpy(&in[c],(const char *)data+at*4,4);
                 else { int16_t v; memcpy(&v,(const char *)data+at*2,2); in[c]=(float)v/32768.0f; }
+                if(add && c<2)in[c]+=extra[2*f+c];
                 in[c]*=gain[c];
             }
             if (p->out_channels==2 && p->channels==8) {

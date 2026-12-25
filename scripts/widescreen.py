@@ -55,7 +55,7 @@ TITLE_ID, APP_VERSION = 'CUSA13795', '01.21'
 # moved (ultrawide_eu.json, port_meta). The HUD shaders are the same.
 EU_TITLE = 'CUSA14876'
 EU = DATA / 'eu'
-FORMAT = 14  # issue #267: a base patch's copy of an asset (Pack Tacho's Options page) gets the runs
+FORMAT = 15  # issue #317: over a grown base (the Christmas title) the records go into its index; #267 before
 MESSAGES = sys.stdout  # run.sh reads the shell lines on stdout: its messages go to stderr
 
 
@@ -161,6 +161,11 @@ def archive_patches(game, out, folder, operations, base, data='nitro-mod.json', 
         groups.setdefault(op['archive'], []).append(op)
     archives = Path(game) / 'archives'
     from mod_file_paths import resolve
+    # An archive this copy of the game does not have (update_hub2.pak) is not loaded: nothing to correct in it.
+    for name in [name for name in groups if not resolve(archives / name).is_file()]:
+        say(f'{name} is not in this game: its {len(groups.pop(name))} backgrounds are left out')
+    if not groups:
+        raise ValueError('no archives to correct')
     stamp = {'format': FORMAT, 'data': sha(folder / data), 'startup_text_factor': text_factor,
              'archives': {name: [str(resolve(archives / name)), resolve(archives / name).stat().st_size, resolve(archives / name).stat().st_mtime_ns]
                           for name in sorted(groups)},
@@ -256,6 +261,8 @@ def graphics_overlay(game, out, env, folder, operations):
     source = env.get('BB_GRAPHICS_TAB_ARCHIVE')
     if not source:
         return {}
+    if Path(source).name.endswith('-tracks.pak'):
+        return {}   # graphics_tab=0: no menus in the port's archive (graphics_tab.py)
     import contextlib
     import io
     import graphics_tab
@@ -348,7 +355,10 @@ def prepare(game, out, config, env, title_id, app_version, base_patches, *, boot
     effective_config = root / 'bbport.ini'
     effective_config.write_text('\n'.join(lines + [f'{k}={v}' for k, v in effective.items()]) + '\n',
                                 encoding='utf-8')
-    extra = dict(flat.get('environment', {}), BB_TEMPORAL='off', BB_HUD_SCALE=hud)
+    # Temporal AA stays off, except DLSS when the player chose it (experimental): it runs at the
+    # 16:9 scene's own size, DLAA when render_res is the display height (vk_ctr_fsr3.cpp).
+    temporal = 'dlss' if settings.get('temporal') == 'dlss' else 'off'
+    extra = dict(flat.get('environment', {}), BB_TEMPORAL=temporal, BB_HUD_SCALE=hud, BB_PICTURE=output)
     try:
         extra.update(graphics_overlay(game, out, env, EU if eu else folder, assets))
     except (OSError, ValueError, KeyError, struct_error) as error:

@@ -12,6 +12,7 @@ one command each, as run.sh runs separate programs.
   finish    the session's result; after a normal exit its saves go back to the mod profile.
 """
 import argparse
+import contextlib
 import os
 import sys
 from pathlib import Path
@@ -24,8 +25,12 @@ def prepare(a):
     env = dict(os.environ)
     before = dict(env)
     log = lambda message: print(message, file=sys.stderr, flush=True)  # noqa: E731
+    import components
     try:
         game, config = mod_packages.prepare(PORT, Path(a.data), env, Path(a.game), Path(a.config), log=log)
+    except components.MissingComponent as error:  # the port's content did not arrive: no launch without it
+        print(components.missing_message(error), file=sys.stderr)
+        return 3
     except (ValueError, RuntimeError, OSError) as error:
         print('Mod launch blocked: ' + str(error) + '\nChoose compatible settings or disable the indicated mod in Mods.',
               file=sys.stderr)
@@ -45,7 +50,9 @@ def overlays(a):
     from mod_overlays import for_launch
     archives = os.environ.get('BB_ARCHIVE_PATCHES', '')
     builtins = {archive_patch.read(p)[1]: Path(p) for p in archives.split('|') if p}
-    composed = for_launch(Path(a.game), Path(a.out) / 'mod-overlays', os.environ['BB_MOD_ARCHIVE_PLAN'], builtins)
+    # run.sh reads this step's output as the list: what the preparation says goes to the other stream
+    with contextlib.redirect_stdout(sys.stderr):
+        composed = for_launch(Path(a.game), Path(a.out) / 'mod-overlays', os.environ['BB_MOD_ARCHIVE_PLAN'], builtins)
     print('|'.join(str(p) for p in composed.values()))
     return 0
 
@@ -53,7 +60,9 @@ def overlays(a):
 def preflight(a):
     import mod_packages
     import aspect_ratio
-    if aspect_ratio.selection(aspect_ratio.read_ini(a.config)) and not a.layout_patches:
+    import tacho_cnk
+    if aspect_ratio.selection(aspect_ratio.read_ini(a.config)) and not a.layout_patches \
+            and not tacho_cnk.only_built_in(os.environ):
         print('Mod launch blocked: the selected mods cannot use this aspect ratio; see the preparation message above.',
               file=sys.stderr)
         return 3

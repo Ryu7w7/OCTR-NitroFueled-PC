@@ -61,15 +61,14 @@ def stamp_of(game, base_patches):
     """What the overlays are made from: these scripts, the game's archives (name, size, time) and
     the overlays they build on (their bytes: the earlier steps write them again each launch)."""
     h = hashlib.sha256()
-    game = Path(game).resolve()
-    h.update(str(game).encode() + b'\0')
+    game = Path(game).resolve()   # not in the key: a mod launch's view has a new folder each time
     here = Path(__file__).resolve().parent
     for name in SOURCES:
         h.update(name.encode() + b'\0' + (here / name).read_bytes())
     for pak in sorted((game / 'archives').glob('*.pak')):
         source = resolve(pak)
         st = source.stat()
-        h.update(f'{pak.name.lower()}:{source}:{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}\n'.encode())
+        h.update(f'{pak.name.lower()}:{source.name}:{st.st_size}:{st.st_mtime_ns}\n'.encode())   # as file_stamp
     for path in base_patches:
         h.update(str(Path(path).resolve()).encode() + b'\0' + Path(path).read_bytes())
     return h.hexdigest()
@@ -169,8 +168,14 @@ def build(game, output, base_patches):
         finally:
             archive.data.close()
             archive._file.close()
-    if len(tracks) != 40:
-        raise ValueError(f'Speed test resources incomplete: {len(tracks)}/40 tracks, '
+    # The game's 40 race tracks; the port's new tracks (scripts/track_content.py) come on top of them.
+    try:
+        import track_content
+        added = {track_content.zone(m) for _folder, m in track_content.packages()}
+    except (ImportError, OSError, ValueError):
+        added = set()
+    if len(tracks - added) != 40:
+        raise ValueError(f'Speed test resources incomplete: {len(tracks - added)}/40 tracks, '
                          f'{sorted(entries)}')
     normal_view, speed_view = current.copy(), current.copy()
     nsane_view_files = []

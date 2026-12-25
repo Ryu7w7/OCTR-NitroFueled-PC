@@ -240,8 +240,21 @@ def export(game, out):
         blob = iga.read_entry(f, *entry[1:])
         entries = [(track + "__" + tier, filename) for index, tier in enumerate(("tropy", "oxide", "velo", "developer"))
                    for track, filename in tt_entries(blob, index)]
-    decoded = {filename: decode((game / 'ghosts' / filename).read_bytes())
-               for _, filename in entries}
+    decoded, missing = {}, {}
+    for _, filename in entries:
+        if filename in decoded or filename in missing:
+            continue
+        try:
+            decoded[filename] = decode((game / 'ghosts' / filename).read_bytes())
+        except (OSError, ValueError, struct.error) as error:
+            missing[filename] = error
+    # A copy of the game without one ghost file (t134_dingo_canyon's developer ghost) used to lose the
+    # references of every track: only that one keeps the AI's native route guidance.
+    entries = [entry for entry in entries if entry[1] in decoded]
+    for filename, error in missing.items():
+        print(f'Time Trial references: {filename} left out ({type(error).__name__})')
+    if not entries:
+        raise ValueError('no readable Time Trial ghost in this game')
     out.mkdir(parents=True, exist_ok=True)
     binary = out / 'reference.bin'
     temporary = binary.with_suffix('.tmp')
@@ -276,12 +289,12 @@ def source_stamp(game):
     """What the references are made from: this script and the game's archives (path, size, time),
     so a launch with the same game reuses them (the export takes seconds and writes ~50 MB)."""
     import hashlib
+    from mod_file_paths import file_stamp
     archives = sorted((Path(game) / 'archives').glob('*.pak'))
     scripts = Path(__file__).resolve().parent
     code = b''.join((scripts/name).read_bytes() for name in ('tt_reference.py','gcn_shaders.py','igz_file.py'))
     return {'script': hashlib.sha256(code).hexdigest(),
-            'game': str(Path(game).resolve()),
-            'archives': [[str(p.resolve()), p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns] for p in archives],
+            'archives': [file_stamp(p) for p in archives],   # mod_file_paths.file_stamp: not the view's path
             'ghosts': [[p.name, p.stat().st_size, p.stat().st_mtime_ns, p.stat().st_ctime_ns]
                        for p in sorted((Path(game)/'ghosts').glob('*')) if p.is_file()]}
 

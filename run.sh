@@ -19,6 +19,9 @@ data=${BB_DATA_DIR:-.}
 out=$data/out
 mkdir -p "$out"
 export BB_CONFIG=${BB_CONFIG:-$data/bbport.ini}
+# The port's new tracks (scripts/track_content.py): a content/ folder in the data directory (the
+# AppImage's own files are read-only: ~/.local/share/sacredfire/content), else the one beside scripts/.
+if [[ -z ${BB_CONTENT_DIR:-} ]] && mkdir -p "$data/content"; then export BB_CONTENT_DIR=$(cd "$data/content" && pwd); fi
 export BB_WINDOW_ICON=${BB_WINDOW_ICON:-$PWD/launcher/io.github.sacredfire.Launcher.png}
 # the game's title font for the room's members by team (run.py does the same)
 export BB_TEAM_FONT=${BB_TEAM_FONT:-$PWD/art/ctr-title.ttf}
@@ -110,6 +113,10 @@ fi
 v=${version#v}; export BB_OCTR_VERSION=${v%%-*}
 # This PC's anonymous fingerprint (a ban covers the PC, not only the nickname), as run.py.
 BB_MACHINE_ID=$("$PYTHON" scripts/machine_id.py 2>/dev/null || true); export BB_MACHINE_ID
+# The port's new tracks come from the server, not in the download (scripts/track_content.py, as in
+# run.py): what is missing or changed, before anything reads the content folder.
+# They are part of the game: without all of them, whole, it does not start (track_content.py says why).
+startup_python scripts/track_content.py --sync --settings "$BB_CONFIG" || exit 1
 # Mod packages (the launcher's Mods page: .pak, .zip and folders in the data folder's mods/,
 # switched in patches.json), as run.py: scripts/mod_packages.py prepares a separate mod session
 # (its own bbport.ini, saves and patches, the mods' files redirected by the engine, never a game
@@ -136,29 +143,84 @@ if [[ -z ${BB_MOD_SESSION:-} ]]; then
     if [[ -n ${BB_MOD_SESSION:-} ]]; then mod_session_owner=1; fi
 fi
 original_game=$game
-# The Options menu's Graphics tab and the main menu's Quit Game (scripts/graphics_tab.py, as in
-# run.py): an extra archive the runtime serves as archives/update3.pak. USA/EU 1.21.
-unset BB_GRAPHICS_TAB_ARCHIVE
+# A drive without links (exFAT/FAT32, a Steam Deck's SD card): mods.py writes the file map's settings to
+# $map_env instead of making a view, as run.py does (scripts/mods.py file_map_view).
+map_env="$out/mods-map.env"
+rm -f "$map_env"
+game=$(startup_python scripts/mods.py "$game" --out "$out" \
+    --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \
+    --enabled "${BB_MODS_ENABLED:-1}" --env-out "$map_env")
+if [[ -f $map_env ]]; then
+    while IFS= read -r setting; do
+        [[ $setting == BB_MOD_FILE_MAP=* || $setting == BB_MOD_FILE_DIRS=* || $setting == BB_MOD_SOURCE_GAME=* ]] &&
+            export "$setting"
+    done < "$map_env"
+    rm -f "$map_env"
+fi
+# The Options menu's Graphics tab, the main menu's Quit Game and the new tracks' lists
+# (scripts/graphics_tab.py, as in run.py): an extra archive the runtime serves as
+# archives/update3.pak, or after a mod's own update archives (BB_GRAPHICS_TAB_SLOT: update4.pak...),
+# made from the mods' view so a track mod keeps its tracks and gets the port's. USA/EU 1.21.
+unset BB_GRAPHICS_TAB_ARCHIVE BB_GRAPHICS_TAB_SLOT
 if [[ ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01.21 ]]; then
     while IFS= read -r line; do
-        case $line in
-            archives/update3.pak=*) export BB_GRAPHICS_TAB_ARCHIVE=${line#archives/update3.pak=} ;;
-            ?*) echo "$line" ;;
-        esac
+        if [[ $line =~ ^archives/(update[0-9]+\.pak)=(.+)$ ]]; then
+            export BB_GRAPHICS_TAB_SLOT=${BASH_REMATCH[1]} BB_GRAPHICS_TAB_ARCHIVE=${BASH_REMATCH[2]}
+        elif [[ -n $line ]]; then
+            echo "$line"
+            if [[ $line =~ \(([^ ]+\.pak)\ is\ incomplete ]]; then incomplete_pak=${BASH_REMATCH[1]}; fi
+        fi
     done < <(startup_python scripts/graphics_tab.py "$game" --out "$out" --settings "$BB_CONFIG" ||
              echo "Graphics tab: off (scripts/graphics_tab.py stopped)")
 fi
-game=$(startup_python scripts/mods.py "$game" --out "$out" \
-    --mods-dir "${BB_MODS_DIR:-$data/mods}" --config "${BB_MODS_CONFIG:-$data/mods.json}" \
-    --enabled "${BB_MODS_ENABLED:-1}")
+# The port's tracks are in that archive: without it the game would start without them (as run.py, 26/11).
+if [[ -z ${BB_GRAPHICS_TAB_ARCHIVE:-} ]] && compgen -G "${BB_CONTENT_DIR:-content}/tracks/*/track.json" > /dev/null; then
+    if [[ -n ${incomplete_pak:-} ]]; then
+        echo "The game's file $incomplete_pak is incomplete: copy or extract the game again." >&2
+        echo "El archivo $incomplete_pak del juego está incompleto: vuelve a copiar o extraer el juego." >&2
+        exit 1
+    fi
+    echo "The game could not add its tracks (graphics_tab.py). It does not start without them." >&2
+    echo "El juego no pudo añadir sus pistas (graphics_tab.py). No arranca sin ellas." >&2
+    exit 1
+fi
+# As run.py: the tracks' own files served before any mod's of the same name (runtime_file.c; 26/11, a character
+# mod's update3.pak hid Neo Bowser City), and the tracks drawn in Ranked rooms only (runtime_online_mode.c
+# vote_pick_map; BB_TRACKS_ONLINE=1 everywhere).
+unset BB_CONTENT_FILES BB_CONTENT_REQUIRED
+while IFS= read -r line; do
+    case $line in
+        BB_*=*) export "$line" ;;
+    esac
+done < <(startup_python -c '
+import os, sys
+sys.path.insert(0, "scripts")
+import track_content
+files = [(r.as_posix(), str(s)) for r, s in track_content.level_archives()]
+files = [f"{r}={s}" for r, s in files if "|" not in r + s]
+if files:
+    print("BB_CONTENT_FILES=" + "|".join(files))
+    print("BB_CONTENT_REQUIRED=1")
+try:
+    # every room since v0.9.9, as run.py; BB_TRACKS_ONLINE=0 brings back Ranked only
+    ranked = [] if os.environ.get("BB_TRACKS_ONLINE", "1") != "0" else \
+        sorted({track_content.zone(m) for _folder, m in track_content.packages()})
+except (OSError, ValueError, KeyError):
+    ranked = []
+print("BB_RANKED_ONLY_TRACKS=" + ",".join(ranked))
+' || true)
 # A private merged view lasts for this launch, including restarts. Cleanup only our own view.
 if [[ $game != "$(realpath "$original_game")" ]]; then
     mod_game=$game
-    trap 'startup_python -c '\''import shutil,sys; shutil.rmtree(sys.argv[1])'\'' "$mod_game"' EXIT
+    # its links only, never the game's files (scripts/mods.py remove_view)
+    trap 'startup_python -c '\''import sys; sys.path.insert(0, "scripts"); import mods; mods.remove_view(sys.argv[1])'\'' "$mod_game"' EXIT
 fi
 boot=$(startup_python scripts/boot_cache.py "$game" --out "$out") || exit 1
 # SacredFire: symbol names for this eboot's host-side imports (shadPS4's aerolib list, fetched once).
-startup_python tools/gen_import_names.py --out "$out" --boot-dir "$boot"
+# The package ships the list, as on Windows: no download at the first start.
+aerolib=()
+if [[ -f tools/aerolib.inl ]]; then aerolib=(--aerolib tools/aerolib.inl); fi
+startup_python tools/gen_import_names.py --out "$out" --boot-dir "$boot" "${aerolib[@]}"
 # Optional DLC from the writable data directory (also used by the launcher).
 startup_python scripts/content_profile.py "$game" --out "$out" --sku "${BB_CONTENT_SKU:-full}" \
     --dlc-dir "${BB_DLC_DIR:-$data/dlc}"
@@ -186,8 +248,10 @@ while IFS= read -r patch; do
     if [[ -n $patch ]]; then base_patches+=(--base "$patch"); fi
 done < <(startup_python scripts/button_prompts.py "$game" --out "$out" --settings "$BB_CONFIG" "${base_patches[@]}")
 # ...and the voice chat's loudspeaker character in them: the nickname over a talking racer shows it.
-unset BB_VOICE_GLYPH
+unset BB_VOICE_GLYPH BB_CLAN_BRACKETS
 if grep -q '"speaker": true' "$out/button_prompts/stamp.json" 2>/dev/null; then export BB_VOICE_GLYPH=1; fi
+# ...and "[" "]" for the clans' tags (with_brackets): "[MC] Ryu7w7", else "(MC) Ryu7w7".
+if grep -q '"brackets": true' "$out/button_prompts/stamp.json" 2>/dev/null; then export BB_CLAN_BRACKETS=1; fi
 # Then, as run.py (scripts/startup_extras.py): the seasonal title screen, the nickname bottom left
 # of the menus online, the CTR TV logo and Pack Tacho's files (its executable patches need them:
 # without them a race crashed while loading), each keeping the patches before it.
@@ -289,6 +353,28 @@ if [[ ${BB_ONLINE:-0} == 1 || ${BB_SPEED_SOLO_TEST:-0} == 1 ]]; then
             esac
         done <<< "$speed_result"
     fi
+fi
+# The Sound page's menu music for a game started offline (scripts/tacho_cnk.py offline_map), as run.py: online,
+# online_mode.py serves it.
+if [[ ${BB_ONLINE:-0} != 1 && ( $title_id == CUSA13795 || $title_id == CUSA14876 ) && $app_version == 01.21 ]]; then
+    while IFS= read -r line; do
+        case $line in
+            BB_MOD_*=*) export "$line" ;;
+            ?*) echo "$line" ;;
+        esac
+    done < <(startup_python -c '
+import os, sys
+sys.path.insert(0, "scripts")
+import mod_file_paths, tacho_cnk
+env = dict(os.environ)
+try:
+    mod_file_paths.configure(env)
+    tacho_cnk.offline_map(sys.argv[1], sys.argv[2], env)
+    for key in ("BB_MOD_FILE_MAP", "BB_MOD_SOURCE_GAME"):
+        print(key + "=" + env[key])
+except (OSError, ValueError, KeyError) as error:
+    print("Menu music: only the game own one (" + str(error) + ")")
+' "$game" "$out")
 fi
 # The game runs at its own 30 FPS against a 60 Hz vblank unless the 60 FPS patch is on. Patches
 # come from patches/CrashTeamRacing.xml (community patches by illusion and TroyWarez, from
@@ -446,11 +532,6 @@ if [[ ${MANGOHUD:-0} == 1 ]]; then
         echo "MangoHud: Steam's performance overlay is on; the in-game MangoHud stays off"
         unset MANGOHUD
         export DISABLE_MANGOHUD=1
-    elif grep -qs '"VK_LAYER_MANGOHUD' /usr/share/vulkan/implicit_layer.d/*.json \
-            /etc/vulkan/implicit_layer.d/*.json \
-            "${XDG_DATA_HOME:-$HOME/.local/share}"/vulkan/implicit_layer.d/*.json; then
-        # The system's own MangoHud (and its config) is used; the bundled one is skipped.
-        export VK_LOADER_LAYERS_DISABLE=${VK_LOADER_LAYERS_DISABLE:+$VK_LOADER_LAYERS_DISABLE,}VK_LAYER_MANGOHUD_overlay_64_x86_64
     fi
 fi
 # Write tracking with userfaultfd write-protection instead of mprotect (no address-space write lock:
@@ -469,6 +550,13 @@ if [[ -z ${BB_VBLANK_HZ:-} ]]; then
     case $fps in uncap) export BB_VBLANK_HZ=480 ;; 90) export BB_VBLANK_HZ=90 ;; *) export BB_VBLANK_HZ=60 ;; esac
 fi
 echo "SacredFire ${version:-unknown version}"
+# NVIDIA DLSS's runtime (59 MB) is not in the package since 27/11, as on Windows (scripts/components.py): the
+# first launch with DLSS chosen downloads it into the data folder and the DLSS bridge loads it from there.
+if [[ -f $BB_CONFIG ]] && [[ $(sed -n 's/^temporal=//p' "$BB_CONFIG" | tail -n 1) == dlss ]]; then
+    if startup_python scripts/components.py ensure dlss --root "$data"; then
+        export BB_DLSS_RUNTIME_DIR=$(cd "$data/bin" && pwd)
+    fi
+fi
 # The graphics engine (bbport.ini renderer), as run.py: the native Vulkan renderer is experimental;
 # its shaders are built from this game the first time (scripts/native_shaders.py, a few minutes;
 # "@progress" lines for the launcher's window). Anything that stops it leaves shadPS4's Vulkan.
@@ -486,31 +574,99 @@ fi
 # cache clearing above would miss (seen on the first launch from a fresh data directory).
 export BB_GPU_USER_DIR=${BB_USER_DIR:-$data/user}
 mkdir -p "$BB_GPU_USER_DIR"
-probe_args=("$boot/boot-linked.bin" --import-names "$out/import_names.txt" --content-profile "$out/content.bin" "${patch_args[@]}" --app0 "$game" --user "${BB_USER_DIR:-$data/user}" --timeout "${BB_TIMEOUT:-0}" "$@")
-if [[ -n ${mod_game:-} || $mod_session_owner == 1 ]]; then
-    "$probe" "${probe_args[@]}" &
-    mod_pid=$!
-    trap 'kill -TERM "$mod_pid" 2>/dev/null || true' TERM INT
-    mod_status=0
-    wait "$mod_pid" || mod_status=$?
-    # An interrupted wait must finish the child before removing its mounted view.
-    if kill -0 "$mod_pid" 2>/dev/null; then wait "$mod_pid" || mod_status=$?; fi
-    if [[ $mod_session_owner == 1 ]]; then
-        startup_python scripts/mod_launch.py finish --session "$BB_MOD_SESSION" --state "$BB_MOD_STATE" --code "$mod_status" ||
-            echo "Mods: the session's saves could not be copied back; they are kept in $BB_MOD_SESSION" >&2
+# Instruction sets this CPU lacks (MOVBE, BMI1, LZCNT): the ISA rewrite covers them (run.py).
+# BB_ISA_REWRITE=1 forces the table, 0 disables it; otherwise the CPU decides. A failed
+# rewrite prints its reason and the game starts without the table.
+isa_args=()
+if [[ ${BB_ISA_REWRITE:-} != 0 ]]; then
+    features=$("$probe" --cpu-features 2>/dev/null || true)
+    if [[ ${BB_ISA_REWRITE:-} == 1 || $features == *"missing"* ]]; then
+        isa_out=$boot/isa
+        if startup_python scripts/isa_rewrite.py "$boot/boot-linked.bin" --out "$isa_out"; then
+            isa_args=(--isa-rewrite "$isa_out/isa-rewrite.bin")
+        fi
     fi
-    exit "$mod_status"
 fi
-# The game's output reaches the launcher through scripts/perf_report.py (each line passed on as it
-# comes), which keeps the anonymous performance report's data; the report is made when the game
+probe_args=("$boot/boot-linked.bin" --import-names "$out/import_names.txt" --content-profile "$out/content.bin" "${patch_args[@]}" --app0 "$game" --user "${BB_USER_DIR:-$data/user}" --timeout "${BB_TIMEOUT:-0}" "${isa_args[@]}" "$@")
+# The account's trophies on the server, before and after the game, and its save after it (run.py
+# cloud_sync_game). The progress is the player's own folder, also in a mod session.
+progress_dir=${BB_PROGRESS_DIR:-${BB_USER_DIR:-$data/user}}
+cloud_sync() {
+    [[ ${BB_ONLINE:-0} == 1 ]] || return 0
+    startup_python scripts/cloud_launch.py "$1" --config "$BB_CONFIG" --progress "$progress_dir" --title "$title_id" || true
+}
+cloud_sync before
+
+# The game. Its output reaches the launcher through scripts/perf_report.py (each line passed on as
+# it comes), which keeps the anonymous performance report's data; the report is made when the game
 # ends (and sent only with bbport.ini perf_reports=1, asked once by the launcher). BB_PERF_LOG=0:
-# the game is started as before.
-if [[ ${BB_PERF_LOG:-1} == 0 ]]; then exec "$probe" "${probe_args[@]}"; fi
-perf_state=$(mktemp "$out/perf-state.XXXXXX")
-set +e
-"$probe" "${probe_args[@]}" 2>&1 | "$PYTHON" -u scripts/perf_report.py --tee "$perf_state"
-status=${PIPESTATUS[0]}
-set -e
-"$PYTHON" scripts/perf_report.py --finish "$perf_state" --code "$status" --config "$BB_CONFIG" \
-    --data "$data" --octr "${version:-}" --edition "$title_id" || true
-exit "$status"
+# no report. The game stays this script's child, so stopping the launch stops it first and then
+# removes its view and finishes its mod session.
+game_pid= game_status=0 stopped=0
+trap 'stopped=1; if [[ -n $game_pid ]]; then kill -TERM "$game_pid" 2>/dev/null || true; fi' TERM INT
+run_game() {
+    local perf_state= lines= tee_pid= i
+    game_status=0
+    if [[ ${BB_PERF_LOG:-1} != 0 ]]; then
+        perf_state=$(mktemp "$out/perf-state.XXXXXX")
+        lines=$perf_state.pipe
+        mkfifo "$lines" 2>/dev/null || lines=   # a drive without pipes (exFAT): the game without the report
+    fi
+    if [[ -n $lines ]]; then
+        "$PYTHON" -u scripts/perf_report.py --tee "$perf_state" < "$lines" &
+        tee_pid=$!
+        "$probe" "${probe_args[@]}" > "$lines" 2>&1 &
+    else
+        "$probe" "${probe_args[@]}" &
+    fi
+    game_pid=$!
+    wait "$game_pid" || game_status=$?
+    # An interrupted wait must finish the child before removing its mounted view.
+    while kill -0 "$game_pid" 2>/dev/null; do game_status=0; wait "$game_pid" || game_status=$?; done
+    game_pid=
+    if [[ -n $tee_pid ]]; then
+        for (( i = 0; i < 50; ++i )); do   # the last lines (as run.py: at most 5 s)
+            kill -0 "$tee_pid" 2>/dev/null || break
+            sleep 0.1
+        done
+        kill "$tee_pid" 2>/dev/null || true
+        wait "$tee_pid" 2>/dev/null || true
+        "$PYTHON" scripts/perf_report.py --finish "$perf_state" --code "$game_status" --config "$BB_CONFIG" \
+            --data "$data" --octr "${version:-}" --edition "$title_id" || true
+    fi
+    if [[ -n $perf_state ]]; then rm -f "$perf_state" "$perf_state.pipe"; fi
+}
+# Started again when it stopped on a fault while starting (races: the next start goes on) or when the
+# PS4 address range was taken (runtime_memory.c, 25), as run.py: the same limits.
+start_tries=0 range_tries=0
+while true; do
+    started=$SECONDS
+    run_game
+    if [[ $stopped == 1 ]]; then break; fi
+    if [[ $game_status == 25 ]] && (( range_tries < 8 )); then
+        range_tries=$(( range_tries + 1 ))
+        echo "--- SacredFire launch (the memory the game needs was taken: try $(( range_tries + 1 )) of 9)"
+        continue
+    fi
+    # 139 and 134: SIGSEGV and SIGABRT (probe.c's fault lines say where)
+    if [[ $game_status == 139 || $game_status == 134 ]] && (( SECONDS - started < 45 && start_tries < 2 )); then
+        start_tries=$(( start_tries + 1 ))
+        echo "--- SacredFire launch (the game stopped while starting: try $(( start_tries + 1 )) of 3)"
+        continue
+    fi
+    break
+done
+if [[ $game_status != 75 ]]; then   # 75: the in-game "Apply and restart" (scripts/launch_lock.py starts it again)
+    echo "--- the game ended with code $game_status"
+    if [[ $game_status == 24 ]]; then
+        echo '--- This GPU or its driver lacks what the game needs from Vulkan (version 1.3 and sparse buffers; the' \
+             'STOP line above says which). Update the graphics driver; if it is already the latest, the GPU is too' \
+             'old for this system.'
+    fi
+fi
+if [[ $mod_session_owner == 1 ]]; then
+    startup_python scripts/mod_launch.py finish --session "$BB_MOD_SESSION" --state "$BB_MOD_STATE" --code "$game_status" ||
+        echo "Mods: the session's saves could not be copied back; they are kept in $BB_MOD_SESSION" >&2
+fi
+if [[ $game_status != 75 && $stopped == 0 ]]; then cloud_sync after; fi
+exit "$game_status"

@@ -14,6 +14,9 @@ version and license each bundled DLL comes from. Output: dist/CTR-NitroFueled-PC
 (+ the unpacked folder next to it, and its SHA256). Nothing from the user's own machine goes in:
 no user/ folder, no saves, no logs, no personal bbport.ini (the defaults are
 packaging/windows/portable/bbport.ini).
+
+The folder (1.0.0, scripts/data_folder.py): the launcher and LEEME.txt at the top, the program in app\\; the
+launcher makes data\\ beside it for the player's files, which an update never touches.
 """
 import argparse
 import hashlib
@@ -49,6 +52,10 @@ ICED_X86_URL = ('https://files.pythonhosted.org/packages/04/9e/'
                 'ab21c70472b605bbcaca5a181cfda56b0750b061f4a946192888142ec37c/'
                 f'iced_x86-{ICED_X86_VERSION}-cp38-abi3-win_amd64.whl')
 ICED_X86_SHA256 = '04e04a8cc49ca7d89448fb78e3bab4ae364cf1fc888c996540a791c9999077c1'
+# 0.9.9's launcher installs an update only when the package has bin\VERSION and bin\sacredfire.exe at its top
+# (launcher/windows/update.inc): small stand-ins of those, which the new launcher removes at its first start
+# (scripts/data_folder.py drop_compat, by this mark).
+COMPAT_MARK = 'compat.txt'
 # Windows' own DLLs: never bundled.
 SYSTEM_DLLS = {'kernel32', 'user32', 'gdi32', 'advapi32', 'shell32', 'ole32', 'oleaut32', 'ws2_32',
                'msvcrt', 'ntdll', 'bcrypt', 'bcryptprimitives', 'crypt32', 'secur32', 'winmm',
@@ -96,7 +103,7 @@ DLSS_THIRD_PARTY = [
     '  source:  dlss_bridge\\ in this repository; from https://github.com/IFreemz/shadPS4-Bloodborne-DLSS-FSR',
     '  It links NVIDIA\'s DLSS SDK (NGX). sacredfire.exe contains no NVIDIA code: it loads the',
     '  bridge at run time when it is present.', '',
-    'nvngx_dlss.dll, in bin\\ (NVIDIA DLSS)',
+    'nvngx_dlss.dll (NVIDIA DLSS): downloaded into bin\\ the first time DLSS is used (scripts\\components.py)',
     '  license: NVIDIA RTX SDKs license (licenses\\NVIDIA-DLSS-SDK-LICENSE.txt), redistributed',
     '           unchanged as part of this application under its terms',
     '  home:    https://github.com/NVIDIA/DLSS',
@@ -126,8 +133,8 @@ def third_party(dlls, python=None, dlss=False):
                   f'  home:    {field("URL")}',
                   f'  source:  https://packages.msys2.org/packages/{package}',
                   f'  files:   {", ".join(packages[package]["dlls"])}', '']
-    lines += ['DirectX Shader Compiler (dxc.exe, dxcompiler.dll), in bin\\dxc\\ (the native Vulkan',
-              '  renderer compiles its shaders with it on your PC)',
+    lines += ['DirectX Shader Compiler (dxc.exe, dxcompiler.dll): downloaded into bin\\dxc\\ the first time the',
+              '  native Vulkan renderer compiles its shaders on your PC (scripts\\components.py)',
               '  license: University of Illinois/NCSA (LLVM) and MIT (bin\\dxc\\LICENSE-LLVM.txt,',
               '           bin\\dxc\\LICENCE-MIT.txt)',
               '  home:    https://github.com/microsoft/DirectXShaderCompiler', '',
@@ -226,6 +233,9 @@ def main():
     p.add_argument('--version', default='')
     p.add_argument('--dist', type=Path, default=ROOT / 'dist')
     p.add_argument('--dlss-sdk', type=Path, help='NVIDIA DLSS SDK folder: bundle DLSS')
+    # Since 27/11 NVIDIA DLSS's runtime and DXC are downloaded on first use (scripts/components.py, 83 MB fewer in
+    # every package); this puts them in the package as before (an offline copy).
+    p.add_argument('--bundle-components', action='store_true', help='also bundle nvngx_dlss.dll and DXC')
     # DXC (github.com/microsoft/DirectXShaderCompiler releases, dxc_*.zip unpacked): the native
     # renderer's shaders are compiled with it on the player's PC (scripts/native_shaders.py)
     p.add_argument('--dxc-dir', type=Path, default=ROOT.parent / 'OCTR-vulkan-lab-tools' / 'dxc',
@@ -243,11 +253,12 @@ def main():
     for f in (exe, caps, launcher):
         if not f.is_file():
             sys.exit(f'{f} not found: build with build.sh first')
-    folder = a.dist / NAME
-    shutil.rmtree(folder, ignore_errors=True)
-    if folder.exists():
-        sys.exit(f'{folder} could not be removed (is it open?)')
-    for sub in ('bin', 'scripts', 'tools', 'patches', 'out', 'mods'):
+    top = a.dist / NAME
+    folder = top / 'app'   # the program; the launcher makes data\ beside it
+    shutil.rmtree(top, ignore_errors=True)
+    if top.exists():
+        sys.exit(f'{top} could not be removed (is it open?)')
+    for sub in ('bin', 'scripts', 'tools', 'patches', 'out'):
         (folder / sub).mkdir(parents=True)
     # The programs go without their debug information (v0.8.5): sacredfire.exe is 15 MB of code and
     # ~145 MB of DWARF, which no player uses. Crash reports name places as sacredfire.exe+offset,
@@ -273,11 +284,13 @@ def main():
                (ROOT / 'third_party' / 'ctrnf-replay-mode' / 'LICENSE').read_text(encoding='utf-8'))
     if dlss_files:
         for path in dlss_files:
+            if path.name == 'nvngx_dlss.dll' and not a.bundle_components:
+                continue   # scripts/components.py brings it
             shutil.copy2(path, folder / 'bin')
         shutil.copy2(a.dlss_sdk / 'LICENSE.txt', folder / 'licenses' / 'NVIDIA-DLSS-SDK-LICENSE.txt')
         write_text(folder / 'licenses' / 'dlss-bridge-LICENSE.txt',
                    (ROOT / 'dlss_bridge' / 'LICENSE.txt').read_text(encoding='utf-8'))
-    shutil.copy2(launcher, folder / PACKAGED_LAUNCHER)
+    shutil.copy2(launcher, top / PACKAGED_LAUNCHER)
     # The EOS bridge (eosbridge/: bash eosbridge/build.sh), for networks that do not reach the
     # server. Its settings (eosbridge/eosbridge.ini, the Epic product's ids, not in git) are built
     # into ryunet-bridge.exe: no settings file ships.
@@ -299,7 +312,8 @@ def main():
         shutil.copy2(script, folder / 'scripts')
     # assets: the art the port puts into the game (scripts/ctr_tv_logo.py); tacho_pack: Pack Tacho's
     # game files (scripts/tacho_pack.py)
-    for data in ('aspect_ratio_data', 'widescreen_data', 'button_prompts', 'assets', 'tacho_pack'):
+    # tacho_card: the online menus' straight buttons (scripts/lobby_card.py)
+    for data in ('aspect_ratio_data', 'widescreen_data', 'button_prompts', 'assets', 'tacho_pack', 'tacho_card', 'tacho_cnk'):
         shutil.copytree(ROOT / 'scripts' / data, folder / 'scripts' / data, dirs_exist_ok=True)
     # lang/: the port's translations, read by scripts/octr_texts.py at start-up (online_mode.py, tacho_pack.py)
     shutil.copytree(ROOT / 'lang', folder / 'lang', dirs_exist_ok=True)
@@ -320,7 +334,7 @@ def main():
     if not (dxc_bin / 'dxc.exe').is_file():
         sys.exit(f'{dxc_bin / "dxc.exe"} not found: give --dxc-dir an unpacked DXC release')
     (folder / 'bin' / 'dxc').mkdir()
-    for f in ('dxc.exe', 'dxcompiler.dll'):
+    for f in ('dxc.exe', 'dxcompiler.dll') if a.bundle_components else ():   # else scripts/components.py
         shutil.copy2(dxc_bin / f, folder / 'bin' / 'dxc')
     for f in ('LICENSE-LLVM.txt', 'LICENCE-MIT.txt'):
         if (a.dxc_dir / f).is_file():
@@ -351,21 +365,30 @@ def main():
     # The launcher sets up the game folder and starts it (v0.8.5: no .bat beside it any more).
     # bbport.default.ini, not bbport.ini: unzipping a new version over an old one keeps the
     # player's settings (run.py and the launcher copy the defaults when bbport.ini is missing).
-    for source, target in (('bbport.default.ini', 'bbport.default.ini'), ('LEEME.txt', 'LEEME.txt')):
-        write_text(folder / target, (PORTABLE / source).read_text(encoding='utf-8'))
+    write_text(folder / 'bbport.default.ini', (PORTABLE / 'bbport.default.ini').read_text(encoding='utf-8'))
+    write_text(top / 'LEEME.txt', (PORTABLE / 'LEEME.txt').read_text(encoding='utf-8'))
+    compat = top / 'bin'
+    compat.mkdir()
+    (compat / 'VERSION').write_text(version + '\n')
+    (compat / 'sacredfire.exe').write_bytes(b'')
+    write_text(compat / COMPAT_MARK, 'Only for updating from 0.9.9: the launcher removes this folder when it starts.\n')
     write_text(folder / 'LICENSE', (ROOT / 'LICENSE').read_text(encoding='utf-8'))
     # RecompLauncher reads it from the top of the package, next to the launcher.
-    shutil.copy2(ROOT / 'recomplauncher.json', folder)
+    shutil.copy2(ROOT / 'recomplauncher.json', top)
     (folder / 'licenses').mkdir(exist_ok=True)
     (folder / 'licenses' / 'THIRD-PARTY.txt').write_bytes(
         third_party(dlls, python, bool(dlss_files)).encode('utf-8'))
 
+    # The program's own files: the next version deletes from app\\ the ones it no longer has (scripts/data_folder.py).
+    listed = sorted(p.relative_to(folder).as_posix() for p in folder.rglob('*') if p.is_file())
+    (folder / 'files.txt').write_text('\n'.join(sorted({*listed, 'files.txt'})) + '\n', encoding='utf-8', newline='\n')
+
     archive = a.dist / f'{NAME}-windows.zip'
     archive.unlink(missing_ok=True)
     with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-        for path in sorted(folder.rglob('*')):
+        for path in sorted(top.rglob('*')):
             if path.is_file():  # forward slashes in the entry names, as the ZIP format asks
-                z.write(path, f'{NAME}/{path.relative_to(folder).as_posix()}')
+                z.write(path, f'{NAME}/{path.relative_to(top).as_posix()}')
     digest = hashlib.sha256(archive.read_bytes()).hexdigest().upper()
     print(f'{archive}  {archive.stat().st_size / 1e6:.1f} MB  {len(dlls)} DLLs  {version}'
           f'{"  with DLSS" if dlss_files else ""}')

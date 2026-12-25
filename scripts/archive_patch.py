@@ -18,9 +18,27 @@ SECTOR = 0x800
 MAX_ARCHIVE_OVERLAYS = 128  # src/runtime_file.c: MAX_ARCHIVE_PATCHES
 
 
+def plain_size(path):
+    """An archive's own size: an encrypted content file (tools/content_crypt.py) without its 48-byte trailer,
+    the size the game sees (src/runtime_file.c) and a patch is made for."""
+    size = Path(path).stat().st_size
+    if size >= 48:
+        with open(path, 'rb') as f:
+            f.seek(size - 48)
+            tail = f.read(48)
+        if tail[:8] == b'OCTRENC1':
+            return struct.unpack_from('<Q', tail, 40)[0]
+    return size
+
+
+def encrypted(path):
+    """Whether a file is one of the port's encrypted content files (its entries' data cannot be read here)."""
+    return plain_size(path) != Path(path).stat().st_size
+
+
 def write(target, archive, guest, ranges):
     archive = resolve(archive)
-    size = Path(archive).stat().st_size
+    size = plain_size(archive)
     path = guest.encode('utf-8')
     out = bytearray(MAGIC + struct.pack('<QI', size, len(path)) + path + struct.pack('<I', len(ranges)))
     for offset, data in sorted(ranges):
@@ -57,6 +75,25 @@ def write_entry_patch(target, archive, guest, index, payload):
     write_entries_patch(target, archive, guest, {index: payload})
 
 
+def grown_index(ranges):
+    """The index a grown patch (write_grown_patch) writes again in place, as (range position, bytearray,
+    entry count), or None for a patch that keeps the archive's own index."""
+    for at, (offset, data) in enumerate(ranges):
+        if offset == 0 and len(data) >= 0x38 and struct.unpack_from('<I', data, 0)[0] == 0x1A414749:
+            return at, bytearray(data), struct.unpack_from('<I', data, 0xC)[0]
+    return None
+
+
+def grown_record_at(grown, archive_hash):
+    """Where the record of the entry with that path hash is in a grown index (its rows are in hash order,
+    with other index numbers than the archive's own)."""
+    _at, index, total = grown
+    hashes = struct.unpack_from(f'<{total}I', index, 0x38)
+    if archive_hash not in hashes:
+        raise ValueError('an entry is missing from the grown index')
+    return 0x38 + 4 * total + 16 * hashes.index(archive_hash)
+
+
 def write_entries_patch(target, archive, guest, entries, base=None, override=()):
     """A patch that replaces entries {index: payload} of an IGA v13 archive, each stored
     uncompressed after the end of the archive (on sector boundaries). base, another patch for the
@@ -64,9 +101,12 @@ def write_entries_patch(target, archive, guest, entries, base=None, override=())
     runtime takes one patch per archive, so two features changing one archive share a file.
     override names entries among them that base may already replace (its own old record and
     payload are dropped): the caller already read base's current bytes for those into its own
-    payload, so this is a deliberate second replacement, not an accidental collision."""
+    payload, so this is a deliberate second replacement, not an accidental collision.
+    A grown base (write_grown_patch: the index written again, other index numbers) gets these
+    entries' records in its own index, each found by its path hash (issue #317: the 21:9 and 32:9
+    layouts over the Christmas title, whose records at the archive's own places broke its index)."""
     archive = resolve(archive)
-    size = Path(archive).stat().st_size
+    size = plain_size(archive)
     ranges, end = [], size
     if base is not None:
         base_size, base_guest, ranges = read(base)
@@ -76,12 +116,32 @@ def write_entries_patch(target, archive, guest, entries, base=None, override=())
     with open(archive, 'rb') as f:
         header = f.read(0x38)
         count, = struct.unpack_from('<I', header, 0xc)
-        records = {}
+        records, hashes = {}, {}
         for index in entries:
             if not 0 <= index < count:
                 raise ValueError('no such entry')
+            f.seek(0x38 + 4 * index)
+            hashes[index], = struct.unpack('<I', f.read(4))
             f.seek(0x38 + 4 * count + 16 * index)
             records[index] = struct.unpack('<4I', f.read(16))
+    grown = grown_index(ranges) if base is not None else None
+    if grown is not None:
+        at, index_bytes, _total = grown
+        for index in sorted(entries):
+            record_at = grown_record_at(grown, hashes[index])
+            current = struct.unpack_from('<4I', index_bytes, record_at)
+            if current[0] != records[index][0] or current[2] != records[index][2]:
+                if index not in override:
+                    raise ValueError(f'entry {index} is already replaced by {base}')
+            payload = entries[index]
+            position = (end + SECTOR - 1) // SECTOR * SECTOR
+            struct.pack_into('<4I', index_bytes, record_at, position & 0xFFFFFFFF,
+                             (current[1] & 0xFFFFFF00) | (position >> 32), len(payload), 0xFFFFFFFF)
+            ranges.append((position, payload))
+            end = position + len(payload)
+        ranges[at] = (0, bytes(index_bytes))
+        write(target, archive, guest, ranges)
+        return
     if override:
         drop = {0x38 + 4 * count + 16 * index for index in override}
         ranges = [(o, d) for o, d in ranges if o not in drop]
@@ -116,7 +176,7 @@ def write_grown_patch(target, archive, guest, entries, added):
     after the end, uncompressed), and the names after the end. Entries keep their data but not
     their index numbers, so it is the only patch for its archive (no base)."""
     archive = resolve(archive)
-    size = Path(archive).stat().st_size
+    size = plain_size(archive)
     with open(archive, 'rb') as f:
         blob = f.read()
     u32 = lambda o: struct.unpack_from('<I', blob, o)[0]
@@ -199,8 +259,20 @@ def replaced_entry(archive, count, index, patch):
     its bytes as the game reads them, or None when patch leaves that entry alone."""
     if patch is None:
         return None
+    ranges = read(patch)[2]
+    grown = grown_index(ranges)
+    if grown is not None:
+        with open(resolve(archive), 'rb') as f:
+            f.seek(0x38 + 4 * index)
+            archive_hash, = struct.unpack('<I', f.read(4))
+            f.seek(0x38 + 4 * count + 16 * index)
+            own = struct.unpack('<4I', f.read(16))
+        low, extra, length, _mode = struct.unpack_from('<4I', grown[1], grown_record_at(grown, archive_hash))
+        if low == own[0] and length == own[2]:
+            return None
+        return view(archive, patch, low | ((extra & 0xFF) << 32), length)
     record_at = 0x38 + 4 * count + 16 * index
-    for offset, data in read(patch)[2]:
+    for offset, data in ranges:
         if offset == record_at and len(data) == 16:
             low, extra, length, _mode = struct.unpack('<4I', data)
             return view(archive, patch, low | ((extra & 0xFF) << 32), length)

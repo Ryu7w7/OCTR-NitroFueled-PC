@@ -44,9 +44,14 @@ def source_stamp(game=None):
     code = hashlib.sha256(b''.join(path.read_bytes() for path in files)).hexdigest()
     sources = []
     if game is not None:
+        # By name, size and modification time, not by path: with any mod (or the port's new tracks) the game is
+        # a view made anew each launch (scripts/mods.py, out/mod-game-*), whose files are hard links on Windows
+        # without the symlink privilege, so their path and creation time changed every launch and the shaders
+        # were built again each time (26/11, players' reports). A hard link or a copy keeps the same name, size
+        # and modification time; a changed eboot.bin or shaders_ps4.pak does not.
         for path in (Path(game)/'eboot.bin', Path(game)/'archives/shaders_ps4.pak'):
             stat = path.stat()
-            sources.append([str(path.resolve()), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+            sources.append([path.name, stat.st_size, stat.st_mtime_ns])
     compiler = find_dxc(port)
     compiler_stamp = None
     if compiler:
@@ -128,12 +133,41 @@ def _percent(line):
     return None
 
 
+def _publish(work, folder, say, attempts=30):
+    """The finished build (work, "<folder>.building") in its place. Windows can hold a just-written folder for a
+    moment (an antivirus scanning the 3000 new files, OneDrive or the search indexer in Documents): the rename
+    then fails with access denied (28/11, a player: "Launch failed: Windows did not let SacredFire write
+    ...native-shaders\\CUSA13795-01.21-g4.building (Acceso denegado)", after a complete build). Tried again for
+    about 15 s, then copied instead of renamed."""
+    for attempt in range(attempts):
+        shutil.rmtree(folder, ignore_errors=True)
+        try:
+            work.rename(folder)
+            return
+        except OSError as error:
+            if getattr(error, 'winerror', None) not in (5, 32, 33) and not isinstance(error, PermissionError):
+                raise
+            if attempt == 0:
+                say('Native Vulkan: waiting for Windows to release the new shader folder (an antivirus or OneDrive?)')
+            time.sleep(0.5)
+    say('Native Vulkan: the new shader folder stays locked; copying it instead')
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.copytree(work, folder)
+    shutil.rmtree(work, ignore_errors=True)
+
+
 def build(port, game, folder, say, python=None, progress=None):
     """Builds the shaders into `folder`; True when they are ready. `say` gets a few progress lines,
     `progress(percent, stage)` every step (stage: extract, export, translate, compile, finish)."""
     progress = progress or (lambda _percent, _stage: None)
     port, folder = Path(port), Path(folder)
     dxc = find_dxc(port)
+    if not dxc:
+        # Not in the package since 27/11 (scripts/components.py): downloaded once, before the first build;
+        # a download that does not arrive whole raises components.MissingComponent (run.py stops the launch).
+        import components
+        components.require('dxc', port, log=say)
+        dxc = find_dxc(port)
     if not dxc:
         say('Native Vulkan: DXC (the shader compiler) is missing from bin/dxc')
         return False
@@ -179,8 +213,7 @@ def build(port, game, folder, say, python=None, progress=None):
             f.unlink()
     (work / 'complete.json').write_text(json.dumps({'generation': GENERATION, 'sources': source_stamp(game), 'shaders': good,
                                                     'seconds': round(time.time() - started)}), encoding='utf-8')
-    shutil.rmtree(folder, ignore_errors=True)
-    work.rename(folder)
+    _publish(work, folder, say)
     ready(folder, game)  # Remove superseded generations only after publishing a complete build.
     say(f'Native Vulkan: {good} shaders ready in {time.time() - started:.0f} s')
     return True

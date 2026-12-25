@@ -38,6 +38,11 @@ class AssetTests(unittest.TestCase):
         with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:z.writestr('update3.pak',pak())
         ident=next(iter(self.scan()['entries']));self.enable(ident)
         view,_=self.prepare();self.assertEqual(self.read_game('archives/update3.pak'),pak())
+    def test_size_limit_names_the_mod(self):
+        self.assertGreaterEqual(library.MAX_FILE,10*1024**3)
+        self.raw()
+        with patch.object(library,'MAX_FILE',100):catalog=self.scan()
+        self.assertFalse(catalog['entries']);self.assertIn('update3.pak: Mod exceeds',catalog['messages'][0])
     def test_wrapped_native_zip(self):
         with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:
             z.writestr('Driver/archives/update3.pak',pak());z.writestr('Driver/README.txt','readme')
@@ -54,18 +59,70 @@ class AssetTests(unittest.TestCase):
         view,_=self.prepare();self.assertEqual(view,self.game)
         self.assertEqual(self.read_game('archives/update3.pak'),pak(b'modded'))
         self.assertEqual(self.read_game('archives/juicedomain_race.pak'),pak(b'modded'))
-    def test_same_archive_blocks_rather_than_silently_overwriting(self):
+    def logged(self):
+        self.lines=[]
+        import mod_packages as adapter
+        real=adapter.prepare
+        with patch.object(adapter,'prepare',side_effect=lambda *a,**k:real(*a,**dict(k,log=self.lines.append))):self.prepare()
+        return '\n'.join(self.lines)
+    def test_two_update_archives_of_one_number_both_load(self):
         self.raw()
         with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:z.writestr('update3.pak',pak(b'other'))
         self.enable(*self.scan()['entries'])
-        with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
+        self.assertIn('goes as update4.pak',self.logged())
+        self.assertEqual({self.read_game('archives/update%d.pak'%n) for n in (3,4)},{pak(b'modded'),pak(b'other')})
+    def test_same_archive_leaves_one_mod_out_and_says_it(self):
+        self.raw('juicedomain_race.pak')
+        with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:z.writestr('juicedomain_race.pak',pak(b'other'))
+        self.enable(*self.scan()['entries'])
+        self.assertIn('it changes the same files as',self.logged())
+        self.assertEqual(self.read_game('archives/juicedomain_race.pak'),pak(b'other'))   # the first by name
+    def test_the_same_file_in_two_mods_is_no_conflict(self):
+        self.raw('juicedomain_race.pak')
+        with zipfile.ZipFile(self.mods/'Driver.zip','w') as z:
+            z.writestr('juicedomain_race.pak',pak(b'modded'));z.writestr('new.pak',pak(b'x'))
+        self.enable(*self.scan()['entries'])
+        self.assertNotIn('left out',self.logged())
+        self.assertEqual(self.read_game('archives/juicedomain_race.pak'),pak(b'modded'))
+        self.assertEqual(self.read_game('archives/new.pak'),pak(b'x'))
+    def edit(self,ident,original,patched):
+        m=self.manifest(ident)|{'requiresCapabilities':['archive-assets'],'operations':[
+            {'kind':'archive_asset','archive':'update2.pak','asset':'ui/example.igz','index':0,
+             'payload':'payload.bin','original_sha256':sha_bytes(original),'patched_sha256':sha_bytes(patched)}]}
+        self.package(ident,m,{'payload.bin':patched});return m
+    def asset(self):
+        import archive_patch
+        source=self.game/'archives/update2.pak';made,=self.port.rglob('*.bbpatch')
+        return archive_patch.replaced_entry(source,1,0,made)
+    def test_changes_to_different_parts_of_one_asset_go_together(self):
+        original=bytes(range(256))*4;(self.game/'archives').mkdir()
+        # the context of a change must be found once: each block of 256 here is told apart
+        for k in range(4):original=original[:k*256]+bytes([k+1])*8+original[k*256+8:]
+        one=bytearray(original);one[40]=0xEE;two=bytearray(original);two[900:904]=b'\xaa\xbb\xcc\xdd'
+        (self.game/'archives/update2.pak').write_bytes(pak(original))
+        self.edit('one',original,bytes(one));self.edit('two',original,bytes(two));self.enable('one','two')
+        self.assertNotIn('is left out',self.logged())
+        both=bytearray(one);both[900:904]=two[900:904];self.assertEqual(self.asset(),bytes(both))
+    def test_changes_to_the_same_part_leave_one_mod_out(self):
+        original=bytes(range(256));(self.game/'archives').mkdir();(self.game/'archives/update2.pak').write_bytes(pak(original))
+        one=bytearray(original);one[40]=1;two=bytearray(original);two[40]=2
+        self.edit('one',original,bytes(one));self.edit('two',original,bytes(two));self.enable('one','two')
+        self.assertIn('two is left out of this launch: it changes the same files as one',self.logged())
+        self.assertEqual(self.asset(),bytes(one))
+    def test_an_archive_this_game_lacks_does_not_stop_the_mod(self):
+        # update_hub2.pak: some copies of the game do not have it; one icon of it left out the whole Grand Prix
+        m=self.edit('gp',b'ORIGINAL',b'CUSTOM');(self.mods/'gp.zip').unlink()
+        m['operations'].append({'kind':'game_file','target':'extra.txt','original_sha256':None,'patched_sha256':sha_bytes(b'new'),'payload':'extra.bin'})
+        m['requiresCapabilities'].append('game-files')
+        self.package('gp',m,{'payload.bin':b'CUSTOM','extra.bin':b'new'});self.enable('gp');(self.game/'archives').mkdir()
+        self.prepare();self.assertEqual(self.read_game('extra.txt'),b'new')
     def test_full_pak_conflicts_with_asset_edit(self):
         self.raw()
         m=self.manifest('edit')|{'requiresCapabilities':['archive-assets'],'operations':[
             {'kind':'archive_asset','archive':'update3.pak','asset':'ui/example.igz','index':0,
              'payload':'payload.bin','original_sha256':sha_bytes(b'modded'),'patched_sha256':sha_bytes(b'edit')}]}
         self.package('edit',m,{'payload.bin':b'edit'});self.enable(*self.scan()['entries'])
-        with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
+        self.assertIn('is left out of this launch: it changes the same files as',self.logged())
     def test_bad_pak_not_listed(self):
         (self.mods/'broken.pak').write_bytes(b'not pak');c=self.scan()
         self.assertFalse(c['entries']);self.assertTrue(c['messages'])

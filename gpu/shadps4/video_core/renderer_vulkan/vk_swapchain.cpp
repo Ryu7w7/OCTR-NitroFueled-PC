@@ -3,11 +3,13 @@
 
 #include <algorithm>
 #include <limits>
+#include "bbport_low_latency.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "imgui/renderer/imgui_core.h"
 #include "sdl_window.h"
+#include "video_core/renderer_vulkan/vk_breadcrumbs.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 
@@ -18,12 +20,19 @@ static constexpr vk::SurfaceFormatKHR SURFACE_FORMAT_HDR = {
     .colorSpace = vk::ColorSpaceKHR::eHdr10St2084EXT,
 };
 
+namespace {
+u64 Handle(vk::SwapchainKHR swapchain) {
+    return reinterpret_cast<u64>(static_cast<VkSwapchainKHR>(swapchain));
+}
+} // namespace
+
 Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& window_)
     : instance{instance_}, window{window_}, surface{CreateSurface(instance.GetInstance(), window)} {
     FindPresentFormat();
     FindPresentMode();
 
     Create(window.GetWidth(), window.GetHeight());
+    ASSERT_MSG(swapchain || zero_extent, "Failed to create the first swapchain");
     ImGui::Core::Initialize(instance, window, image_count, surface_format.format);
 }
 
@@ -39,7 +48,21 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     // bbport: a minimised window has a 0x0 surface (issue #31); no swapchain can have that extent.
     // The old one stays (presents are skipped) until the window is back.
-    SetSurfaceProperties();
+    // SacredFire: a lost surface (a display mode change, the driver restarted, a compositor gone)
+    // is made again for the same window. While there is none, or its swapchain cannot be made, the
+    // frames are not shown and the next one tries again: the game goes on.
+    if (surface_lost) {
+        RecreateSurface();
+    }
+    if (!SetSurfaceProperties()) {
+        if (surface_lost) {
+            RecreateSurface();
+        }
+        if (!SetSurfaceProperties()) {
+            DropSwapchain();
+            return;
+        }
+    }
     if (extent.width == 0 || extent.height == 0) {
         zero_extent = true;
         needs_recreation = true;
@@ -64,7 +87,9 @@ void Swapchain::Create(u32 width_, u32 height_) {
     const vk::SharingMode sharing_mode =
         exclusive ? vk::SharingMode::eExclusive : vk::SharingMode::eConcurrent;
     const auto format = needs_hdr ? SURFACE_FORMAT_HDR : surface_format;
+    const vk::SwapchainLatencyCreateInfoNV latency_info{.latencyModeEnable = true};
     const vk::SwapchainCreateInfoKHR swapchain_info = {
+        .pNext = instance.HasLowLatency() ? &latency_info : nullptr,
         .surface = surface,
         .minImageCount = image_count,
         .imageFormat = format.format,
@@ -84,12 +109,17 @@ void Swapchain::Create(u32 width_, u32 height_) {
     };
 
     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
-    ASSERT_MSG(swapchain_result == vk::Result::eSuccess, "Failed to create swapchain: {}",
-               vk::to_string(swapchain_result));
-    swapchain = chain;
-    if (old_swapchain) {
+    if (old_swapchain) { // retired by the new one, made or not
+        BbLatency::SwapchainDestroying(Handle(old_swapchain));
         instance.GetDevice().destroySwapchainKHR(old_swapchain);
     }
+    if (swapchain_result != vk::Result::eSuccess) {
+        Failed("making the swapchain", swapchain_result);
+        return;
+    }
+    swapchain = chain;
+    failures = 0;
+    BbLatency::SwapchainCreated(Handle(swapchain));
 
     SetupImages();
     RefreshSemaphores();
@@ -118,33 +148,73 @@ void Swapchain::SetHDR(bool hdr) {
                                                  : surface_format.format);
 }
 
+void Swapchain::RecreateSurface() {
+    DropSwapchain();
+    instance.GetInstance().destroySurfaceKHR(surface);
+    surface = CreateSurface(instance.GetInstance(), window);
+    surface_lost = false;
+    LOG_WARNING(Render_Vulkan, "The window's surface was lost: made again");
+}
+
+void Swapchain::DropSwapchain() {
+    Destroy();
+    swapchain = nullptr;
+    needs_recreation = true;
+}
+
+void Swapchain::Failed(const char* what, vk::Result result) {
+    if (result == vk::Result::eErrorDeviceLost) {
+        Breadcrumbs::ReportDeviceLost(what);
+        ASSERT_MSG(false, "Device lost while {}", what);
+    }
+    surface_lost |= result == vk::Result::eErrorSurfaceLostKHR;
+    needs_recreation = true;
+    if (failures++ % 600 == 0) {
+        LOG_WARNING(Render_Vulkan, "Swapchain: {} failed: {}; trying again", what,
+                    vk::to_string(result));
+    }
+}
+
 bool Swapchain::AcquireNextImage() {
-    vk::Device device = instance.GetDevice();
-    vk::Result result =
-        device.acquireNextImageKHR(swapchain, std::numeric_limits<u64>::max(),
-                                   image_acquired[frame_index], VK_NULL_HANDLE, &image_index);
+    // SacredFire: not without end. A compositor that takes no pictures from a hidden window would
+    // stop the game here.
+    static constexpr u64 AcquireTimeout = 1'000'000'000;
+    const vk::Device device = instance.GetDevice();
+    const vk::Fence fence = acquire_fences[frame_index];
+    if (acquire_pending[frame_index]) {
+        vk::Result waited = device.waitForFences(fence, true, AcquireTimeout);
+        if (waited == vk::Result::eSuccess) {
+            waited = device.resetFences(fence);
+        }
+        if (waited != vk::Result::eSuccess) {
+            Failed("waiting for a picture", waited);
+            return false;
+        }
+        acquire_pending[frame_index] = 0;
+    }
+    const vk::Result result = device.acquireNextImageKHR(
+        swapchain, AcquireTimeout, image_acquired[frame_index], fence, &image_index);
+    if (result == vk::Result::eSuccess || result == vk::Result::eSuboptimalKHR) {
+        acquire_pending[frame_index] = 1;
+    }
 
     switch (result) {
     case vk::Result::eSuccess:
-        break;
-    case vk::Result::eSuboptimalKHR:
-    case vk::Result::eErrorSurfaceLostKHR:
+    case vk::Result::eSuboptimalKHR: // the picture is ours all the same; Present looks at the size
+        return true;
     case vk::Result::eErrorOutOfDateKHR:
-    case vk::Result::eErrorUnknown:
         needs_recreation = true;
-        break;
+        return false;
     default:
-        LOG_CRITICAL(Render_Vulkan, "Swapchain acquire returned unknown result {}",
-                     vk::to_string(result));
-        UNREACHABLE();
-        break;
+        Failed("taking a picture", result);
+        return false;
     }
-
-    return !needs_recreation;
 }
 
-bool Swapchain::Present() {
+bool Swapchain::Present(u64 present_id) {
+    const vk::PresentIdKHR id_info{.swapchainCount = 1, .pPresentIds = &present_id};
     const vk::PresentInfoKHR present_info = {
+        .pNext = present_id && instance.HasLowLatency() ? &id_info : nullptr,
         .waitSemaphoreCount = 1,
         .pWaitSemaphores = &present_ready[image_index],
         .swapchainCount = 1,
@@ -153,14 +223,26 @@ bool Swapchain::Present() {
     };
 
     auto result = instance.GetPresentQueue().presentKHR(present_info);
-    if (result == vk::Result::eErrorOutOfDateKHR || result == vk::Result::eSuboptimalKHR) {
+    if (result == vk::Result::eErrorOutOfDateKHR) {
         needs_recreation = true;
-    } else {
-        ASSERT_MSG(result == vk::Result::eSuccess, "Swapchain presentation failed: {}",
-                   vk::to_string(result));
+    } else if (result == vk::Result::eSuboptimalKHR) {
+        // SacredFire: shown, though not the best way. Some windows answer it to every picture: the
+        // swapchain is made again for a new size, and otherwise once every few seconds at most.
+        const auto [capabilities_result, capabilities] =
+            instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
+        const vk::Extent2D now = capabilities.currentExtent;
+        const bool resized = capabilities_result == vk::Result::eSuccess &&
+                             now.width != std::numeric_limits<u32>::max() && now != extent;
+        const auto time = std::chrono::steady_clock::now();
+        if (resized || time >= next_suboptimal) {
+            next_suboptimal = time + std::chrono::seconds(5);
+            needs_recreation = true;
+        }
+    } else if (result != vk::Result::eSuccess) {
+        Failed("showing a picture", result);
     }
 
-    frame_index = (frame_index + 1) % image_count;
+    frame_index = (frame_index + 1) % static_cast<u32>(image_acquired.size());
 
     return !needs_recreation;
 }
@@ -236,11 +318,13 @@ void Swapchain::FindPresentMode() {
     }
 }
 
-void Swapchain::SetSurfaceProperties() {
+bool Swapchain::SetSurfaceProperties() {
     const auto [capabilities_result, capabilities] =
         instance.GetPhysicalDevice().getSurfaceCapabilitiesKHR(surface);
-    ASSERT_MSG(capabilities_result == vk::Result::eSuccess,
-               "Failed to query surface capabilities: {}", vk::to_string(capabilities_result));
+    if (capabilities_result != vk::Result::eSuccess) {
+        Failed("asking for the window's surface", capabilities_result);
+        return false;
+    }
 
     extent = capabilities.currentExtent;
     if (capabilities.currentExtent.width == std::numeric_limits<u32>::max()) {
@@ -267,6 +351,7 @@ void Swapchain::SetSurfaceProperties() {
     if (!(capabilities.supportedCompositeAlpha & vk::CompositeAlphaFlagBitsKHR::eOpaque)) {
         composite_alpha = vk::CompositeAlphaFlagBitsKHR::eInherit;
     }
+    return true;
 }
 
 void Swapchain::Destroy() {
@@ -283,6 +368,7 @@ void Swapchain::Destroy() {
     images_view.clear();
 
     if (swapchain) {
+        BbLatency::SwapchainDestroying(Handle(swapchain));
         device.destroySwapchainKHR(swapchain);
     }
 
@@ -292,14 +378,24 @@ void Swapchain::Destroy() {
     for (const auto& sem : present_ready) {
         device.destroySemaphore(sem);
     }
+    for (const auto& fence : acquire_fences) {
+        device.destroyFence(fence);
+    }
 
     image_acquired.clear();
+    acquire_fences.clear();
+    acquire_pending.clear();
     present_ready.clear();
 }
 
 void Swapchain::RefreshSemaphores() {
     const vk::Device device = instance.GetDevice();
-    image_acquired.resize(image_count);
+    // SacredFire: a semaphore to acquire with is free again once its frame's fence is: never fewer of
+    // them than the frames that can be on their way (the first swapchain's images), though a new
+    // swapchain may have fewer images. The next one is the first again: the old place may not exist.
+    acquire_slots = std::max(acquire_slots, image_count + 1);
+    frame_index = 0;
+    image_acquired.resize(acquire_slots);
     present_ready.resize(image_count);
 
     for (vk::Semaphore& semaphore : image_acquired) {
@@ -309,6 +405,14 @@ void Swapchain::RefreshSemaphores() {
                    vk::to_string(semaphore_result));
         semaphore = sem;
     }
+    acquire_fences.resize(acquire_slots);
+    acquire_pending.assign(acquire_slots, 0);
+    for (vk::Fence& fence : acquire_fences) {
+        auto [fence_result, made] = device.createFence({});
+        ASSERT_MSG(fence_result == vk::Result::eSuccess, "Failed to create acquire fence: {}",
+                   vk::to_string(fence_result));
+        fence = made;
+    }
     for (vk::Semaphore& semaphore : present_ready) {
         auto [semaphore_result, sem] = device.createSemaphore({});
         ASSERT_MSG(semaphore_result == vk::Result::eSuccess,
@@ -316,8 +420,10 @@ void Swapchain::RefreshSemaphores() {
         semaphore = sem;
     }
 
-    for (u32 i = 0; i < image_count; ++i) {
+    for (u32 i = 0; i < acquire_slots; ++i) {
         SetObjectName(device, image_acquired[i], "Swapchain Semaphore: image_acquired {}", i);
+    }
+    for (u32 i = 0; i < image_count; ++i) {
         SetObjectName(device, present_ready[i], "Swapchain Semaphore: present_ready {}", i);
     }
 }

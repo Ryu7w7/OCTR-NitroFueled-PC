@@ -9,6 +9,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "../bbport_low_latency.h"
 #include "../bbport_native_memory.h"
 #include "core/libraries/kernel/process.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -112,6 +113,7 @@ void OnUnmapped(u64 addr, u64 size) {
 void Arm(u64 addr, u64 size) {
     const u64 first = addr & ~(kPage - 1), last = (addr + size - 1) & ~(kPage - 1);
     WatchRun run{true};
+    const bool all_mapped = BbMem::IsMapped(first, last - first + kPage); // asked once, not page by page
     for (u64 p = first; p <= last; p += kPage) {
         Page& page = g_pages[p];
         if (page.written) {
@@ -120,7 +122,7 @@ void Arm(u64 addr, u64 size) {
         }
         page.first = first;
         page.last = last;
-        if (!page.watched && BbMem::IsMapped(p, kPage)) {
+        if (!page.watched && (all_mapped || BbMem::IsMapped(p, kPage))) {
             page.watched = true;
             run.Add(p);
         }
@@ -187,6 +189,10 @@ bool PageMapped(u64 page, u64 generation) {
     return true;
 }
 } // namespace
+
+bool GuestLowLatency() {
+    return BbLatency::Active();
+}
 
 bool GuestReadable(u64 addr, u64 size) {
     if (addr >= g_image_base && addr + size <= g_image_base + g_image_size) {

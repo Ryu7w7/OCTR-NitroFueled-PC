@@ -3,9 +3,13 @@
 #include "runtime_ranked.h"
 #include "runtime_name_colors.h"
 #include <assert.h>
+int runtime_time_thousandths = 1;
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
+void runtime_ranked_speed_set(int on) { (void)on; }
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds) { (void)pid; (void)name; (void)seconds; }
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn) { (void)cross; (void)triangle; (void)turn; return 0; }
 #include <unistd.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
@@ -2696,6 +2700,7 @@ static void test_region(size_t shift) {
     project_event(score_project,score_finish_event);
     runtime_online_mode_note_frame();
     assert(!(*(unsigned *)(score_icon+12) & 0x400)); /* DNF card is immediate while the server is pending. */
+    assert(!strcmp(*(char **)(score_delta+0x30),"CALCULATING"));
     assert(!strcmp(*(char **)(score_mmr+0x30),"TOTAL 1234 MMR"));
     ranked_profile_tier = 0;
     put_pointer(image,0x2ac02a8,(void *)12);
@@ -2711,11 +2716,11 @@ static void test_region(size_t shift) {
     assert(*(unsigned *)(score_icon+12) & 0x400); /* Never show the other mode's badge. */
     for (int mode = 0; mode < 2; ++mode) {
         put_pointer(score_unranked, 0x28, mode ? "OCTR_RESULT_ICON_1_0" : "OCTR_RESULT_ICON_0_0");
-        score_result = (struct runtime_ranked_result){.mode=mode,.placements=mode ? 4 : 3};
+        score_result = (struct runtime_ranked_result){.mode=mode,.placements=mode ? 4 : 3,.delta=mode ? -18 : 30};
         runtime_online_mode_note_frame();
         assert(!(*(unsigned *)(score_unranked+12) & 0x400));
-        assert(!strcmp(*(char **)(score_delta+0x30), mode ? "1 / 5" : "2 / 5"));
-        assert(!strcmp(*(char **)(score_mmr+0x30), "PLACEMENT RACES"));
+        assert(!strcmp(*(char **)(score_delta+0x30), mode ? "-18 MMR" : "+30 MMR"));
+        assert(!strcmp(*(char **)(score_mmr+0x30), mode ? "PLACEMENT RACES 1/5" : "PLACEMENT RACES 2/5"));
         assert(!strcmp(*(char **)(score_tier+0x30), "UNRANKED"));
     }
     direct_stub(image + (0x149d260 - shift), hof_animation_release);

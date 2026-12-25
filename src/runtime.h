@@ -118,6 +118,13 @@ int runtime_replay_race_active(void);
 /* A private room's member, for the overlay's members list by team (bbport_overlay.cpp mirrors it). */
 typedef struct { char name[40]; int team, ready, local; } TeamLobbyMember;
 int runtime_online_team_lobby(TeamLobbyMember *out, int max, int *teams);   /* any thread; -1 none */
+/* Tacho: the invite list's rows on screen (nickname, rectangle in the game's UI space) for the friends' pictures */
+typedef struct { char name[40]; float x0, y0, x1, y1; int shown; } FriendPictureRow;
+int runtime_friend_rows(FriendPictureRow *out, int max);   /* any thread; 0 none */
+/* Tacho: the main online menu's player card and the Mode Select screen's panel (runtime_online_mode.c), any thread; 0 off */
+typedef struct { char name[32]; char tier[64]; char rank_word[32]; int tier_index, mmr, position, placements, ready; } OnlinePlayerCard;
+int runtime_online_player_card(OnlinePlayerCard *out);
+int runtime_online_mode_choice(char *icon, size_t icon_size, char *title, size_t title_size, char *text, size_t text_size);
 void runtime_online_team_request(int team);      /* the local player's team, picked in the room (any thread) */
 int runtime_online_team_requested(void);         /* that pick, -1 none */
 int runtime_online_team_color(int team, unsigned char rgb[3], char *name, size_t size);  /* palette index */
@@ -125,6 +132,7 @@ int runtime_online_team_screen(float rects[4][4]);   /* team screen columns to d
 int runtime_online_mode_room_on(void);           /* in_private as of the last frame, for any thread */
 int runtime_online_mode_public_on(void);         /* a public match's lobby as of the last frame */
 void runtime_load_guard_note(const void *buffer, size_t size); /* the game's stdout/stderr writes: a level load that cannot finish restarts the game (runtime_load_guard.c) */
+int runtime_level_loading(void); /* 1 while a level loads (runtime_load_guard.c) */
 void runtime_presence_tick(void);                /* the game's thread, every frame: Discord presence facts (runtime_presence.c) */
 int runtime_online_mode_private_cup_race(void); /* a race of a private room's CUP is loading or running */
 void runtime_room_mode_hosting(void);
@@ -155,6 +163,7 @@ int runtime_public_ranked_short(void);
 int runtime_public_ranked_min_players(void); /* players a Ranked room needs, as the server said (0 until then: unknown) */
 int runtime_public_ranked_clock(int64_t *since_ms, int *players); /* 1: the server's Ranked countdown clock is fresh; since_ms -1 = short of players */
 int runtime_online_mode_room_players(void);   /* players in the online room (the game's list) */
+int runtime_online_mode_ranked_exit_locked(void);  /* manual lobby Back only */
 int runtime_online_mode_ranked_waiting(void);  /* a Ranked room short of players: countdown held, "WAITING 2/3" shown */
 int runtime_private_match_active(void);
 int runtime_online_party_active(void);
@@ -171,11 +180,23 @@ void runtime_public_itemless_abort_queue(void);
 void runtime_public_itemless_poll_ranked_request(void); /* the game's thread: ryunet_ranked.txt (Discord Join) */
 int runtime_public_itemless_ranked_request_take(void);   /* Mode Select: the requested Ranked mode once, -1 none */
 void runtime_public_itemless_select(int enabled);
+void runtime_public_itemless_shown(int itemless);
 int runtime_ranked_active(void);
+uint64_t runtime_ranked_vote_seed(void);
+/* Borrowed on the lobby UI thread for a single frame only. */
+unsigned char *runtime_public_vote_lobby(uint64_t room, uint64_t seed);
+/* Display-only snapshot of retained Ranked seats. Never use for readiness or binding. */
+int runtime_public_vote_members(uint64_t *ids, uint64_t *host);
 int runtime_ranked_selected(void);
 /* -1 checking, 0 closed/unavailable, 1 open; fresh rechecks before entry. */
 int runtime_ranked_status(int fresh);
 int runtime_ranked_account(void); /* 1 may enter Ranked, 0 must link Discord or Steam first, -1 not known yet */
+/* A ban from Ranked only (the server's ranked_bans.go): 1 banned, its reason and seconds left (0 permanent) */
+int runtime_ranked_ban(char *reason, size_t size, long *left_seconds);
+/* The Ranked screen's rules notice from the server (runtime_ranked.c): its rules (count), 0 none to show, -1 no
+ * answer yet (the built-in notice). kinds: 0 not allowed, 1 penalty, 2 allowed; texts of 1280 bytes. */
+int runtime_ranked_rules(char *title, size_t title_size, char *subtitle, size_t subtitle_size, int *kinds,
+                         char (*texts)[1280], int max);
 void runtime_ranked_gate_update(void *root, int ranked);
 /* The confirmed ranked room and its queue (0 Normal, 1 Itemless), 0 not ranked. */
 int runtime_ranked_session(uint64_t *room, int *mode);
@@ -184,6 +205,13 @@ int runtime_ranked_session(uint64_t *room, int *mode);
  * last required lap as this game recorded it, 0 unknown; self: the local player; laps/stamps: the laps
  * this game recorded for them (the local player's own go to the server as its self-report). */
 void runtime_online_mode_racer_left(uint64_t pid);
+/* Game thread, outside matchmaking locks, after the live peer's kart ownership is verified. */
+int runtime_online_mode_racer_rejoined(uint64_t pid, void *racer);
+/* Ranked split exchange. Only the game thread handles native racer objects. */
+int runtime_public_lap_submit(uint64_t room, uint64_t seed, const int *ticks, int count);
+void runtime_online_lap_sync(uint64_t room, uint64_t seed, uint64_t pid, const int *ticks, int count);
+int runtime_online_hold_crossing(unsigned char *racer, int lap, int network_event);
+int runtime_elimination_confirm_remote(unsigned char *racer);
 int runtime_online_mode_departed_kart(void *entity);
 struct runtime_ranked_racer { char name[32]; int finished; int pos; int time; int self; int laps; int stamps[7]; int dc; };
 /* The finish order of the race just ended, 0 none (runtime_online_mode.c). */
@@ -218,6 +246,8 @@ void runtime_public_itemless_update(void);
 int runtime_matchmaking_view(int *elapsed, int *timeout, int *range, int *ranked);
 void runtime_online_mode_matchmaking_update(unsigned char *root);
 int runtime_online_mode_matchmaking_timeout(void);
+int runtime_online_mode_matchmaking_screen(void);   /* the search / public room screen is open */
+int runtime_online_mode_open_matchmaking_room(void);   /* opens the room's screen over the online menu (1 = opened) */
 int runtime_online_mode_matchmaking_cancel(int route); /* 0 search, 1 room leave, 2 host-closed/Waiting Room */
 void runtime_online_mode_set_return_mode(int index); /* 0 Casual, 1 Itemless, 2 Ranked */
 int runtime_online_mode_return_mode(void);
@@ -226,13 +256,45 @@ int runtime_speed_race_active(void);
 void runtime_race_options_leave_room(void);
 void runtime_race_options_map_loading(const char *map);
 int runtime_race_options_start(unsigned char *image, size_t size);
+int runtime_elimination_start(unsigned char *image, size_t size); /* runtime_elimination.c (private rooms' ELIMINATION mode) */
+void runtime_elimination_mode_set(int enabled);
+int runtime_elimination_ghost_kart(void *entity);   /* a kart out of the race: no collisions, it blinks (any thread) */
+int runtime_elimination_mode_enabled(void);
+int runtime_elimination_available(void);    /* its hooks are in: the selector offers it */
+int runtime_online_mode_private_elimination(void);   /* runtime_online_mode.c: this player's own pick */
+int runtime_online_racer_id(void *racer);            /* the host's id of a racer, -1 unknown */
+int runtime_online_private_single_race(void);        /* a private room's single race is on */
+/* runtime_net.c: the host's list of racers out, in a RYUPN1 packet (kind 6) next to the game's packets */
+size_t runtime_elimination_net_send(const char *peer, uint8_t *out, uint64_t now);
+int runtime_elimination_net_receive(const char *peer, const uint8_t *in, size_t len, uint64_t now);
+int runtime_floor_items_start(unsigned char *image, size_t size); /* runtime_floor_items.c: items on a moving floor */
+void runtime_floor_items_tick(void);                             /* the game's thread, every frame */
+void runtime_elimination_tick(void);                             /* the game's thread, every frame */
+void runtime_elimination_map_loading(const char *map);
+int runtime_elimination_holds_race(void *rules); /* 0xf34430 (runtime_online_mode.c): 1 = the race goes on */
+void runtime_elimination_hud_lap(unsigned char *hud); /* 0xe63f20 (runtime_replay_play.c) */
+int runtime_elimination_blocks_item(void *controller); /* 0xf0b070 (runtime_replay.c): 1 = refuse */
 int runtime_profile_item_guard_start(unsigned char *image, size_t size); /* runtime_profile_guard.c */
+int runtime_known_look(const unsigned char *system, unsigned char *message); /* runtime_look_guard.c */
+int runtime_save_inventory_start(unsigned char *image, size_t size); /* runtime_save_inventory.c */
+int runtime_ranked_speed_start(unsigned char *image, size_t size); /* runtime_ranked_speed.c */
+void runtime_ranked_speed_set(int on); /* leftover boost speed goes away: Ranked races only */
+int runtime_save_inventory_merge(void); /* the save's items take the server's in, not replaced by them */
+void runtime_save_inventory_tick(void); /* the game's thread, every frame: Grand Prix items not won leave the save */
+int runtime_save_items_drop(uint16_t *ids, int count, const uint16_t *locked, int locked_count);
+int runtime_hidden_object_trace_start(unsigned char *image, size_t size); /* runtime_hidden_object.c: season event log */
 void runtime_race_options_stop_boost(void *boost, void (ABI *stop)(void *));
 int runtime_itemless_start(unsigned char *image, size_t size);
 int runtime_itemless_collisions_disabled(void);
 /* N.Sane Mode (runtime_nsane.c, runtime_file.c): a second stored item in private N.Sane races. */
 int runtime_nsane_start(unsigned char *image, size_t size);
 int runtime_hero_guard_start(unsigned char *image, size_t size);
+void runtime_time_digits_start(unsigned char *image, size_t size);   /* race times M:SS:mmm */
+/* Larger memory pools than the console's (runtime_memory.c, runtime_memory_pools.c). */
+#define RUNTIME_MEMORY_LEVEL_EXTRA (UINT64_C(512) << 20)
+#define RUNTIME_MEMORY_ALL_EXTRA (UINT64_C(2048) << 20)
+uint64_t runtime_memory_extra(void);
+void runtime_memory_pools_start(unsigned char *image, size_t size, int pro);
 int runtime_nsane_available(void);
 void runtime_nsane_map_loading(const char *map);
 void runtime_nsane_tick(void);                   /* the game's thread, every frame: the second slot's roulette */
@@ -279,9 +341,15 @@ void runtime_pad_report(void);
  * 2..4 take the gamepad named in bbport.ini (port.N=<GUID or part of the name>, written by the
  * in-game menu) and appear to the game as logged-in users 2..4 while that gamepad is connected. */
 int runtime_pad_user_present(int user);
+uint32_t runtime_pad_host_buttons(void);   /* runtime_pad.c: the first port's BTN_* bits at its last read */
+uint32_t runtime_pad_host_right_stick(void);   /* runtime_pad.c: right stick x | y << 8 (128 centred) */
+uint32_t runtime_pad_host_left_stick(void);
+int runtime_free_camera_on(void);             /* Tacho: runtime_free_camera.c */
 void runtime_services_user_change(int user, int login);
 uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
+/* Tacho: the host file of a save folder of player 1 (0 when the folder is not there) */
+int runtime_savedata_file(const char *dir, const char *name, char *out, size_t size);
 const char *runtime_file_progress_dir(void); /* saves and trophies: BB_PROGRESS_DIR or the user folder */
 /* Pack Tacho's reserves bar starts off (runtime_reserves_bar.c). */
 void runtime_reserves_bar_start(unsigned char *image, size_t size);

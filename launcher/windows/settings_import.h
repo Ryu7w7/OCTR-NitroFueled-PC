@@ -11,7 +11,11 @@
 
 namespace SettingsImport {
 
-/// A folder of the port that has been used: run.py next to bbport.ini or launcher.ini.
+/// The settings' folder of an installation: its data\ in 1.0.0's layout (app\ and data\), else the folder itself.
+std::filesystem::path DataOf(const std::filesystem::path& dir);
+
+/// A folder of the port that has been used: run.py next to bbport.ini or launcher.ini (0.9.9 and earlier), or
+/// those settings in data\ beside app\run.py (1.0.0). dir may be the installation or its data folder.
 bool IsUsedInstall(const std::filesystem::path& dir);
 
 /// Notes this installation in the list (installs_file: installs.txt), once.

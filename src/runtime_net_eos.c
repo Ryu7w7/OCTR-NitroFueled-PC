@@ -12,6 +12,8 @@ typedef struct {
     uint64_t announced;     /* when this PC last announced itself to it */
     uint64_t last_rx;       /* its last datagram through EOS */
     uint64_t last_use;
+    uint64_t tunnelled;     /* its last tunnelled packet with TUN_FLAG_EOS: the server's address for it */
+    uint64_t game_send;     /* the game's last datagram to it */
 } EospPeer;
 
 static EospPeer peers[EOSP_MAX_PEERS];
@@ -88,7 +90,15 @@ void eosp_on_capable(uint32_t ip, uint16_t port, uint64_t now_ms) {
     take();
     EospPeer *p = peer_for(ip, port, now_ms, 1);
     p->capable = now_ms;
+    p->tunnelled = now_ms;
     p->last_use = now_ms;
+    give();
+}
+
+void eosp_on_game_send(uint32_t ip, uint16_t port, uint64_t now_ms) {
+    take();
+    EospPeer *p = peer_for(ip, port, now_ms, 0);
+    if (p) p->game_send = p->last_use = now_ms;
     give();
 }
 
@@ -155,15 +165,20 @@ int eosp_peer_id(uint32_t ip, uint16_t port, char *id) {
 
 int eosp_peer_addr(const char *id, uint32_t *ip, uint16_t *port) {
     take();
-    int found = 0;
-    for (int i = 0; i < EOSP_MAX_PEERS && !found; i++) {
-        if (!peers[i].used || strcmp(peers[i].id, id) != 0) continue;
-        *ip = peers[i].ip;
-        *port = peers[i].port;
-        found = 1;
+    const EospPeer *best = NULL;
+    for (int i = 0; i < EOSP_MAX_PEERS; i++) {
+        const EospPeer *p = &peers[i];
+        if (!p->used || strcmp(p->id, id) != 0) continue;
+        if (!best || p->game_send > best->game_send ||
+            (p->game_send == best->game_send && p->tunnelled > best->tunnelled))
+            best = p;
+    }
+    if (best) {
+        *ip = best->ip;
+        *port = best->port;
     }
     give();
-    return found;
+    return best != NULL;
 }
 
 void eosp_on_rx(uint32_t ip, uint16_t port, uint64_t now_ms) {

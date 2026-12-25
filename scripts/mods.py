@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -109,15 +110,19 @@ LINKED = {}
 
 
 def make_link(link, target, copy=False):
+    from mod_components import plain_path
+    folder = target.is_dir()
+    # Windows makes no working link to a folder from its extended-length form (a deep game folder).
+    place = plain_path(target) if folder else target
     try:
-        link.symlink_to(target, target_is_directory=target.is_dir())
+        link.symlink_to(place, target_is_directory=folder)
         return
     except OSError:
         if os.name != 'nt':
             raise
-    if target.is_dir():
+    if folder:
         import _winapi
-        _winapi.CreateJunction(str(target), str(link))
+        _winapi.CreateJunction(str(place), str(link))
     else:
         try:
             os.link(target, link)
@@ -140,6 +145,125 @@ def symlinks_work(directory):
         return False
     finally:
         shutil.rmtree(probe, ignore_errors=True)
+
+
+def links_available(out, game):
+    """Whether build_overlay can make its view: FAT32/exFAT drives (and others without links) cannot hold
+    symbolic links, junctions or hard links (12/12: players' external drives no longer started since the
+    new tracks made the view on every launch, v0.9.5)."""
+    out = Path(out).resolve(); game = Path(game).resolve(strict=True)
+    out.mkdir(parents=True, exist_ok=True)
+    if symlinks_work(out):
+        return True
+    if os.name != 'nt':
+        return False
+    place = out if same_drive(out, game) else game.parent
+    try:
+        probe = Path(tempfile.mkdtemp(prefix='link-test-', dir=place))
+    except OSError:
+        return False
+    try:
+        import _winapi
+        (probe / 'file').write_bytes(b'')
+        _winapi.CreateJunction(str(probe), str(probe / 'junction'))
+        os.rmdir(probe / 'junction')
+        os.link(probe / 'file', probe / 'hard')
+        return True
+    except OSError:
+        return False
+    finally:
+        shutil.rmtree(probe, ignore_errors=True)
+
+
+def same_drive(a, b):
+    from mod_components import plain_path   # a deep game folder comes in extended-length form
+    return plain_path(a).drive.casefold() == plain_path(b).drive.casefold()
+
+
+VIEW_NAME = re.compile(r'mod-game-[A-Za-z0-9_]{8}')
+
+
+def remove_view(view):
+    """A view (build_overlay) taken away: its links and junctions removed, never what they point to (the game's
+    files), its own folders and the mods' copied files deleted. Errors are left: the next start tries again."""
+    view = Path(view)
+    def clear(folder):
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                try:
+                    if entry.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+                        if entry.is_dir(follow_symlinks=False) or (hasattr(path, 'is_junction') and path.is_junction()):
+                            os.rmdir(path)
+                        else:
+                            path.unlink()
+                    elif entry.is_dir(follow_symlinks=False):
+                        clear(path)
+                        os.rmdir(path)
+                    else:
+                        path.unlink()   # a hard link or a mod's copy: the game's own file keeps its other name
+                except OSError:
+                    pass
+    if view.is_symlink() or (hasattr(view, 'is_junction') and view.is_junction()) or not view.is_dir():
+        return
+    clear(view)
+    try:
+        os.rmdir(view)
+    except OSError:
+        pass
+
+
+def remove_stale_views(out, game, log=print, now=None):
+    """The views earlier launches left (12/12: a game closed abruptly left out/mod-game-*, ~22 GB each in the
+    Explorer though only links): those in out (this launch holds its lock: none is in use) and, a day old, those
+    beside the game (made there when hard links had to stay on the game's drive; another installation's game could
+    still be using a newer one)."""
+    import time
+    now = now or time.time()
+    found = 0
+    places = [(Path(out), 0)]
+    try:
+        places.append((Path(game).resolve().parent, 24 * 3600))
+    except OSError:
+        pass
+    for place, age in places:
+        try:
+            folders = [p for p in place.iterdir() if VIEW_NAME.fullmatch(p.name) and p.is_dir()]
+        except OSError:
+            continue
+        for folder in folders:
+            try:
+                if age and now - folder.stat().st_mtime < age:
+                    continue
+            except OSError:
+                continue
+            remove_view(folder)
+            found += not folder.exists()
+    if found:
+        log(f'Mods: {found} game view(s) left by earlier launches removed')
+    return found
+
+
+def file_map_view(game, out, content, env):
+    """The game as it is, with the port's new tracks (content: [(relative path, file)]) served by the
+    runtime's file map (BB_MOD_FILE_MAP, scripts/mod_overlays.py) beside the packages' files: no view and
+    no links, for drives without them. The tracks come first, as in the view."""
+    from mod_file_paths import records
+    from mod_overlays import file_map
+    game = Path(game).resolve(strict=True)
+    files = dict(records()[1])
+    for relative, source in content:
+        files[relative.as_posix().casefold()] = Path(source)
+    target = Path(out) / 'track-files' / 'files.map'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    dirs = target.parent / 'dirs'
+    shutil.rmtree(dirs, ignore_errors=True)
+    file_map(game, target, dirs, [(Path(name), source) for name, source in files.items()])
+    env['BB_MOD_FILE_MAP'] = str(target.resolve())
+    from mod_components import plain_path
+    env['BB_MOD_FILE_DIRS'] = str(plain_path(dirs.resolve()))   # the engine adds the rest with its own slashes
+    env.setdefault('BB_MOD_SOURCE_GAME', str(game))
+    return game
 
 
 def is_link(path):
@@ -192,7 +316,7 @@ def build_overlay(game, out, mods, replacements=None):
         return game
     out = Path(out).resolve()
     out.mkdir(parents=True, exist_ok=True)
-    if os.name == 'nt' and not symlinks_work(out) and out.drive.casefold() != game.drive.casefold():
+    if os.name == 'nt' and not symlinks_work(out) and not same_drive(out, game):
         # Hard links only reach files on the same volume: the overlay goes beside the game.
         out = game.parent
     overlay = Path(tempfile.mkdtemp(prefix='mod-game-', dir=out))
@@ -229,8 +353,21 @@ def main():
     parser.add_argument('--mods-dir', required=True, type=Path)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--enabled', choices=('0', '1'), default='1')
+    parser.add_argument('--env-out', type=Path, help='run.sh: where a drive without links writes the file map\'s '
+                        'settings (KEY=value lines) instead of a view')
     args = parser.parse_args()
+    remove_stale_views(args.out, args.game, log=lambda line: print(line, file=sys.stderr))
     layers = []
+    # The port's new tracks (scripts/track_content.py): each package's level archive, always (their
+    # registration is in the port's update3.pak, scripts/graphics_tab.py).
+    content = []
+    try:
+        import track_content
+        content = track_content.level_archives()
+        for relative, _source in content:
+            print(f'Tracks: {relative.name}', file=sys.stderr)
+    except (ImportError, OSError, ValueError) as error:
+        print(f'Tracks: none ({error})', file=sys.stderr)
     if args.enabled == '1':
         # shadPS4's loose overlay convention, beside the original game.
         legacy = Path(str(args.game.resolve()) + '-mods')
@@ -242,7 +379,19 @@ def main():
         else:
             for name in selected(args.mods_dir, args.config):
                 layers.append((name, args.mods_dir / name))
-    print(build_overlay(args.game, args.out, layers))
+    if args.env_out and not layers and content and (os.environ.get('BB_NO_FILE_LINKS') == '1'
+                                                    or not links_available(args.out, args.game)):
+        # A drive without links (exFAT/FAT32, a Steam Deck's SD card): the tracks through the file map (as run.py)
+        import mod_file_paths
+        env = dict(os.environ)
+        mod_file_paths.configure(env)
+        game = file_map_view(args.game, args.out, content, env)
+        args.env_out.write_text(''.join(f'{k}={env[k]}\n' for k in ('BB_MOD_FILE_MAP', 'BB_MOD_FILE_DIRS',
+                                                                    'BB_MOD_SOURCE_GAME')), encoding='utf-8')
+        print('Mods: game drive without file links: the new tracks are read through the file map', file=sys.stderr)
+        print(game)
+        return
+    print(build_overlay(args.game, args.out, layers, content))
 
 
 if __name__ == '__main__':

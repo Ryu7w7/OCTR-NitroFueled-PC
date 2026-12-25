@@ -15,13 +15,12 @@
  * still had it, in seconds of its speed (the network's delay plus the game's smoothing, ~0.1 s more
  * than the round trip in tests) — and before the first hit, the round trip to the thrower (the RyuNET
  * ping, runtime_net_ping.c) plus BB_ITEM_LEAD_EXTRA ms (default 100). A missile chasing this PC's kart
- * goes toward it and stops just behind it until the hit comes. Only the drawing: the copy decides
- * nothing, and nothing goes over the network. The position the network gave is put back at the start
- * of the next frame (the pad read, runtime_replay_tick), so the game's own smoothing never sees ours.
+ * goes toward it and stops just behind it until the hit comes. This writes the shared entity transform
+ * until the start of the next frame (the pad read, runtime_replay_tick), so it stays off by default.
  *   where:  after the item's own per-frame update (CEntityUpdateMessage handlers missile 0xf28bc0,
  *           bomb 0xf1b990: their registrations are pointed here, runtime_replay.c rr_redirect_lea)
  *   items:  the entity's position is entity + 0x20 (what replays' item guide moves as well)
- * BB_ITEM_LEAD=0 turns it off; BB_ITEM_LEAD_MS=n draws them n ms ahead whatever the ping.
+ * BB_ITEM_LEAD=1 turns it on; BB_ITEM_LEAD_MS=n draws them n ms ahead whatever the ping.
  *
  * Race timing: when the race clock starts and when each racer's finish shows up on this PC, with
  * this PC's wall clock, so that two PCs' logs say whose clock started late ("Race timing:"). */
@@ -153,16 +152,16 @@ static long long wall_ms(void) {
 
 static int enabled(void) {
     if (cfg.on < 0) {
-        const char *off = getenv("BB_ITEM_LEAD"), *fixed = getenv("BB_ITEM_LEAD_MS"), *extra = getenv("BB_ITEM_LEAD_EXTRA");
+        const char *on = getenv("BB_ITEM_LEAD"), *fixed = getenv("BB_ITEM_LEAD_MS"), *extra = getenv("BB_ITEM_LEAD_EXTRA");
         const char *bombs = getenv("BB_ITEM_LEAD_BOMB");
-        cfg.on = !(off && *off == '0');
+        cfg.on = on && *on == '1';
         cfg.bombs = !(bombs && *bombs == '0');
         if (fixed && *fixed) cfg.fixed_ms = atoi(fixed);
         if (extra && *extra) cfg.extra_ms = atoi(extra);
         if (cfg.on && !cfg.bombs) puts("Item lead: bombs drawn where the network has them (BB_ITEM_LEAD_BOMB=0)");
         if (cfg.on && cfg.fixed_ms >= 0) printf("Item lead: other players' missiles and bombs drawn %d ms ahead (BB_ITEM_LEAD_MS)\n", cfg.fixed_ms);
         else if (cfg.on) printf("Item lead: other players' missiles and bombs drawn ahead by the round trip + %d ms\n", cfg.extra_ms);
-        else puts("Item lead: off (BB_ITEM_LEAD=0)");
+        else puts("Item lead: off (set BB_ITEM_LEAD=1 to enable)");
         fflush(stdout);
     }
     return cfg.on;
@@ -424,7 +423,9 @@ static void lead_item(void *component, int kind) {
     if (length > t->farthest) t->farthest = length;
 }
 
+void rr_release_departed_missile(void *component);
 static void ABI missile_update(void *component, void *a, void *b, void *c) {
+    if (runtime_public_match_active()) rr_release_departed_missile(component);
     original_missile(component, a, b, c);
     lead_item(component, MISSILE);
 }
@@ -493,7 +494,7 @@ static void timing_tick(int racing) {
         printf("Race timing: %s finished (%s): race clock here %.3f s, wall %lld ms (clock start + %lld), "
                "end of race %.3f, laps %d, last lap record %d, position %d, official %d\n",
                name ? name : "?", RR_AT(racer, 0xb0, uint8_t) ? "this PC" : "another PC", clock, wall,
-               RT.origin ? wall - RT.origin : -1, RR_AT(racer, 0x6c, float), count, times ? times[count - 1] : -1,
+               RT.origin ? wall - RT.origin : -1, RR_AT(racer, 0x6c, int32_t) / 8192.0, count, times ? times[count - 1] : -1,
                RR_AT(racer, 0x58, int32_t), RR_AT(racer, 0x64, int32_t));
         fflush(stdout);
     }
@@ -655,23 +656,32 @@ static void net_config_tick(void) {
  * online tables by race mode (an igHashTable: +0x18 values, +0x20 their byte size, +0x28 keys, +0x30 count;
  * EOctaneRaceModes -> a list, +0xc count, +0x20 items, of weight tables EPowerUpType -> float), +0x20 the
  * cooldowns, +0x88 the item names. The online draw (0xe38030) reads the table at the network config +0x138,
- * written too when it is another one. Logins then say the new rules' id (X-RyuNET-Items). */
+ * written too when it is another one. Logins then say the new rules' id (X-RyuNET-Items).
+ * Ranked has its own preset (25/11: public chaotic, Ranked competitive): in a Ranked room the game asks with
+ * mode=ranked, and asks again at once when it enters or leaves one (checked every second), so the rules of the
+ * mode it plays are in before its next race. */
 #define LIVE_EMPTY 0xFFFFFFFFu
 static struct {
     pthread_mutex_t lock;
     char *pending;              /* the server's answer, applied by the game's thread */
     char id[48];                /* the rules applied while running ("" the startup's) */
     int asked;
-} LIVE = {PTHREAD_MUTEX_INITIALIZER, 0, "", 0};
+    int ranked;                 /* in a Ranked room now (the game's thread, live_items_tick) */
+} LIVE = {PTHREAD_MUTEX_INITIALIZER, 0, "", 0, 0};
 
 static void *ask_items(void *unused) {
     (void)unused;
+    int asked_ranked = 0;
     for (;;) {
+        /* every 20 s, at once when the mode changes */
+        for (int second = 0; second < 20 && __atomic_load_n(&LIVE.ranked, __ATOMIC_ACQUIRE) == asked_ranked; ++second) {
 #ifdef _WIN32
-        Sleep(20000);
+            Sleep(1000);
 #else
-        sleep(20);
+            sleep(1);
 #endif
+        }
+        asked_ranked = __atomic_load_n(&LIVE.ranked, __ATOMIC_ACQUIRE);
         char have[48] = "";
         pthread_mutex_lock(&LIVE.lock);
         snprintf(have, sizeof have, "%s", LIVE.id);
@@ -684,9 +694,9 @@ static void *ask_items(void *unused) {
             if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || *c == '-')) *c = '-';
         char target[96], *body = malloc(32768);
         if (!body) continue;
-        snprintf(target, sizeof target, "/ryunet/items/live?have=%s", have);
+        snprintf(target, sizeof target, "/ryunet/items/live?have=%s%s", have, asked_ranked ? "&mode=ranked" : "");
         const int status = runtime_ryunet_request("GET", target, body, 32768);
-        if (status == 200 && !strncmp(body, "id ", 3)) {
+        if (status == 200 && !strncmp(body, "id ", 3) && asked_ranked == __atomic_load_n(&LIVE.ranked, __ATOMIC_ACQUIRE)) {
             pthread_mutex_lock(&LIVE.lock);
             free(LIVE.pending);
             LIVE.pending = body, body = 0;
@@ -804,6 +814,7 @@ static void live_apply(char *text) {
 }
 
 static void live_items_tick(int racing) {
+    __atomic_store_n(&LIVE.ranked, runtime_ranked_active(), __ATOMIC_RELEASE);
     if (!LIVE.asked && runtime_net_is_online() && getenv("BB_ONLINE_SERVER")) {
         const char *off = getenv("BB_LIVE_ITEM_RULES");
         LIVE.asked = 1;
@@ -891,7 +902,14 @@ static void voice_karts_tick(int racing) {
     for (int i = 0; i < n; i++) {
         now[i].effects |= spawned_fx[i];
         /* the clock's slowdown outlasts its hit: its voice stays a while after it was last seen */
-        if (now[i].effects & RUNTIME_VOICE_CLOCK) clock_kart[i] = karts[i], clock_until[i] = t + kClockHold;
+        void *respawn = rr_component(karts[i], RR_D_RESPAWN_META);
+        int stage = respawn ? RR_AT(respawn, 0x5c, int32_t) : 0;
+        if (stage >= 1 && stage <= 5 && RR_AT(respawn, 0x58, uint32_t) <= 4) {
+            now[i].effects &= ~RUNTIME_VOICE_CLOCK;
+            spawned_fx[i] &= ~RUNTIME_VOICE_CLOCK;
+            clock_kart[i] = NULL;
+            clock_until[i] = 0;
+        } else if (now[i].effects & RUNTIME_VOICE_CLOCK) clock_kart[i] = karts[i], clock_until[i] = t + kClockHold;
         else if (clock_kart[i] == karts[i] && t < clock_until[i]) now[i].effects |= RUNTIME_VOICE_CLOCK;
         if (strcmp(told[i].name, now[i].name) || told[i].fx != now[i].effects) {
             if (told[i].name[0] && !strcmp(told[i].name, now[i].name))
@@ -904,7 +922,11 @@ static void voice_karts_tick(int racing) {
             told[i].fx = now[i].effects;
         }
     }
-    if (!racing) memset(spawned_fx, 0, sizeof spawned_fx);
+    if (!racing) {
+        memset(spawned_fx, 0, sizeof spawned_fx);
+        memset(clock_kart, 0, sizeof clock_kart);
+        memset(clock_until, 0, sizeof clock_until);
+    }
     if (!racing) memset(told, 0, sizeof told);
     pthread_mutex_lock(&voice_lock);
     memcpy(voice_karts, now, sizeof(now[0]) * (size_t)n);
@@ -960,8 +982,8 @@ void runtime_item_lead_tick(int racing) {
 
 void runtime_item_lead_install(int eu) {
     (void)eu;
-    const char *off = getenv("BB_ITEM_LEAD");
-    if (off && *off == '0') return;
+    const char *on = getenv("BB_ITEM_LEAD");
+    if (!on || *on != '1') return;
     void *missile = 0, *bomb = 0;
     /* the remote copy's registration (0xf2adee) and the thrower's (0xf28493); bombs 0xf1b07c, 0xf1cf75 */
     int ok = rr_redirect_lea(0xf2adee, 0xf28bc0, (void (*)(void))missile_update, &missile);

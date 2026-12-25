@@ -3,15 +3,19 @@
 #include "runtime.h"
 #include "runtime_hall_of_fame.h"
 #include "runtime_name_colors.h"
+#include "runtime_clan_tags.h"
 #include "runtime_ai_catchup.h"
 #include "runtime_chat.h"
+#include "room_player_points.h"
 #include "runtime_np_online.h"
 #include "runtime_ranked.h"
+#include "runtime_time_text.h"
 #include "runtime_replay.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <strings.h>
 #include <math.h>
+#include <inttypes.h>
 #include <pthread.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -39,6 +43,7 @@ static int private_speed_selected;
 static int private_collision_selected;
 static int collision_refreshing;
 static int private_nsane_selected;
+static int private_elimination_selected;   /* ELIMINATION (index 4): runtime_elimination.c */
 static int selector_mode_index;
 static int matchmaking_return_mode = -1;
 static uint64_t mode_select_updated_ms;
@@ -111,6 +116,8 @@ static NativeEvent original_spawn_cup_ai;
 static NativeEvent original_place_racers;
 static NativeEvent original_race_ui, original_lobby_countdown, original_lobby_start, original_countdown_init;
 static NativeEvent original_map_vote_finished;
+typedef void (ABI *ShowVoteResult)(unsigned char *, char **, int, int);
+static ShowVoteResult show_vote_result;
 typedef unsigned char (ABI *NetworkQuery)(void);
 static NetworkQuery in_network_game;
 typedef void (ABI *RunGraphNode)(void *, void *);
@@ -135,7 +142,22 @@ static void **gui_manager, **race_finished_type, **local_racers_finished_type;
 static void *cup_ranking_project, *cup_finish_project;
 static void *team_ranking_project;
 static void *lobby_members_project, *hof_project, *ranked_score_project, *matchmaking_project;
+static void *lobby_main_project;   /* the online menu (Octane_Lobby_Main) the game last opened */
 static void *lobby_timer_project;   /* ui/Octane_Lobby_Timer, the lobby's countdown: a project of its own */
+static unsigned lobby_project_generation;
+static unsigned matchmaking_project_generation;
+static int ranked_back_hidden, ranked_back_refresh;
+static unsigned lobby_timer_generation;
+static void forget_lobby_timer(void);
+extern int runtime_public_vote_guest_hold(void);
+extern int runtime_public_vote_guest_holding(void);
+extern int runtime_public_vote_keep_screen(void);
+extern int runtime_public_vote_transport_close(void);
+extern int runtime_public_vote_recovering(void);
+extern int runtime_public_vote_players(void);
+extern int runtime_public_countdown_locked(uint64_t seed);
+extern int runtime_public_locked_pick(uint64_t seed,int observed);
+extern int64_t runtime_public_vote_elapsed(uint64_t seed);
 static int matchmaking_private_project;
 static uint64_t ranked_score_started;
 static int ranked_score_phase, ranked_score_finished;
@@ -216,8 +238,24 @@ static int points_lines = 1;   /* the results' team points list: its lines (a te
 /* The room's team points, race after race (the lobby's list shows them): each race's totals added to the sum it
  * started with; reset with a new room or when the room is left. */
 static int room_points[4], room_points_base[4], room_points_teams;
+/* The same race after race for each player by nickname (room_player_points.h); the game's thread writes, the overlay reads */
+static pthread_mutex_t player_points_lock = PTHREAD_MUTEX_INITIALIZER;
+static RoomPlayerPoints player_points;
+static char draw_best[96];                 /* the last finished draw's best player, "" none */
+static int draw_best_points;
+static void player_points_restart(void) {
+    pthread_mutex_lock(&player_points_lock);
+    rpp_clear(&player_points);
+    pthread_mutex_unlock(&player_points_lock);
+}
+static void draw_best_forget(void) {
+    pthread_mutex_lock(&player_points_lock);
+    draw_best[0] = 0;
+    pthread_mutex_unlock(&player_points_lock);
+}
 static int team_language(void);
 static const char *const team_wins_format[6];
+static const char *const draw_wins_format[6];
 static unsigned char *find_placeable(unsigned char *placeable, const char *name, int depth);
 typedef int (ABI *RacerFaction)(void *);
 static RacerFaction racer_faction;
@@ -245,10 +283,22 @@ static int finish_order_count;
 /* The Ranked report frozen with it (freeze_ranked_report). */
 static struct runtime_ranked_racer ranked_report[8];
 static int ranked_report_count;
+/* The driver owns the split sequence. Observations on this PC stay
+ * separate, so an echoed time never becomes an independent Ranked vote. */
+struct RankedSplits {
+    int ticks[5], count;
+    int observed[8], observations;
+    int final_observed, delivered;
+    void *display;
+};
+static uint64_t migrated_seed;
+static struct RaceIdentity *pending_driver;
+extern float rr_race_clock(void);
 static struct RaceIdentity {
     unsigned char *racer;
     struct CupTotal key;
     struct runtime_ranked_racer report;
+    struct RankedSplits splits;
 } race_identity[8];
 static int race_identity_count;
 
@@ -339,7 +389,7 @@ static void normalize_race_teams(void) {
     int teams, mode = 0;
     memcpy(&teams, *race_settings + 0x28, 4);
     if (race_manager && *race_manager) memcpy(&mode, (unsigned char *)*race_manager + 0xd40, 4);
-    if (runtime_public_match_active() || runtime_online_mode_private_cup() ||
+    if (runtime_public_match_active() || runtime_online_mode_private_cup() || runtime_elimination_mode_enabled() ||
         (mode == 1 && !is_private() && !private_team_selector_active)) teams = 1;
     else if (mode == 1 && is_private() && !battle_selected() && teams == 3) teams = 2;
     memcpy(*race_settings + 0x28, &teams, 4);
@@ -351,7 +401,8 @@ static void ABI team_count_event(unsigned char *self, void *event, void *owner) 
         collision_selector_event(self, event, owner);
         return;
     }
-    const int cup = runtime_online_mode_private_cup();
+    /* Elimination: no teams, as a CUP (and its row hidden, team_row_visibility) */
+    const int cup = runtime_online_mode_private_cup() || runtime_elimination_mode_enabled();
     const int single = is_private() && !battle_selected() && !cup;
     normalize_race_teams();
     GetType type = (GetType)pointer_at(pointer_at(event, 0), 0);
@@ -403,20 +454,22 @@ static void ABI menu_project(void *context, void *pin, void **result, unsigned c
 /* Every pick in the selector (set by runtime_room_mode.c; NULL in the unit test, which links this
  * file alone): in a private match the host's choice goes to RyuNET for the players who join, and
  * a player picking a mode stops following another host's room. */
-void (*runtime_online_mode_chosen)(int mode, int private_room); /* 0 normal, 1 itemless, 2 n.sane */
+void (*runtime_online_mode_chosen)(int mode, int private_room); /* 0 normal, 1 itemless, 2 n.sane, 3 elimination */
 
 /* A joining player takes the room's mode from its host (runtime_room_mode.c): 0 Normal, 1 Itemless,
  * 2 N.Sane, whatever this player picked in the selector. Their own choice stays for their own room. */
 void runtime_online_mode_adopt(int mode) {
     runtime_speed_mode_set(mode == 1);
     runtime_nsane_mode_set(mode == 2);
+    runtime_elimination_mode_set(mode == 3);
     printf("Native Online mode: %s (the host's private room)\n",
-           mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : "NORMAL");
+           mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : mode == 3 ? "ELIMINATION" : "NORMAL");
 }
 
 int runtime_online_mode_private_speed(void) { return private_speed_selected; }
 int runtime_online_mode_itemless_collision(void) { return private_collision_selected; }
 int runtime_online_mode_private_nsane(void) { return private_nsane_selected; }
+int runtime_online_mode_private_elimination(void) { return private_elimination_selected; }
 
 static void *pointer_at(const void *object, size_t offset) {
     void *pointer;
@@ -478,6 +531,7 @@ static void ABI peer_customization(void *self, unsigned char *message) {
         void *no_outfit = NULL; /* the mod's outfit does not exist either */
         memcpy(message + 0x90, &no_outfit, sizeof no_outfit);
     }
+    if (fields >= 8 && system_data) runtime_known_look(*system_data, message);
     original_peer_customization(self, message);
 }
 
@@ -543,6 +597,7 @@ static int friendly_race_entities(unsigned char *target, unsigned char *attacker
 }
 
 static int ABI kart_damage(unsigned char *component, unsigned kind, void **source, unsigned char flags) {
+    if (component && runtime_online_mode_departed_kart(pointer_at(component,0x18))) return 1;
     if (private_single_race_active &&
         friendly_race_entities(pointer_at(component, 0x18), source ? handle_object(source) : NULL))
         return 1; /* Native damage-rejected result, before any hit side effects. */
@@ -552,6 +607,7 @@ static int ABI kart_damage(unsigned char *component, unsigned kind, void **sourc
 typedef void (ABI *ClockTarget)(unsigned char *, unsigned char *, void *);
 static ClockTarget original_clock_target;
 static void ABI clock_target(unsigned char *component, unsigned char *target, void *effect) {
+    if (runtime_online_mode_departed_kart(target)) return;
     if (!private_single_race_active ||
         !friendly_race_entities(target, handle_object((void **)(component + 0x28))))
         original_clock_target(component, target, effect);
@@ -788,11 +844,13 @@ static unsigned char ranked_previous_ai;
 static unsigned char **cutscene_manager;
 static unsigned char *ranked_cutscene_owner;
 static unsigned char ranked_previous_skip;
-static int ranked_intro_active;
+/* The Ranked menu is active during matchmaking too. Only a track load turns
+ * on race settings, and a new session or a return to the lobby ends them. */
+static int ranked_track_active;
 
 static void ranked_intro_skip(void) {
     unsigned char *manager = cutscene_manager ? *cutscene_manager : NULL;
-    const int active = ranked_intro_active && runtime_ranked_active();
+    const int active = ranked_track_active && runtime_ranked_active();
     if (ranked_cutscene_owner && (!active || manager != ranked_cutscene_owner)) {
         if (manager == ranked_cutscene_owner) manager[0x7a] = ranked_previous_skip;
         ranked_cutscene_owner = NULL;
@@ -806,8 +864,29 @@ static void ranked_intro_skip(void) {
     manager[0x7a] = 1;
 }
 
+/* A late arrival or departure can change human count after native has
+ * built 8-N AI records. Ranked races only use humans. Enable this rule
+ * for a mismatched final grid, never while receiving its initial records. */
+static unsigned char *ranked_grid_owner;
+static void ranked_grid_ai(unsigned char *settings,int humans,int reserved,int final) {
+    if (ranked_grid_owner && ranked_grid_owner!=settings) ranked_grid_owner=NULL;
+    if (!settings) return;
+    if (final && humans>0 && humans<=8 && reserved>=0 && reserved<=8 && humans+reserved!=8) {
+        if (settings[0x10]) {
+            ranked_grid_owner=settings;
+            settings[0x10]=0;
+            printf("Ranked grid: using human-only start (%d humans, %d old AI slots)\n",humans,reserved);
+        }
+    } else if (ranked_grid_owner) {
+        settings[0x10]=1;
+        ranked_grid_owner=NULL;
+    }
+}
 static void ranked_race_rules(int active) {
+    ranked_track_active = active;
+    runtime_ranked_speed_set(active);
     unsigned char *settings = race_settings ? *race_settings : NULL;
+    ranked_grid_ai(settings,0,0,0);
     if (ranked_settings_owner && (!active || settings != ranked_settings_owner)) {
         if (settings == ranked_settings_owner) {
             memcpy(settings + 0x0c, &ranked_previous_laps, 4);
@@ -821,20 +900,30 @@ static void ranked_race_rules(int active) {
         memcpy(&ranked_previous_laps, settings + 0x0c, 4);
         ranked_previous_ai = settings[0x10];
     }
-    const int laps = 5;
+    /* Ranked Normal 5 laps, Ranked Itemless 3 (the user, 25/11): the server checks the laps' order,
+     * up to 7, not their number (ranked_consensus.go). */
+    const int laps = runtime_public_itemless_active() ? 3 : 5;
     memcpy(settings + 0x0c, &laps, 4);
     settings[0x10] = 0;
 }
 
+/* The native lobby reserves 8 minus the human count in persistent
+ * racer records. Turning off _wantAI while it is receiving those records
+ * resets the list on each arrival. The start check then rejects the grid.
+ * Apply Ranked overrides only from map load through the end of that race. */
+static void refresh_ranked_track_settings(void) {
+    if (ranked_track_active && runtime_ranked_active()) ranked_race_rules(1);
+}
+
 static uintptr_t ABI map_ranked_race_settings(unsigned char *settings) {
     uintptr_t result = original_map_race_settings(settings);
-    if (runtime_ranked_active()) ranked_race_rules(1);
+    refresh_ranked_track_settings();
     return result;
 }
 
 static uintptr_t ABI set_ranked_laps(void *context, void *pins) {
     uintptr_t result = original_set_laps(context, pins);
-    if (runtime_ranked_active()) ranked_race_rules(1);
+    refresh_ranked_track_settings();
     return result;
 }
 
@@ -860,6 +949,8 @@ void runtime_online_mode_new_session(void) {
     team_result_count = team_results_pending = team_score_opened = team_score_finished = team_effects_played = 0;
     finish_order_count = cup_total_count = cup_result_count = private_grid_count = 0; ranked_report_count = 0;
     race_identity_count = 0;
+    migrated_seed = 0;
+    pending_driver = NULL;
     ranked_score_started = ranked_score_phase = ranked_score_finished = 0;
     if (race_manager && *race_manager) {
         unsigned char *manager = *race_manager;
@@ -946,7 +1037,7 @@ static void ABI collision_settings_received(unsigned char *event) {
         private_collision_selected = 0;
     }
     receive_race_settings(event);
-    if (runtime_ranked_active()) ranked_race_rules(1);
+    refresh_ranked_track_settings();
     memcpy(event + 0x40, &encoded, 4);
 }
 static void ABI private_settings_sending(unsigned char *event) {
@@ -1004,14 +1095,17 @@ static void ABI load_private_map(const char *map, int reason) {
     finish_order_count = 0;
     ranked_report_count = 0;
     race_identity_count = 0;
+    migrated_seed = 0;
+    pending_driver = NULL;
     cup_timer_pending = 0;
     runtime_nsane_map_loading(map);
     runtime_race_options_map_loading(map);
+    runtime_elimination_map_loading(map);
     clear_team_selector();
     normalize_race_teams();
     const int team_return = team_ranking_project && map &&
         !strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby");
-    const int ranked_return = (runtime_ranked_active() || ranked_intro_active) && map &&
+    const int ranked_return = (runtime_ranked_active() || ranked_track_active) && map &&
         !strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby");
     int next_mode = 0;
     if (race_manager && *race_manager) memcpy(&next_mode, (unsigned char *)*race_manager + 0xd40, 4);
@@ -1020,7 +1114,8 @@ static void ABI load_private_map(const char *map, int reason) {
         strcasecmp(map, "octane/octane_startscreen/octane_startscreen");
     if (private_single_race_active)
         printf("Native private race: loading %s mode=%s teams=%d\n", map,
-               runtime_speed_race_active() ? "ITEMLESS" : runtime_nsane_race_active() ? "N.SANE" : "NORMAL",
+               runtime_speed_race_active() ? "ITEMLESS" : runtime_nsane_race_active() ? "N.SANE" :
+               runtime_elimination_mode_enabled() ? "ELIMINATION" : "NORMAL",
                race_settings && *race_settings ? *(int *)(*race_settings + 0x28) : 1);
     const int incomplete_cup_return = private_cup_race_active && !cup_final_results_ready &&
         map && !strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby");
@@ -1090,8 +1185,7 @@ static void ABI load_private_map(const char *map, int reason) {
     if (ai_asset_reuse_branch && memcmp(ai_asset_reuse_branch, reuse, sizeof native_ai_asset_reuse) &&
         !write_code(ai_asset_reuse_branch, reuse, sizeof native_ai_asset_reuse))
         fputs("Native private CUP: could not enable fresh AI driver loading\n", stderr);
-    ranked_race_rules(!lobby && runtime_ranked_active());
-    ranked_intro_active = !lobby && runtime_ranked_active();
+    ranked_race_rules(map && *map && !lobby && runtime_ranked_active());
     ranked_intro_skip();
     original_load_map(map, reason);
     if (incomplete_cup_return || team_return || ranked_return) {
@@ -1214,9 +1308,15 @@ static void ABI open_race_project(void **result, void *manager, const char *name
         printf("Online UI: opened %s project=%p root=%p flags=%x alpha=%g\n",
                name, project, root, flags, (double)alpha);
     }
+    if (name && !strcmp(name, "Octane_Lobby_Main"))
+        assign_handle((unsigned char *)&lobby_main_project, result ? *result : NULL);
     if (name && !strcasecmp(name, "Octane_Lobby_Timer")) {
+        unsigned char *previous=handle_object(&lobby_timer_project);
+        forget_lobby_timer();
         assign_handle((unsigned char *)&lobby_timer_project, result ? *result : NULL);
-        printf("Online UI: lobby timer opened (%p)\n", (void *)handle_object(&lobby_timer_project));
+        unsigned char *current=handle_object(&lobby_timer_project);
+        if (current && current!=previous) ++lobby_timer_generation;
+        printf("Online UI: lobby timer opened (%p)\n", (void *)current);
     }
     if (name && !strcasecmp(name, "Octane_LobbyMembers")) {
         team_preview_manager = manager;
@@ -1306,6 +1406,23 @@ static int refresh_cup_title(unsigned char *row, const char *title, int depth) {
 
 static void synchronize_finish_time(unsigned char *racer);
 static void name_color_project(unsigned char *project);
+/* The Leaderboards screen's project, from its focused row (gpu/shim/bbport_graphics_tab.cpp). */
+static void *leaderboards_project;
+void runtime_online_mode_leaderboards(void *project) {
+    if (!project || handle_object(&leaderboards_project) == project) return;
+    assign_handle((unsigned char *)&leaderboards_project, NULL);
+    make_handle(&leaderboards_project, project);
+}
+void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds);
+int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn);
+/* Octane_Lobby_Matchmaking_Root handles this notification by resetting
+ * focus and playing MapVoteInfoBoxOut and HideSelectedMap. The old peer
+ * session disbands even when the same Ranked room remains admitted. */
+static int ranked_panel_reset(const char *name,int public_project) {
+    return public_project && name && (!strcmp(name,"CGuiEventLobbyDisbanded") ||
+        !strcmp(name,"CGuiEventCloseMatchMakingLobby"));
+}
+static void ranked_rows_replaced(void);
 static void ABI cup_project_event(void *self, void *event) {
     if (private_cup_race_active &&
         (self==handle_object(&cup_finish_project) || self==handle_object(&cup_ranking_project))) {
@@ -1323,20 +1440,61 @@ static void ABI cup_project_event(void *self, void *event) {
         ranked_score_finished = 1;
     if (self == handle_object(&lobby_members_project) || self == handle_object(&hof_project) ||
         self == handle_object(&ranked_score_project) || self == handle_object(&matchmaking_project) ||
-        self == handle_object(&lobby_timer_project)) {
+        self == handle_object(&lobby_timer_project) || self == handle_object(&lobby_main_project) ||
+        self == handle_object(&leaderboards_project)) {
         void *kind = event_type(event);
         const char *name = kind ? pointer_at(kind, 0x10) : NULL;
+        if (self == handle_object(&matchmaking_project) && name) {
+            if (!strcmp(name,"igGuiEventProjectGainFocus")) ranked_back_refresh = 1;
+            if (!strcmp(name,"igGuiEventProjectUnload")) ranked_back_hidden = ranked_back_refresh = 0;
+        }
+        /* Some layouts dispatch Back directly to the root before placeables. */
+        if (name && self == handle_object(&matchmaking_project) && !matchmaking_private_project &&
+            (!strcmp(name, "igGuiEventProjectInputPressed") || !strcmp(name, "igGuiEventProjectInputRepeated"))) {
+            int signal;
+            memcpy(&signal, (unsigned char *)event + 0x18, sizeof signal);
+            if (signal == 9 && runtime_online_mode_ranked_exit_locked()) return;
+        }
+        /* The members and timer projects can receive the same teardown
+         * before the map panel. A genuine Back, kick, room loss, race or
+         * project unload must still follow its normal route. */
+        const int public_panel=!matchmaking_private_project && !ranked_track_active &&
+            (self==handle_object(&matchmaking_project) || self==handle_object(&lobby_timer_project) ||
+             self==handle_object(&lobby_members_project) || self==handle_object(&lobby_main_project));
+        /* Either event can precede the election, including on a child
+         * panel between two root handles. Once the grid is committed the
+         * native load owns these events, even during the late-packet guard. */
+        if (ranked_panel_reset(name,public_panel) && runtime_public_vote_transport_close()) {
+            if (self==handle_object(&matchmaking_project)) {
+                ++matchmaking_project_generation;
+                printf("Ranked lobby: kept room %" PRIu64 " and ballot through %s\n",runtime_public_room(),name);
+            }
+            return;
+        }
         if (name && !strcmp(name, "igGuiEventProjectUnload")) {
-            if (self == handle_object(&lobby_timer_project))
+            if (self == handle_object(&lobby_timer_project)) {
+                forget_lobby_timer();
                 assign_handle((unsigned char *)&lobby_timer_project, NULL);
-            if (self == handle_object(&matchmaking_project))
+            }
+            if (self == handle_object(&lobby_main_project)) {
+                ++lobby_project_generation;
+                assign_handle((unsigned char *)&lobby_main_project,NULL);
+            }
+            if (self == handle_object(&matchmaking_project)) {
+                ++lobby_project_generation;
                 assign_handle((unsigned char *)&matchmaking_project,NULL);
+            }
             if (self == handle_object(&ranked_score_project)) {
                 assign_handle((unsigned char *)&ranked_score_project, NULL);
                 ranked_score_phase = ranked_score_finished = 0;
             }
             /* Release before the domain removes the scripts backing these projects. */
+            if (self == handle_object(&leaderboards_project)) {
+                assign_handle((unsigned char *)&leaderboards_project, NULL);
+                runtime_ttrun_focus(0, NULL, 0.0f);
+            }
             if (self == handle_object(&lobby_members_project)) {
+                ranked_rows_replaced();
                 hidden_lobby_members_root = NULL;
                 assign_handle((unsigned char *)&lobby_members_project, NULL);
             }
@@ -1345,6 +1503,8 @@ static void ABI cup_project_event(void *self, void *event) {
                 assign_handle((unsigned char *)&hof_project, NULL);
                 hof_legend_list = -1;
             }
+            original_project_event(self, event);
+            return; /* Native unloading may have destroyed the owner and its scripts. */
         }
     }
     const int team_finish = team_race_ui_owner && event_type(event) == *race_finished_type;
@@ -1390,7 +1550,9 @@ static void ABI cup_project_event(void *self, void *event) {
             if (panel && panel != self) original_project_event(panel, event);
         }
     }
+    const unsigned generation = lobby_project_generation;
     original_project_event(self, event);
+    if (generation != lobby_project_generation) return; /* nested unload */
     if (private_cup_race_active && self==handle_object(&cup_ranking_project)) {
         unsigned char *cup=current_cup();
         const char *title=cup ? pointer_at(cup,0x30) : NULL;
@@ -1481,7 +1643,7 @@ static void ABI reset_racer_pool(unsigned char *pool) {
 
 static void ABI spawn_cup_ai(unsigned char *manager) {
     if (runtime_ranked_active()) {
-        ranked_race_rules(1);
+        refresh_ranked_track_settings();
         return;
     }
     unsigned char *pool = native_racer_pool ? *native_racer_pool : NULL;
@@ -1555,7 +1717,8 @@ int runtime_online_mode_departed_kart(void *entity) {
     for (int i=0;items && count<=8 && i<count;++i) {
         unsigned char *racer=items[i];
         const struct RaceIdentity *saved=saved_race_identity(racer);
-        if (saved && saved->report.dc && handle_object((void **)(racer+0x20))==entity) return 1;
+        if (saved && __atomic_load_n(&saved->report.dc,__ATOMIC_ACQUIRE) &&
+            handle_object((void **)(racer+0x20))==entity) return 1;
     }
     return 0;
 }
@@ -1623,6 +1786,10 @@ static int result_racer_id(unsigned char *racer) {
     }
     return -1;
 }
+
+/* runtime_elimination.c: the host's id of a racer (the same on every PC), and whether a private room's single race is on. */
+int runtime_online_racer_id(void *racer) { return racer ? result_racer_id(racer) : -1; }
+int runtime_online_private_single_race(void) { return private_single_race_active; }
 
 static unsigned char ABI racer_ahead(unsigned char *a, unsigned char *b) {
     const unsigned char ahead = original_racer_ahead(a, b);
@@ -1714,9 +1881,220 @@ static int lap_finish_stamp(unsigned char *racer, int *laps, int stamps[7]) {
     if (laps) *laps = times && completed > 0 ? completed : 0;
     for (int i = 0; stamps && i < 7; ++i) stamps[i] = times && i < completed ? times[i] : 0;
     if (!times || required < 1 || required > 7 || completed < required) return 0;
+    if (ranked_track_active && completed != required) return 0;
     for (int i = 0; i < required; ++i)
         if (times[i] <= 0 || (i && times[i] <= times[i - 1])) return 0;
     return times[required - 1];
+}
+
+/* Record the actual cumulative samples. A late finish flag or a duplicated
+ * lap can otherwise look like a normal fifth crossing in the client log. */
+static void trace_ranked_laps(unsigned char *racer,const char *stage,int lap) {
+    if (!ranked_track_active || !racer) return;
+    const struct RaceIdentity *saved=saved_race_identity(racer);
+    if (!saved || !saved->key.human) return;
+    int n=0, stamps[7], current=0;
+    const int finish=lap_finish_stamp(racer,&n,stamps);
+    memcpy(&current,racer+0x4c,4);
+    fprintf(stderr,"Ranked laps: %s pid=%llu local=%u dropped=%d event=%d current=%d count=%d "
+            "ticks=[%d,%d,%d,%d,%d,%d,%d] validated=%d\n",stage,
+            (unsigned long long)saved->key.online_id,(unsigned)racer[0xb0],saved->report.dc,
+            lap,current,n,stamps[0],stamps[1],stamps[2],stamps[3],stamps[4],stamps[5],stamps[6],finish);
+}
+
+/* The local checkpoint recorder and the remote message handler have
+ * different semantics. Never treat a temporarily simulated peer as "me". */
+static int split_required(void) {
+    int n=0;
+    if (ranked_track_active && race_settings && *race_settings)
+        memcpy(&n,*race_settings+12,4);
+    return n==3 || n==5 ? n : 0;
+}
+
+static int split_identity(const struct RaceIdentity *s) {
+    if (!s || !s->racer || !s->key.human || !s->key.online_id || s->report.dc) return 0;
+    unsigned char *p=handle_object((void **)(s->racer+0x10));
+    if (!p || p[0xe8]) return 0;
+    uint64_t pid;
+    unsigned slot;
+    memcpy(&pid,p+0xa8,8);
+    memcpy(&slot,p+0x20,4);
+    return pid==s->key.online_id && (slot<=7)==!!s->report.self;
+}
+
+static void capture_local_split(struct RaceIdentity *s,int lap) {
+    const int required=split_required();
+    if (!s || !s->report.self || !s->racer[0xb0] || !split_identity(s) ||
+        lap<1 || lap>required || lap<=s->splits.count || finish_order_count || ranked_report_count) return;
+    int current, tick;
+    memcpy(&current,s->racer+0x4c,4);
+    memcpy(&tick,s->racer+0x98,4);
+    /* This clock value is written by the checkpoint before it tries to
+     * append. Retain it even if a connection swap lost an earlier list entry. */
+    if (current!=lap+1 || tick<=0) return;
+    if (lap!=s->splits.count+1) {
+        /* This driver joined the observer late. Recover only an exact
+         * native prefix ending at this locally recorded checkpoint. */
+        int n=0, stamps[7];
+        lap_finish_stamp(s->racer,&n,stamps);
+        if (n!=lap || stamps[lap-1]!=tick || stamps[0]<=0 ||
+            memcmp(stamps,s->splits.ticks,(size_t)s->splits.count*sizeof(int))) return;
+        for (int i=1;i<lap;++i) if ((int64_t)stamps[i]-stamps[i-1]<8192) return;
+        memcpy(s->splits.ticks,stamps,(size_t)(lap-1)*sizeof(int));
+    }
+    if (lap>1 && (int64_t)tick-s->splits.ticks[lap-2]<8192) return;
+    s->splits.ticks[lap-1]=tick;
+    s->splits.count=lap;
+    pending_driver=s;
+}
+
+/* Avoid taking networking locks from a native checkpoint callback. A
+ * temporary absence of a room during the switch cannot erase a crossing. */
+static void publish_pending_split(void) {
+    struct RaceIdentity *s=pending_driver;
+    if (!s || !ranked_track_active || !s->splits.count) return;
+    uint64_t room=0, seed=runtime_ranked_vote_seed();
+    int mode=0;
+    if (!seed || !runtime_ranked_session(&room,&mode) || !room || split_required()!=(mode ? 3 : 5)) return;
+    if (runtime_public_lap_submit(room,seed,s->splits.ticks,s->splits.count)) pending_driver=NULL;
+}
+
+/* A packet can arrive before or after its driver's next heartbeat. Record
+ * both arrivals, without ever manufacturing an observation from the reply. */
+static int split_seen(const struct RankedSplits *sp,int tick) {
+    for (int i=0;i<sp->observations;++i) if (sp->observed[i]==tick) return 1;
+    return 0;
+}
+
+int runtime_online_hold_crossing(unsigned char *racer,int lap,int network_event) {
+    const int required=split_required();
+    if (!required || !racer || lap<2 || finish_order_count || ranked_report_count) return 0;
+    struct RaceIdentity *s=saved_race_identity(racer);
+    if (!s || !s->key.human || s->report.self) return 0;
+    struct RankedSplits *sp=&s->splits;
+    /* During takeover a remote kart can very briefly run local checkpoint
+     * code. Its driver is the only one allowed to supply a new crossing. */
+    if (!network_event && racer[0xb0]) return migrated_seed && lap>=required+1;
+    if (!split_identity(s)) return migrated_seed && lap>=required+1;
+    unsigned char *list=pointer_at(racer,0x90);
+    int n=0;
+    if (list) memcpy(&n,list+12,4);
+    const int *ticks=list && n>0 && n<=8 ? pointer_at(list,0x20) : NULL;
+    const int tick=ticks ? ticks[n-1] : 0;
+    if (network_event && tick>0 && !split_seen(sp,tick) && sp->observations<8)
+        sp->observed[sp->observations++]=tick;
+    if (sp->count==required && split_seen(sp,sp->ticks[required-1]))
+        sp->final_observed=sp->ticks[required-1];
+    /* The native receiver already incremented +0x4c and appended this
+     * message. Undo a repeated stamp or two reports of one crossing less
+     * than a second apart. Do not roll back an untimed start event. */
+    if (network_event && ticks && n>1 && tick>0 && ticks[n-2]>0 &&
+        (int64_t)tick-ticks[n-2]<8192) {
+        int current;
+        memcpy(&current,racer+0x4c,4);
+        if (current==lap) {
+            --current;
+            --n;
+            memcpy(racer+0x4c,&current,4);
+            memcpy(list+12,&n,4);
+            fprintf(stderr,"Ranked splits: pid=%" PRIu64 " duplicate %d after %d suppressed\n",
+                    s->key.online_id,tick,ticks[n-1]);
+        }
+        return 1;
+    }
+    if (!migrated_seed) return 0;
+    /* Correct an already-delivered heartbeat racing the native packet. */
+    if (sp->count && tick>0 && tick<=sp->ticks[sp->count-1]) {
+        const int current=sp->count+1;
+        memcpy(racer+0x4c,&current,4);
+    }
+    if (lap<required+1) return 0;
+    if (sp->delivered || racer[0x8c]) return 1;
+    if (sp->final_observed && lap==required+1 && tick==sp->final_observed) return 0;
+    fprintf(stderr,"Ranked splits: holding remote finish pid=%" PRIu64 " driver=%d/%d local=%d tick=%d\n",
+            s->key.online_id,sp->count,required,n,tick);
+    return 1;
+}
+
+void runtime_online_lap_sync(uint64_t room,uint64_t seed,uint64_t pid,const int *ticks,int count) {
+    const int required=split_required();
+    if (!room || !seed || !pid || !ticks || count<1 || count>required ||
+        finish_order_count || ranked_report_count || !runtime_replay_race_active()) return;
+    uint64_t current_room=0;
+    int mode=0;
+    if (!runtime_ranked_session(&current_room,&mode) || current_room!=room ||
+        seed!=runtime_ranked_vote_seed() || (migrated_seed && seed!=migrated_seed) ||
+        required!=(mode ? 3 : 5)) return;
+    for (int i=0;i<count;++i)
+        if (ticks[i]<=0 || (i && (int64_t)ticks[i]-ticks[i-1]<8192)) return;
+    const float clock=rr_race_clock();
+    if (!(clock>0 && clock+1.0f>=(float)ticks[count-1]/8192.0f)) return;
+    struct RaceIdentity *s=NULL;
+    for (int i=0;i<race_identity_count;++i) if (race_identity[i].key.online_id==pid) {
+        if (s) return;
+        s=&race_identity[i];
+    }
+    if (!s) return;
+    unsigned char *list=racer_manager && *racer_manager ? pointer_at(*racer_manager,0x10) : NULL;
+    int n=list ? *(int *)(list+12) : 0;
+    void **items=list ? pointer_at(list,0x20) : NULL;
+    if (!items || n<1 || n>8) return;
+    int found=0;
+    for (int i=0;i<n;++i) found+=items[i]==s->racer;
+    if (found!=1 || !split_identity(s)) return;
+    struct RankedSplits *sp=&s->splits;
+    if (count<sp->count || memcmp(ticks,sp->ticks,(size_t)sp->count*sizeof(int))) return;
+    if (s->report.self && count!=sp->count) return;
+    migrated_seed=seed;
+    if (s->report.self || s->racer[0xb0] || sp->delivered) return;
+    unsigned char *racer=s->racer;
+    if (count>sp->count) {
+        memcpy(sp->ticks,ticks,(size_t)count*sizeof(int));
+        sp->count=count;
+        fprintf(stderr,"Ranked splits: room=%" PRIu64 " pid=%" PRIu64 " driver=%d/%d tick=%d\n",
+                room,pid,count,required,ticks[count-1]);
+    }
+    const int last=ticks[count-1];
+    if (count==required && split_seen(sp,last)) sp->final_observed=last;
+    if (racer[0x8c]) return;
+    int current;
+    memcpy(&current,racer+0x4c,4);
+    /* Do not wind back a real packet still waiting for its heartbeat. */
+    int ahead=0;
+    for (int i=0;i<sp->observations;++i) if ((int64_t)sp->observed[i]-last>=8192) ahead=1;
+    if (current>0 && (current<count+1 || (!ahead && current>count+1))) {
+        const int target=count+1;
+        memcpy(racer+0x4c,&target,4);
+    }
+    if (count!=required) return;
+    /* Use the actual finish event for the current world. If the native
+     * packet was lost, a complete driver sequence may resume play after
+     * our clock reaches the same point. It still supplies no scoring vote. */
+    if (!sp->final_observed && clock<(float)last/8192.0f) return;
+    fprintf(stderr,"Ranked splits: continuing pid=%" PRIu64 " finish=%d observed=%d\n",
+            pid,last,sp->final_observed);
+    sp->delivered=1;
+    if (!runtime_elimination_confirm_remote(racer)) sp->delivered=0;
+}
+
+/* Only original local checkpoints and matching timestamps actually seen
+ * on this PC can repair a report damaged by a migration. */
+static int split_finish(const struct RaceIdentity *s,int *n,int stamps[7]) {
+    int time=lap_finish_stamp(s->racer,n,stamps);
+    const int required=split_required();
+    if (!required || !migrated_seed || s->report.dc) return time;
+    const struct RankedSplits *sp=&s->splits;
+    if (s->report.self) {
+        if (sp->count!=required) return sp->count ? 0 : time;
+        if (n) *n=required;
+        if (stamps) {
+            memset(stamps,0,7*sizeof(int));
+            memcpy(stamps,sp->ticks,(size_t)required*sizeof(int));
+        }
+        return sp->ticks[required-1];
+    }
+    if (sp->count<required) return 0;
+    return sp->final_observed;
 }
 
 void runtime_online_mode_racer_left(uint64_t pid) {
@@ -1724,11 +2102,54 @@ void runtime_online_mode_racer_left(uint64_t pid) {
     for (int i=0;i<race_identity_count;++i) {
         struct RaceIdentity *saved=&race_identity[i];
         if (saved->key.online_id!=pid || saved->report.dc) continue;
-        saved->report.dc=1;
+        trace_ranked_laps(saved->racer,"drop",0);
         /* Freeze human lap evidence before native conversion lets an AI drive this kart. */
-        saved->report.time=lap_finish_stamp(saved->racer,&saved->report.laps,saved->report.stamps);
+        saved->report.time=split_finish(saved,&saved->report.laps,saved->report.stamps);
         saved->report.finished=saved->report.time>0;
+        __atomic_store_n(&saved->report.dc,1,__ATOMIC_RELEASE);
     }
+}
+
+/* During a host switch native player removal may mark a surviving guest dropped
+ * repeatedly. Only the verified returning peer can invalidate that snapshot.
+ * Never rewrite a captured finish order or infer a rejoin from a grid slot. */
+int runtime_online_mode_racer_rejoined(uint64_t pid, void *racer) {
+    if (!pid || !racer || finish_order_count || ranked_report_count ||
+        !runtime_public_match_active() ||
+        !(runtime_replay_race_active() || runtime_online_mode_race_running())) return 0;
+    struct RaceIdentity *saved=saved_race_identity(racer);
+    if (!saved || !saved->key.human || saved->report.self || saved->key.online_id!=pid) return 0;
+    for (int i=0;i<race_identity_count;++i)
+        if (&race_identity[i]!=saved && race_identity[i].key.online_id==pid) return 0;
+
+    unsigned char *list=racer_manager && *racer_manager ? pointer_at(*racer_manager,0x10) : NULL;
+    int count=list ? *(int *)(list+12) : 0;
+    void **items=list ? pointer_at(list,0x20) : NULL;
+    if (!items || count<1 || count>8) return 0;
+    int found=0;
+    for (int i=0;i<count;++i) if (items[i]==racer) ++found;
+    if (found!=1) return 0;
+    unsigned char *row=racer;
+    unsigned char *player=handle_object((void **)(row+0x10));
+    if (!player) return 0;
+    uint64_t current;
+    unsigned controller;
+    memcpy(&current,player+0xa8,8);
+    memcpy(&controller,player+0x20,4);
+    if (current!=pid || controller<=7) return 0;
+    /* The native disconnect can leave the racer locally simulated even after
+     * its kart is back under the returning peer's authority. Restore the
+     * original remote role independently of the player's dropped flag. */
+    const int dropped=saved->report.dc || player[0xe8];
+    if (!dropped && !row[0xb0]) return 0;
+    row[0xb0]=0;
+    trace_ranked_laps(row,"rejoin",0);
+    if (!dropped) return 1;
+    player[0xe8]=0; /* CPlayer::_isDropped, not the adjacent lobby-ready byte. */
+    saved->report.time=saved->report.finished=saved->report.laps=0;
+    memset(saved->report.stamps,0,sizeof saved->report.stamps);
+    __atomic_store_n(&saved->report.dc,0,__ATOMIC_RELEASE);
+    return 1;
 }
 
 /* The Ranked report as it was when the results came (docs/RANKED_ENDRACE_DESYNC_FIX.md, phase 1):
@@ -1751,8 +2172,12 @@ static void freeze_ranked_report(void **items, int count, const struct CupTotal 
             memset(r, 0, sizeof *r);
             if (strlen(name) >= sizeof r->name) break;
             strcpy(r->name, name);
-            r->time = lap_finish_stamp(racer, &r->laps, r->stamps);
-            r->finished = r->time > 0 || team_racer_finished(racer);
+            r->time = saved ? split_finish(saved,&r->laps,r->stamps) :
+                lap_finish_stamp(racer, &r->laps, r->stamps);
+            /* A native finish flag alone gave a zero-time finish on six
+             * records in a five-lap race. Require a valid split sequence. */
+            trace_ranked_laps(racer,"results",0);
+            r->finished = r->time > 0 || (!ranked_track_active && team_racer_finished(racer));
             r->self = saved ? saved->report.self : racer[0xb0] != 0;
             if (saved && saved->report.dc) *r=saved->report;
             r->pos = rank + 1;   /* the on-screen position: AIs keep their slots */
@@ -1791,19 +2216,24 @@ static int capture_finish_order(unsigned char *event) {
         /* CUP awards and cumulative standings use the validated host order. */
         const struct RaceIdentity *saved=saved_race_identity(items[i]);
         times[position] = private_cup_race_active ? 0 : saved && saved->report.dc ?
-            saved->report.time : lap_finish_stamp(items[i], NULL, NULL);
+            saved->report.time : saved ? split_finish(saved,NULL,NULL) : lap_finish_stamp(items[i], NULL, NULL);
     }
     /* Correct delayed finish messages only when both racers have complete lap records.
-     * A missing remote timestamp is not proof of DNF: keep its host position. */
-    for (int i = 1; i < count; ++i)
-        for (int j = i; j > 0 && times[j] > 0 && times[j - 1] > 0 && times[j] < times[j - 1]; --j) {
-            const struct CupTotal key = order[j];
-            const int time = times[j];
-            order[j] = order[j - 1], times[j] = times[j - 1];
-            order[j - 1] = key, times[j - 1] = time;
-            printf("Race results: player %d (%d) ahead of player %d (%d): the host had them the other "
-                   "way round\n", key.id, time, order[j].id, times[j]);
-        }
+     * A missing remote timestamp is not proof of DNF: it never moves anyone on its own. But it must not
+     * stand between two known times either: after a host change the last finisher's time can still be on
+     * its way, and the winner stayed behind it, 6th with the best time. */
+    for (int i = 1; i < count; ++i) {
+        int j = 0;
+        while (j < i && !(times[i] > 0 && times[j] > times[i])) ++j;
+        if (j == i) continue;
+        const struct CupTotal key = order[i];
+        const int time = times[i];
+        printf("Race results: player %d (%d) ahead of player %d (%d): the host had them the other "
+               "way round\n", key.id, time, order[j].id, times[j]);
+        memmove(order + j + 1, order + j, (size_t)(i - j) * sizeof order[0]);
+        memmove(times + j + 1, times + j, (size_t)(i - j) * sizeof times[0]);
+        order[j] = key, times[j] = time;
+    }
     for (int i=count-2;i>=0;--i) {
         int dropped=0;
         for (int k=0;k<race_identity_count;++k)
@@ -1829,6 +2259,15 @@ int runtime_online_mode_ranked_order(struct runtime_ranked_racer *out, int max) 
     return ranked_report_count;
 }
 
+/* The room's host for the team data (points, kept teams, track draw): this player does not follow another's room.
+ * room_host() reads the network session, which kept the previous room's role after the players swapped hosts
+ * (21/11: one player had hosted, then joined the other's room, and both took the other's part). */
+static int team_room_host(void) { return !runtime_room_mode_following(); }
+
+static void draw_results(void);   /* the track draw (Tacho), below */
+static int draw_series_won;
+static int draw_shown_count, draw_shown_next;
+
 /* Freeze the final snapshot once, after native result handling. Late lap or
  * finish callbacks cannot turn a timed-out racer into a scoreboard finisher. */
 static void apply_team_results(unsigned char *event) {
@@ -1850,6 +2289,7 @@ static void apply_team_results(unsigned char *event) {
     int totals[4] = {0};
     struct CupTotal results[8] = {0};
     int rank_team[8] = {0};
+    const char *rank_name[8] = {0};     /* a person's nickname; a bot has none */
     unsigned occupied = 0, finished_mask = 0;
     for (int i = 0; i < count; ++i) {
         unsigned char *racer = items[i];
@@ -1872,6 +2312,7 @@ static void apply_team_results(unsigned char *event) {
         if (position < 0) return;
         occupied |= 1u << position;
         rank_team[position] = team;
+        if (player) rank_name[position] = pointer_at(player, 0x68);
         results[position] = key;
         results[position].finish_position = position + 1;
         const int finished=guest ? !!(authoritative & (1u << position)) : team_racer_finished(racer);
@@ -1899,6 +2340,12 @@ static void apply_team_results(unsigned char *event) {
     for (int t = 0; t < 4; ++t) room_points[t] = room_points_base[t] + totals[t];
     printf("Team lobby: the room's points now %d / %d / %d / %d\n", room_points[0], room_points[1], room_points[2],
            room_points[3]);
+    pthread_mutex_lock(&player_points_lock);
+    for (int i = 0; i < count; ++i)
+        if (results[i].human && rank_name[i] && (uintptr_t)rank_name[i] > 0x10000)
+            rpp_add(&player_points, rank_name[i], rank_team[i], results[i].points);
+    pthread_mutex_unlock(&player_points_lock);
+    draw_results();
     memcpy(team_results, results, sizeof results);
     team_result_count = count;
     team_finished_mask = finished_mask;
@@ -2029,6 +2476,63 @@ static void team_ranking_row(unsigned char *self) {
     }
 }
 
+/* The native result row reads the final lap on bind only. A promoted host
+ * can miss that packet. A later corroborated finish is display-only, never
+ * copied into the local lap array, frozen report, order or score. */
+static void format_split_time(int ticks,char text[16]) {
+    if (ticks>=600*8192) snprintf(text,16,"9:59:99");  /* native display cap for three and five laps */
+    else race_time_text(text,16,(float)ticks/8192.0f);
+}
+
+static int ranked_finish_text(const struct RaceIdentity *saved,
+                              const struct runtime_ranked_result *result, char text[16]) {
+    if (!saved || !saved->key.human || !saved->key.online_id || !saved->racer ||
+        saved->report.self || saved->report.dc || result->finish_count > 8) return 0;
+    for (int i=0; i<result->finish_count; ++i) {
+        if (result->finishes[i].pid != saved->key.online_id) continue;
+        const int ticks=result->finishes[i].ticks;
+        if (ticks<=0 || split_finish(saved,NULL,NULL)) return 0;
+        /* The witness must match any final stamp already confirmed by
+         * this driver's live split stream, including a withheld vote. */
+        int required=split_required();
+        if (migrated_seed && required && saved->splits.count==required &&
+            ticks!=saved->splits.ticks[required-1]) return 0;
+        format_split_time(ticks,text);
+        return 1;
+    }
+    return 0;
+}
+
+static void refresh_ranked_finish(unsigned char *row, struct RaceIdentity *saved) {
+    if (!ranked_track_active || !ranked_report_count || !saved || row[0xd8] || saved->report.dc) return;
+    void *label=pointer_at(row,0xb0);
+    if (!label) return;
+    char text[16];
+    if (migrated_seed) {
+        const int verified=split_finish(saved,NULL,NULL);
+        if (verified>0) {
+            format_split_time(verified,text);
+            set_text(label,text);
+            saved->splits.display=NULL;
+            return;
+        }
+    }
+    if (saved->report.self) return;
+    struct runtime_ranked_result result={0};
+    runtime_ranked_result_copy(&result); /* pending and void can still confirm individual times */
+    if (ranked_finish_text(saved,&result,text)) {
+        set_text(label,text);
+        saved->splits.display=label;
+    } else if (saved->splits.display==label) {
+        if (!split_finish(saved,NULL,NULL)) set_text(label,"-:--:--");
+        saved->splits.display=NULL;
+    } else if (migrated_seed && !split_finish(saved,NULL,NULL) &&
+               lap_finish_stamp(saved->racer,NULL,NULL)) {
+        /* A phantom fifth lap can also survive as text on the native row. */
+        set_text(label,"-:--:--");
+    }
+}
+
 static void ABI ranking_row_event(unsigned char *self, void *event, void *owner) {
     const int team_race = opening_team_race_ui || team_ranking_project != NULL;
     if (team_race) self[0xd8] = 0;
@@ -2050,8 +2554,9 @@ static void ABI ranking_row_event(unsigned char *self, void *event, void *owner)
         if (extras[i]) memcpy(self + 0x98 + i * 8, &extras[i], sizeof extras[i]);
     if (team_race) team_ranking_row(self);
     unsigned char *racer = handle_object((void **)(self+0x78));
-    const struct RaceIdentity *saved=saved_race_identity(racer);
+    struct RaceIdentity *saved=saved_race_identity(racer);
     if (saved && saved->report.dc) set_text(pointer_at(self,0xa8),saved->report.name);
+    if (!team_race) refresh_ranked_finish(self,saved);
     if (!team_race) online_name_badge(pointer_at(self,0xa8),saved || (racer && handle_object((void **)(racer+0x10))!=NULL));
 }
 
@@ -2186,7 +2691,8 @@ static void team_result_rows(unsigned char *row, int depth) {
             else {   /* the team by the color picked in the room (blue, red, green, yellow when nobody picked) */
                 char color_name[24];
                 runtime_online_team_color(best, NULL, color_name, sizeof color_name);
-                snprintf(title, sizeof title, team_wins_format[team_language()], color_name);
+                snprintf(title, sizeof title, (draw_series_won ? draw_wins_format : team_wins_format)[team_language()],
+                         color_name);
             }
             y = -9.0f;   /* up, closer to WINS: room for the points list under it */
             const float white[] = {1, 1, 1, 1};
@@ -2389,9 +2895,49 @@ static void ABI leader_event(unsigned char *self, void *event, void *owner) {
 
 static void colored_name(unsigned char *placeable, int allowed);
 static int name_colors_allowed(void);
+
+/* A player's clan tag in front of the shown name, "(MC) Ryu7w7" (runtime_clan_tags.c, the RyuNET site's clans):
+ * online only, and only for players (human: a bot named as a player gets no tag; 2: a lobby's member row, online
+ * by itself: in_network_game() is still 0 there while the search runs, test 27/11). The name with the voice's
+ * loudspeaker after it is left to the voice (runtime_replay_play.c voice_glyph keeps the tag). */
+int runtime_net_is_online(void);   /* runtime_net.c */
+static int racer_is_player(unsigned char *racer) {
+    return racer && handle_object((void **)(racer + 0x10)) != NULL;
+}
+static void clan_name(unsigned char *placeable, int human) {
+    const char *current = placeable ? pointer_at(placeable, 0x30) : NULL;
+    if (!human || !current || !*current || !runtime_net_is_online()) return;
+    if (human != 2 && (!in_network_game || !in_network_game())) return;
+    const size_t length = strlen(current);
+    if (length > 40 || (length > 4 && !strcmp(current + length - 4, " \xee\x80\x93"))) return;
+    char account[17], label[48];
+    const char *nick = runtime_clan_identity(current, account);
+    runtime_clan_label(nick, label, sizeof label);
+    if (strcmp(label, current)) {
+        set_text(placeable, label);
+        static int told;
+        if (!told && strcmp(label, nick)) { told = 1; printf("Clan tags: shown in game (%s)\n", label); }
+    }
+}
+
+typedef void (ABI *VscDisplayText)(unsigned char *, const char *);
+static VscDisplayText original_display_text;
+static void ABI menu_display_text(unsigned char *placeable, const char *text) {
+    const char *field = placeable ? pointer_at(placeable, 0x28) : NULL;
+    const char *me = field && !strcmp(field, "CurrentUser") ? runtime_np_get_online_name() : NULL;
+    if (me && text && !strcmp(text, me) && runtime_net_is_online()) {
+        char label[48];
+        runtime_clan_label(me, label, sizeof label);   /* the first time asks; the next menu shows it */
+        original_display_text(placeable, label);
+        return;
+    }
+    original_display_text(placeable, text);
+}
+
 static void ABI leader_update(unsigned char *self, unsigned char *owner, float dt) {
     original_leader_update(self, owner, dt);
     team_leader_border(self);
+    clan_name(pointer_at(self, 0x20), racer_is_player(handle_object((void **)(self + 0x88))));
     colored_name(pointer_at(self, 0x20), name_colors_allowed()); /* _playerTagText */
 }
 
@@ -2474,6 +3020,17 @@ static void restore_cup_total(unsigned char *racer) {
  * differ, and its final-time callback can be skipped until race teardown. */
 static void synchronize_finish_time(unsigned char *racer) {
     if (!(private_cup_race_active || runtime_public_match_active()) || !racer[0x8c]) return;
+    const struct RaceIdentity *s=ranked_track_active && migrated_seed ? saved_race_identity(racer) : NULL;
+    if (s && !s->report.dc) {
+        /* The timeout force-finishes even DNFs. Only restore a verified
+         * crossing, and never copy the relayed list into native evidence. */
+        const int required=split_required(), tick=split_finish(s,NULL,NULL);
+        if (required && tick>0) {
+            memcpy(racer+0x68,&required,4);
+            memcpy(racer+0x6c,&tick,4);
+        }
+        return;
+    }
     unsigned char *laps=pointer_at(racer,0x90);
     int required=0, count=0;
     if (race_settings && *race_settings) memcpy(&required,*race_settings+12,4);
@@ -2502,6 +3059,7 @@ static void trace_cup_finish(const char *stage, unsigned char *racer) {
 static void ABI racer_finished(unsigned char *racer, int finished) {
     restore_cup_total(racer);
     const int first_finish=finished && !racer[0x8c];
+    if (first_finish && ranked_track_active) trace_ranked_laps(racer,"native-finish",0);
     restore_finish_position(racer);
     original_finish_racer(racer, finished);
     restore_finish_position(racer);
@@ -2530,7 +3088,11 @@ static void ABI racer_finished(unsigned char *racer, int finished) {
 /* Native lap recording is the checkpoint-validated boundary. Cup AI may
  * keep driving after that final record without the human finish callback. */
 static void ABI record_private_cup_lap(void *self, unsigned char *racer, int lap) {
+    struct RaceIdentity *s=ranked_track_active && racer ? saved_race_identity(racer) : NULL;
+    if (migrated_seed && s && !s->report.self && racer[0xb0]) return;
     original_record_lap(self, racer, lap);
+    if (s && s->report.self) capture_local_split(s,lap);
+    trace_ranked_laps(racer,"crossing",lap);
     if (!private_cup_race_active || !racer || racer[0x8c] || !racer[0xb0] ||
         pointer_at(racer, 0x10)) return;
     unsigned char *entity = handle_object((void **)(racer + 0x20));
@@ -2708,6 +3270,7 @@ static void ABI race_results_received(unsigned char *event) {
 }
 
 static int ABI race_finished(unsigned char *self) {
+    if (runtime_elimination_holds_race(self)) return 0;  /* elimination mode: on until one racer is left */
     unsigned char *manager = racer_manager ? *racer_manager : NULL;
     unsigned char *list = manager ? pointer_at(manager, 0x10) : NULL;
     int count = 0;
@@ -2777,6 +3340,15 @@ static void ABI private_race_timer_done(void) {
 static int room_host(void);
 static QuitToMainMenu original_quit_to_main_menu;
 static unsigned char *quit_image;   /* for the log's caller offsets */
+/* The background Ranked search's direct entry (runtime_public_itemless.c ranked_direct): the race the player is in
+ * (time trial, a race with bots) quit as its pause menu's Quit does, without the party. 1 when asked. */
+int runtime_online_mode_quit_race(void) {
+    QuitToMainMenu quit = original_quit_to_main_menu ? original_quit_to_main_menu : quit_to_main_menu;
+    if (!quit || !race_manager || !*race_manager) return 0;
+    quit(*race_manager, 0, 0, 0, 0);
+    return 1;
+}
+
 static void ABI quit_to_main_menu_hook(void *manager, int a, int b, int with_party, int d) {
     /* In a race the game's private flag (is_private) does not hold: the private race/Cup state and the
      * party's own private flag say it (19/11: is_private() was 0 at this quit). */
@@ -3026,7 +3598,7 @@ static void update_score_card(unsigned char *row, const struct runtime_ranked_re
             if (visible && animation) play_named_gui_animation(row, animation);
         } else if (!strncmp(tag, "OCTR_RESULT_FX_", 15)) {
             const int changed = result->ranked && result->tier != result->tier_before;
-            const int up = !result->ranked || (changed ? result->tier > result->tier_before : result->delta > 0);
+            const int up = changed ? result->tier > result->tier_before : result->delta > 0;
             visible = shown && result->ready && ranked_score_phase == 2 &&
                       !strcmp(tag, up ? "OCTR_RESULT_FX_UP" : "OCTR_RESULT_FX_DOWN");
         } else if (!strcmp(tag, "OCTR_RESULT_TITLE")) {
@@ -3035,11 +3607,8 @@ static void update_score_card(unsigned char *row, const struct runtime_ranked_re
             text = ready ? runtime_ranked_tier_name(result->mode, tier) : "";
         } else if (!strcmp(tag, "OCTR_RESULT_DELTA")) {
             float color[] = {.75f, .84f, .90f, 1};
-            if (!ready || (result->ranked && !result->ready)) snprintf(label, sizeof label, "CALCULATING");
-            else if (!result->ranked) {
-                snprintf(label, sizeof label, "%d / 5", 5 - result->placements);
-                color[0] = 1; color[1] = .86f; color[2] = .44f;
-            } else {
+            if (!result->ready) snprintf(label, sizeof label, "CALCULATING");
+            else {
                 snprintf(label, sizeof label, "%+d MMR", result->delta);
                 if (result->delta) {
                     color[0] = result->delta < 0 ? 1 : .73f;
@@ -3051,7 +3620,10 @@ static void update_score_card(unsigned char *row, const struct runtime_ranked_re
             text = label;
         } else if (!strcmp(tag, "OCTR_RESULT_MMR")) {
             if (ready && result->ranked) snprintf(label, sizeof label, runtime_text("TOTAL %d MMR"), result->mmr);
-            else if (ready) snprintf(label, sizeof label, "PLACEMENT RACES");
+            /* Placement reports include the applied delta but no public
+             * total. Keep the progress on the smaller line below it. */
+            else if (ready) snprintf(label, sizeof label, "%s %d/5",
+                                      runtime_text("PLACEMENT RACES"), 5 - result->placements);
             else label[0] = 0;
             text = label;
         }
@@ -3094,7 +3666,7 @@ static void refresh_ranked_score(void) {
             animation = "PopUpContentOut";
             ranked_result_sound(project, "UI_GrandPrix_Tier_Scroll_out");
         } else {
-            ranked_score_phase = !result.ranked || result.delta ? 2 : 3;
+            ranked_score_phase = result.delta ? 2 : 3;
             if (ranked_score_phase == 2)
                 ranked_result_sound(project, result.delta < 0 ? "UI_GrandPrix_Tier_Scroll_out" :
                                     "UI_GrandPrix_Challenge_Bonus_in");
@@ -3133,18 +3705,486 @@ int runtime_online_mode_race_running(void) {
     memcpy(&state_id, state + 0x144, sizeof state_id);
     return network_race(state_id);
 }
-void runtime_online_mode_note_frame(void) {
-    ranked_intro_skip();
-    team_lobby_frame();
-    if (runtime_online_mode_race_running()) {
-        snapshot_race_identity();
-        runtime_party_server_tick();
+/* ---- Stutter log (27/11: "se traba en el online, cuando emparejas y en la pista") ----
+ * Every frame of the game's thread (runtime_replay_tick, the pad read) is timed, and each of the port's own tasks
+ * in it (runtime_stutter_note). Online, a frame much longer than the usual ones is told with what the port spent
+ * in it and on what; a task over 8 ms is told on its own. The rest of a long frame is the game's own work or a
+ * wait (the renderer's "hitch" lines say what the GPU side did). Not during loads (frames over 2 s). */
+#include <time.h>
+int runtime_net_is_online(void);   /* runtime_net.c (its winsock headers go before windows.h) */
+uint64_t runtime_stutter_clock_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000u + (uint64_t)t.tv_nsec / 1000u;
+}
+static struct { const char *name; uint64_t us; } stutter_top[3];
+static uint64_t stutter_ours, stutter_last_frame, stutter_told_at;
+static double stutter_usual;
+static int stutter_frames;
+void runtime_stutter_note(const char *what, uint64_t us) {
+    stutter_ours += us;
+    for (int i = 0; i < 3; ++i) {
+        if (!stutter_top[i].name || us > stutter_top[i].us) {
+            for (int j = 2; j > i; --j) stutter_top[j] = stutter_top[j - 1];
+            stutter_top[i].name = what;
+            stutter_top[i].us = us;
+            break;
+        }
     }
-    runtime_public_itemless_poll_race_host();
-    runtime_public_itemless_poll_ranked_request();
-    startup_update();
-    apply_pending_online_reset();
-    refresh_ranked_score();
+    if (us >= 8000 && runtime_net_is_online())
+        printf("Stutter: %s took %.1f ms on the game's thread\n", what, us / 1000.0);
+}
+
+/* Where the game's thread is during a long frame (27/11: the port's tasks were 0 ms in every long frame, so the
+ * time goes to the game itself or to a wait). Windows: a thread looks at it each 5 ms; once a frame has lasted
+ * 70 ms it stops the game's thread for a moment (no allocation while it is stopped), takes its instruction
+ * pointer, its native call chain (unwind tables: our HLE, drivers, Windows) and the guest code addresses on its
+ * stack, and lets it go. The long frame's line then tells up to 4 such looks, and how much CPU the thread used
+ * in that frame (near the frame's length: it was working; near 0: it was waiting). */
+static unsigned char *stutter_image;
+static size_t stutter_image_bytes;
+static uint64_t stutter_cpu_at;
+#ifdef _WIN32
+#define STUTTER_LOOKS 4
+#define STUTTER_CHAIN 10
+#define STUTTER_GUEST 6
+typedef struct {
+    volatile uint64_t beat;   /* the frame start it belongs to (written last) */
+    uint32_t at_ms;
+    int chain_n, guest_n;
+    uintptr_t chain[STUTTER_CHAIN];
+    uintptr_t guest[STUTTER_GUEST];
+} StutterLook;
+static StutterLook stutter_looks[STUTTER_LOOKS];
+static HANDLE volatile stutter_thread;   /* the thread that reads the pad now (it changes after the start) */
+static volatile uint64_t stutter_beat;
+static void stutter_all_threads(uint64_t beat_age_ms);
+static DWORD WINAPI stutter_watch(LPVOID unused) {
+    (void)unused;
+    uint64_t looked_beat = 0, looked_at = 0;
+    int looks = 0, told_suspend = 0, told_context = 0, told_first = 0;
+    printf("Stutter watch: on, looking at thread %lu\n", (unsigned long)GetThreadId(stutter_thread));
+    for (;;) {
+        Sleep(5);
+        const uint64_t beat = stutter_beat, now = runtime_stutter_clock_us();
+        if (!beat || now < beat || now - beat < 70000 || now - beat > 2000000) continue;
+        if (beat != looked_beat) { looked_beat = beat; looks = 0; looked_at = 0; }
+        if (looks >= STUTTER_LOOKS || (looked_at && now - looked_at < 35000)) continue;
+        StutterLook *look = &stutter_looks[looks];
+        HANDLE const watched = stutter_thread;
+        if (SuspendThread(watched) == (DWORD)-1) {
+            if (!told_suspend++) printf("Stutter watch: could not stop the game's thread (error %lu)\n", GetLastError());
+            continue;
+        }
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        int got_context = GetThreadContext(watched, &c) != 0;
+        int chain_n = 0, guest_n = 0;
+        if (got_context) {
+            CONTEXT walk = c;
+            for (; chain_n < STUTTER_CHAIN && walk.Rip; ) {
+                look->chain[chain_n++] = (uintptr_t)walk.Rip;
+                if (stutter_image && walk.Rip - (uintptr_t)stutter_image < stutter_image_bytes) break; /* guest */
+                DWORD64 base = 0;
+                PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(walk.Rip, &base, NULL);
+                if (!f) break;
+                PVOID data = NULL;
+                DWORD64 establisher = 0;
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, walk.Rip, f, &walk, &data, &establisher, NULL);
+            }
+            uintptr_t stack[384];
+            SIZE_T read = 0;
+            ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)c.Rsp, stack, sizeof stack, &read);
+            for (SIZE_T i = 0; i < read / sizeof stack[0] && guest_n < STUTTER_GUEST; ++i)
+                if (stutter_image && stack[i] - (uintptr_t)stutter_image < stutter_image_bytes &&
+                    stack[i] > (uintptr_t)stutter_image + 0x80)
+                    look->guest[guest_n++] = stack[i];
+        }
+        const DWORD context_error = got_context ? 0 : GetLastError();
+        ResumeThread(watched);
+        if (!got_context) {
+            if (!told_context++) printf("Stutter watch: could not read the game's thread (error %lu)\n", context_error);
+            continue;
+        }
+        if (!told_first++) printf("Stutter watch: first look, %d native frames, %d game addresses\n", chain_n, guest_n);
+        look->chain_n = chain_n;
+        look->guest_n = guest_n;
+        look->at_ms = (uint32_t)((now - beat) / 1000);
+        MemoryBarrier();
+        look->beat = beat;
+        ++looks;
+        looked_at = now;
+        if (looks == 1) stutter_all_threads((now - beat) / 1000);
+    }
+    return 0;
+}
+static void stutter_where(char *out, size_t size, uintptr_t address) {
+    HMODULE module = NULL;
+    char name[MAX_PATH] = "?";
+    if (stutter_image && address - (uintptr_t)stutter_image < stutter_image_bytes) {
+        snprintf(out, size, "game 0x%" PRIxPTR, address - (uintptr_t)stutter_image);
+        return;
+    }
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)address, &module) && module) {
+        GetModuleFileNameA(module, name, sizeof name);
+        const char *base = strrchr(name, '\\');
+        snprintf(out, size, "%s+0x%" PRIxPTR, base ? base + 1 : name, address - (uintptr_t)module);
+        return;
+    }
+    snprintf(out, size, "%p", (void *)address);
+}
+/* Every thread at a long frame (27/11: the game's thread waits in its own event at 0x14d42f0 for another of
+ * its threads; which one, and what that one waits on, is the question). For the first 10 long frames: each
+ * thread's CPU cycles over 30 ms, then, one at a time and for a moment each, where it is: the instruction,
+ * our code's return addresses and the game's on its stack (copied while it is stopped; read after). */
+#include <tlhelp32.h>
+#define STUTTER_THREADS 160
+static void stutter_all_threads(uint64_t beat_age_ms) {
+    static int told;
+    if (told >= 10) return;
+    ++told;
+    static HANDLE h[STUTTER_THREADS];
+    static DWORD tid[STUTTER_THREADS];
+    static ULONG64 c0[STUTTER_THREADS], c1[STUTTER_THREADS];
+    static uintptr_t rip[STUTTER_THREADS];
+    static uintptr_t stack[STUTTER_THREADS][256];
+    static SIZE_T stack_got[STUTTER_THREADS];
+    const DWORD self = GetCurrentThreadId(), pid = GetCurrentProcessId();
+    int n = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 e;
+    e.dwSize = sizeof e;
+    for (BOOL ok = Thread32First(snap, &e); ok && n < STUTTER_THREADS; ok = Thread32Next(snap, &e)) {
+        if (e.th32OwnerProcessID != pid || e.th32ThreadID == self) continue;
+        HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                              e.th32ThreadID);
+        if (!t) continue;
+        h[n] = t;
+        tid[n] = e.th32ThreadID;
+        c0[n] = 0;
+        QueryThreadCycleTime(t, &c0[n]);
+        ++n;
+    }
+    CloseHandle(snap);
+    Sleep(30);
+    for (int i = 0; i < n; ++i) {
+        c1[i] = c0[i];
+        QueryThreadCycleTime(h[i], &c1[i]);
+        rip[i] = 0;
+        stack_got[i] = 0;
+        if (SuspendThread(h[i]) == (DWORD)-1) continue;
+        CONTEXT c;
+        memset(&c, 0, sizeof c);
+        c.ContextFlags = CONTEXT_CONTROL;
+        if (GetThreadContext(h[i], &c)) {
+            rip[i] = (uintptr_t)c.Rip;
+            ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)c.Rsp, stack[i], sizeof stack[i], &stack_got[i]);
+        }
+        ResumeThread(h[i]);
+    }
+    /* our exe's range */
+    const uintptr_t exe = (uintptr_t)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(exe + ((const IMAGE_DOS_HEADER *)exe)->e_lfanew);
+    const uintptr_t exe_bytes = nt->OptionalHeader.SizeOfImage;
+    printf("Stutter threads: %d threads, %llu ms into the long frame (CPU in Mcycles over 30 ms; ours = "
+           "sacredfire.exe offsets, game = guest offsets)\n", n, (unsigned long long)beat_age_ms);
+    for (int i = 0; i < n; ++i) {
+        char name[80] = "";
+        typedef HRESULT (WINAPI *GetDescription)(HANDLE, PWSTR *);
+        static GetDescription get_description;
+        if (!get_description)
+            get_description = (GetDescription)(void (*)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                                              "GetThreadDescription");
+        PWSTR d = NULL;
+        if (get_description && SUCCEEDED(get_description(h[i], &d)) && d && *d)
+            WideCharToMultiByte(CP_UTF8, 0, d, -1, name, sizeof name, NULL, NULL);
+        if (d) LocalFree(d);
+        char where[MAX_PATH + 32] = "?";
+        if (rip[i]) stutter_where(where, sizeof where, rip[i]);
+        char line[700];
+        size_t used = (size_t)snprintf(line, sizeof line, "Stutter threads:   %lu %s%s cpu %.1f at %s;",
+                                       (unsigned long)tid[i], name[0] ? name : "(no name)",
+                                       tid[i] == GetThreadId(stutter_thread) ? " [pad read]" : "",
+                                       (double)(c1[i] - c0[i]) / 1e6, where);
+        int ours = 0, game = 0;
+        for (SIZE_T k = 0; k < stack_got[i] / sizeof(uintptr_t) && used < sizeof line - 40; ++k) {
+            const uintptr_t v = stack[i][k];
+            if (v - exe > 0x1000 && v - exe < exe_bytes && ours < 5) {
+                used += (size_t)snprintf(line + used, sizeof line - used, " ours+0x%" PRIxPTR, v - exe);
+                ++ours;
+            } else if (stutter_image && v - (uintptr_t)stutter_image < stutter_image_bytes &&
+                       v > (uintptr_t)stutter_image + 0x80 && game < 4) {
+                used += (size_t)snprintf(line + used, sizeof line - used, " game+0x%" PRIxPTR,
+                                         v - (uintptr_t)stutter_image);
+                ++game;
+            }
+        }
+        printf("%s\n", line);
+        CloseHandle(h[i]);
+    }
+}
+static DWORD stutter_tid;
+static uint64_t stutter_thread_cpu_us(void) {
+    FILETIME a, b, k, u;
+    if (!stutter_thread) return 0;
+    if (!GetThreadTimes(stutter_thread, &a, &b, &k, &u)) {
+        static int told;
+        if (!told++) printf("Stutter watch: no CPU time for the game's thread (error %lu)\n", GetLastError());
+        return 0;
+    }
+    const uint64_t kernel = ((uint64_t)k.dwHighDateTime << 32) | k.dwLowDateTime;
+    const uint64_t user = ((uint64_t)u.dwHighDateTime << 32) | u.dwLowDateTime;
+    return (kernel + user) / 10;
+}
+/* The game's thread, once: the watcher starts (online only). */
+static void stutter_watch_start(void) {
+    static int tried;
+    if (tried || !runtime_net_is_online()) return;
+    tried = 1;
+    stutter_tid = GetCurrentThreadId();
+    stutter_thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                                stutter_tid);
+    if (!stutter_thread) {
+        printf("Stutter watch: could not open the game's thread %lu (error %lu)\n", (unsigned long)stutter_tid,
+               GetLastError());
+        return;
+    }
+    HANDLE t = CreateThread(NULL, 256 * 1024, stutter_watch, NULL, 0, NULL);
+    if (t) CloseHandle(t);
+    else printf("Stutter watch: could not start (error %lu)\n", GetLastError());
+}
+/* The game reads the pad on its start thread first and on its main loop's thread after (27/11 log): the
+ * watcher follows it. The old handle stays open (the watcher may hold it this moment); it happens once or twice. */
+static int stutter_rebase;
+static void stutter_follow(void) {
+    if (!stutter_thread || GetCurrentThreadId() == stutter_tid) return;
+    const DWORD tid = GetCurrentThreadId();
+    HANDLE h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+    static int told;
+    if (told++ < 4)
+        printf("Stutter watch: the pad read moved from thread %lu to %lu%s\n", (unsigned long)stutter_tid,
+               (unsigned long)tid, h ? ", following it" : " (could not open it)");
+    stutter_tid = tid;   /* a failed open is not tried again each frame */
+    if (h) {
+        stutter_thread = h;
+        stutter_rebase = 1;
+    }
+}
+/* Each 10 s online: frames and the game thread's CPU time (the measures work). */
+static void stutter_check(uint64_t now, uint64_t cpu) {
+    static uint64_t since, cpu_since;
+    static unsigned frames;
+    if (!stutter_thread) return;
+    if (stutter_rebase) since = 0;
+    ++frames;
+    if (!since) { since = now; cpu_since = cpu; frames = 0; return; }
+    if (now - since < 10000000) return;
+    printf("Stutter check: %u frames in %.1f s, the game's thread used %.0f ms of CPU\n", frames,
+           (now - since) / 1e6, (cpu - cpu_since) / 1000.0);
+    since = now;
+    cpu_since = cpu;
+    frames = 0;
+}
+/* The looks taken in the frame that began at beat, and the thread's CPU time in it. */
+static void stutter_tell_looks(uint64_t beat, double gap, uint64_t cpu_us) {
+    if (stutter_thread) printf("Stutter:   the game's thread used %.0f ms of CPU in those %.0f ms\n", cpu_us / 1000.0, gap);
+    for (int i = 0; i < STUTTER_LOOKS; ++i) {
+        StutterLook *look = &stutter_looks[i];
+        if (look->beat != beat) continue;
+        char line[900];
+        size_t used = (size_t)snprintf(line, sizeof line, "Stutter:   at %u ms:", look->at_ms);
+        for (int j = 0; j < look->chain_n && used < sizeof line - 80; ++j) {
+            char where[MAX_PATH + 32];
+            stutter_where(where, sizeof where, look->chain[j]);
+            used += (size_t)snprintf(line + used, sizeof line - used, "%s%s", j ? " < " : " ", where);
+        }
+        if (look->guest_n) used += (size_t)snprintf(line + used, sizeof line - used, "; game callers");
+        for (int j = 0; j < look->guest_n && used < sizeof line - 24; ++j)
+            used += (size_t)snprintf(line + used, sizeof line - used, " 0x%" PRIxPTR,
+                                     look->guest[j] - (uintptr_t)stutter_image);
+        printf("%s\n", line);
+    }
+}
+#else
+static int stutter_rebase;
+static void stutter_follow(void) {}
+static void stutter_check(uint64_t now, uint64_t cpu) { (void)now; (void)cpu; }
+static void stutter_watch_start(void) {}
+static uint64_t stutter_thread_cpu_us(void) { return 0; }
+static void stutter_tell_looks(uint64_t beat, double gap, uint64_t cpu_us) { (void)beat; (void)gap; (void)cpu_us; }
+#endif
+/* At the start of each frame: the frame before it, told when it was long. */
+void runtime_stutter_frame(const char *where) {
+    const uint64_t now = runtime_stutter_clock_us();
+    stutter_watch_start();
+    stutter_follow();
+    const uint64_t cpu = stutter_thread_cpu_us();
+    stutter_check(now, cpu);
+    if (stutter_rebase) {   /* a new thread: its CPU time starts from here */
+        stutter_rebase = 0;
+        stutter_cpu_at = cpu;
+    }
+    if (stutter_last_frame) {
+        const double gap = (double)(now - stutter_last_frame) / 1000.0;
+        if (gap < 2000.0) {
+            if (stutter_frames >= 30 && gap > 45.0 && gap > stutter_usual * 1.8 && runtime_net_is_online() &&
+                now - stutter_told_at > 200000) {
+                stutter_told_at = now;
+                char parts[160] = "";
+                size_t used = 0;
+                for (int i = 0; i < 3 && stutter_top[i].name && stutter_top[i].us >= 500; ++i)
+                    used += (size_t)snprintf(parts + used, sizeof parts - used, "%s%s %.1f ms", used ? ", " : ": ",
+                                             stutter_top[i].name, stutter_top[i].us / 1000.0);
+                printf("Stutter: a frame of %.0f ms (usual %.0f) %s; the port's tasks %.1f ms%s; the rest is the "
+                       "game's own work or a wait\n", gap, stutter_usual, where, stutter_ours / 1000.0, parts);
+                stutter_tell_looks(stutter_last_frame, gap, cpu - stutter_cpu_at);
+            }
+            stutter_usual = stutter_frames ? stutter_usual * 0.95 + gap * 0.05 : gap;
+            if (stutter_frames < 1000) ++stutter_frames;
+        }
+    }
+    stutter_last_frame = now;
+    stutter_cpu_at = cpu;
+#ifdef _WIN32
+    stutter_beat = now;
+#endif
+    stutter_ours = 0;
+    memset(stutter_top, 0, sizeof stutter_top);
+}
+#define TIMED(name, call) do { const uint64_t t0_ = runtime_stutter_clock_us(); call; \
+    runtime_stutter_note(name, runtime_stutter_clock_us() - t0_); } while (0)
+
+/* The online lobby's karts (the menus' backdrop): now and then one falls through the floor (01/12, the user: on
+ * entering online or back from a race, at random; not seen before). Each racer's kart is watched there: its first
+ * place, the place it comes to rest, and a fall of 8 units below that (z is up: the game's gravity, see
+ * runtime_race_options.c kart_motion) is logged with the time since the lobby loaded and put back at that place,
+ * still, 5 times at most per kart (the backdrop only: no race runs there). A kart moved by the game (a jump of 3
+ * units in a frame, a new slot) starts over. */
+typedef void (ABI *LobbyKartRead)(float *, void *);
+typedef void (ABI *LobbyKartWrite)(void *, const float *);
+static LobbyKartRead lobby_kart_position;      /* 0x3dc720 */
+static LobbyKartWrite lobby_kart_place, lobby_kart_velocity;   /* 0x3dc8e0, 0xbb5060 */
+static struct LobbyKart {
+    void *kart;
+    float first[3], rest[3], last[3];
+    int resting, still_frames, rescues, given_up;
+    /* the height of its first place in this lobby, kept when the game moves it: the lobby's floor is level, and the
+     * game's move to its slot (2674, 7782) came with the height it had fallen to (02/12: -94, -270; -35 rested fine
+     * at -30), so the put-backs at that height fell again 5 times and the kart was gone */
+    float ground;
+    int has_ground;
+} lobby_karts[8];
+static uint64_t lobby_kart_since;
+
+static void lobby_kart_guard(void) {
+    const char *level = rr_current_level();
+    const int lobby = level && !strcasecmp(level, "octane/octane_onlinelobby/octane_onlinelobby") &&
+                      !runtime_level_loading();
+    if (!lobby || !lobby_kart_position || !lobby_kart_place || !lobby_kart_velocity || !racer_manager || !*racer_manager) {
+        if (lobby_kart_since) memset(lobby_karts, 0, sizeof lobby_karts);
+        lobby_kart_since = 0;
+        return;
+    }
+    const uint64_t now = monotonic_ms();
+    if (!lobby_kart_since) lobby_kart_since = now;
+    unsigned char *list = pointer_at(*racer_manager, 0x10);
+    const int count = list ? *(int *)(list + 12) : 0;
+    void **items = list ? pointer_at(list, 0x20) : NULL;
+    for (int i = 0; i < 8; ++i) {
+        struct LobbyKart *k = &lobby_karts[i];
+        unsigned char *racer = items && count <= 8 && i < count ? items[i] : NULL;
+        void *kart = racer ? handle_object((void **)(racer + 0x20)) : NULL;
+        if (kart != k->kart) { memset(k, 0, sizeof *k); k->kart = kart; }
+        if (!kart || k->given_up) continue;
+        float p[3];
+        lobby_kart_position(p, kart);
+        if (!isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2])) continue;
+        if (!k->still_frames && !k->resting && !k->first[0] && !k->first[1] && !k->first[2]) {
+            memcpy(k->first, p, sizeof p);
+            memcpy(k->last, p, sizeof p);
+            k->still_frames = 1;
+            k->ground = p[2];
+            k->has_ground = 1;
+            printf("Lobby kart %d: first at %.2f %.2f %.2f, %llu ms after the lobby loaded\n", i, (double)p[0],
+                   (double)p[1], (double)p[2], (unsigned long long)(now - lobby_kart_since));
+            continue;
+        }
+        const float dx = p[0] - k->last[0], dy = p[1] - k->last[1], dz = p[2] - k->last[2];
+        if (dx * dx + dy * dy + (dz > 0 ? dz * dz : 0) > 9.f) {   /* moved by the game: a new place */
+            const float ground = k->ground;
+            const int has_ground = k->has_ground;
+            memset(k, 0, sizeof *k);
+            k->kart = kart;
+            k->ground = ground;
+            k->has_ground = has_ground;
+            printf("Lobby kart %d: moved by the game to %.2f %.2f %.2f\n", i, (double)p[0], (double)p[1], (double)p[2]);
+            if (has_ground && p[2] < ground - 8.f) {   /* below the floor already: at the floor's height there */
+                static const float still[3] = {0, 0, 0};
+                p[2] = ground + 0.5f;
+                lobby_kart_place(kart, p);
+                lobby_kart_velocity(kart, still);
+                printf("Lobby kart %d: that is below the lobby's floor (first place at z %.2f): put at z %.2f\n", i,
+                       (double)ground, (double)p[2]);
+            }
+            memcpy(k->first, p, sizeof p);
+            memcpy(k->last, p, sizeof p);
+            k->still_frames = 1;
+            continue;
+        }
+        memcpy(k->last, p, sizeof p);
+        if (fabsf(dz) < 0.002f) {
+            if (++k->still_frames >= 20 && !k->resting) {
+                k->resting = 1;
+                memcpy(k->rest, p, sizeof p);
+                printf("Lobby kart %d: at rest at %.2f %.2f %.2f (%.2f below its first place)\n", i, (double)p[0],
+                       (double)p[1], (double)p[2], (double)(k->first[2] - p[2]));
+            }
+        } else {
+            k->still_frames = 1;
+        }
+        const float *home = k->resting ? k->rest : k->first;
+        if (p[2] < home[2] - 8.f) {
+            static const float still[3] = {0, 0, 0};
+            /* never below the lobby's floor: a home under it (a move that came with a fallen height) falls again */
+            const float back_z = k->has_ground && home[2] < k->ground - 8.f ? k->ground + 0.5f : home[2] + 0.5f;
+            const float back[3] = {home[0], home[1], back_z};
+            ++k->rescues;
+            printf("Lobby kart %d: FELL to z %.2f (%s %.2f), %llu ms after the lobby loaded; put back (%d/5)\n", i,
+                   (double)p[2], k->resting ? "rested at" : "first at", (double)home[2],
+                   (unsigned long long)(now - lobby_kart_since), k->rescues);
+            lobby_kart_place(kart, back);
+            lobby_kart_velocity(kart, still);
+            memcpy(k->last, back, sizeof back);
+            k->still_frames = 1;
+            if (k->rescues >= 5) {
+                k->given_up = 1;
+                printf("Lobby kart %d: fell 5 times, left as it is\n", i);
+            }
+        }
+    }
+}
+
+static void leaderboards_legend(void);
+static void recovery_tick(void);
+void runtime_online_mode_note_frame(void) {
+    recovery_tick();
+    TIMED("lobby karts", lobby_kart_guard());
+    TIMED("ranked intro", ranked_intro_skip());
+    TIMED("team lobby", team_lobby_frame());
+    if (runtime_online_mode_race_running()) {
+        TIMED("race identity", snapshot_race_identity());
+        TIMED("party server", runtime_party_server_tick());
+    }
+    if (pending_driver) publish_pending_split();
+    TIMED("host handoff / race host", runtime_public_itemless_poll_race_host());
+    TIMED("ranked request", runtime_public_itemless_poll_ranked_request());
+    TIMED("online startup", startup_update());
+    TIMED("online reset", apply_pending_online_reset());
+    TIMED("ranked score", refresh_ranked_score());
+    if (leaderboards_project) leaderboards_legend();
     if (hof_project) {
         unsigned char *project = handle_object(&hof_project);
         if (runtime_hof_active() && project) {
@@ -3168,6 +4208,16 @@ int runtime_online_mode_public_on(void) { return __atomic_load_n(&public_on, __A
 int runtime_online_mode_lobby_open(void) {
     const uint64_t at = __atomic_load_n(&lobby_updated_ms, __ATOMIC_RELAXED);
     return at && monotonic_ms() - at < 1000;
+}
+
+/* The online menu's RANKED Mode Select screen ("go to lobby", Game Mode, the ranked badge) is on screen: its Game Mode
+ * selector updates every frame while it shows (the overlay's Ranked rules notice shows only there). */
+/* The mode chosen in the mode select (0 Normal, 1 Itemless, 2 Battle...): the background Ranked search's. */
+int runtime_online_mode_mode_select_index(void) { return selector_mode_index; }
+
+int runtime_online_mode_select_screen(void) {
+    const uint64_t at = __atomic_load_n(&mode_select_updated_ms, __ATOMIC_RELAXED);
+    return mode_select_active && at && monotonic_ms() - at < 300 && runtime_ranked_selected();   /* Ranked only */
 }
 
 /* ---- The room's members by team ----------------------------------------------------------------
@@ -3447,6 +4497,19 @@ static const char *const team_wins_format[6] = {"%s TEAM WINS", "GANA EL EQUIPO 
                                                  "TEAM %s GEWINNT", "VINCE LA SQUADRA %s", "A EQUIPE %s VENCE"};
 static const char *const team_hint_text[6] = {"R1  Pick your team", "R1  Elegir equipo", "R1  Choisir l'\xc3\xa9quipe",
                                                "R1  Team w\xc3\xa4hlen", "R1  Scegli la squadra", "R1  Escolher equipe"};
+/* the track draw (Tacho) */
+static const char *const draw_wins_format[6] = {"CHAMPION: %s TEAM", "CAMPE\xc3\x93N: EQUIPO %s",
+                                                "CHAMPION : \xc3\x89QUIPE %s", "CHAMPION: TEAM %s",
+                                                "CAMPIONE: SQUADRA %s", "CAMPE\xc3\x83O: EQUIPE %s"};
+static const char *const draw_title_format[6] = {"TRACK DRAW  %d/%d", "SORTEO DE PISTAS  %d/%d",
+                                                 "TIRAGE DES CIRCUITS  %d/%d", "STRECKENAUSLOSUNG  %d/%d",
+                                                 "SORTEGGIO PISTE  %d/%d", "SORTEIO DE PISTAS  %d/%d"};
+static const char *const best_player_format[6] = {"BEST PLAYER: %s  %d", "MEJOR JUGADOR: %s  %d", "MEILLEUR JOUEUR : %s  %d",
+                                                  "BESTER SPIELER: %s  %d", "MIGLIOR GIOCATORE: %s  %d", "MELHOR JOGADOR: %s  %d"};
+static const char *const left_players_text[6] = {"Left: ", "Fuera: ", "Partis : ", "Weg: ", "Usciti: ", "Fora: "};
+static const char *const draw_hint_text[6] = {"R2  Track draw (3 / 6 / 8 / 10)", "R2  Sorteo de pistas (3 / 6 / 8 / 10)",
+                                              "R2  Tirage des circuits (3 / 6 / 8 / 10)", "R2  Streckenauslosung (3 / 6 / 8 / 10)",
+                                              "R2  Sorteggio piste (3 / 6 / 8 / 10)", "R2  Sorteio de pistas (3 / 6 / 8 / 10)"};
 
 /* For the overlay and the race UI (any thread): team `team`'s color, its name; the palette index. */
 int runtime_online_team_color(int team, unsigned char rgb[3], char *name, size_t size) {
@@ -3466,6 +4529,36 @@ void runtime_online_team_text(int which, int team, char *out, size_t size) {
     if (!out || !size) return;
     const int lang = team_language();
     if (which == 1) { snprintf(out, size, "%s", team_hint_text[lang]); return; }
+    /* 2 the track draw's title (team = the track on now, 1-based; its count from the draw), 3 the host's draw hint */
+    if (which == 2) {
+        const int count = __atomic_load_n(&draw_shown_count, __ATOMIC_RELAXED);
+        const int next = __atomic_load_n(&draw_shown_next, __ATOMIC_RELAXED);
+        snprintf(out, size, draw_title_format[lang], next < count ? next + 1 : count, count);
+        return;
+    }
+    if (which == 3) { snprintf(out, size, "%s", team_room_host() ? draw_hint_text[lang] : ""); return; }
+    if (which == 4) {   /* the last draw's best player, "" none */
+        pthread_mutex_lock(&player_points_lock);
+        if (draw_best[0]) snprintf(out, size, best_player_format[lang], draw_best, draw_best_points);
+        else out[0] = 0;
+        pthread_mutex_unlock(&player_points_lock);
+        return;
+    }
+    if (which == 5) {   /* those with points who are not in the room now, "" nobody */
+        char here[16][24];
+        const int members = runtime_online_room_members(here, 16);
+        size_t used = 0;
+        out[0] = 0;
+        pthread_mutex_lock(&player_points_lock);
+        for (int i = 0; members > 0 && i < player_points.count && used < size; ++i) {
+            int in = rpp_total(&player_points, i) <= 0;
+            for (int k = 0; k < members && !in; ++k) in = !strcasecmp(here[k], player_points.player[i].name);
+            if (!in) used += (size_t)snprintf(out + used, size - used, "%s%s %d", used ? ", " : left_players_text[lang],
+                                              player_points.player[i].name, rpp_total(&player_points, i));
+        }
+        pthread_mutex_unlock(&player_points_lock);
+        return;
+    }
     char color[24];
     runtime_online_team_color(team, NULL, color, sizeof color);
     snprintf(out, size, team_title_format[lang], color);
@@ -3584,6 +4677,10 @@ int runtime_rooms_created(void);   /* runtime_services.c */
  * own traffic. */
 static int heard_points[5];             /* teams, then the four sums */
 static unsigned heard_serial;           /* bumped by each new message (any thread) */
+/* each player's points after them, line by line until the game's thread takes them */
+static struct { unsigned draw; int first; char names[RPP_LINE + 1]; } heard_players[4];
+static int heard_players_count;
+static unsigned heard_players_first_taken;     /* the draw + 1 of the last first line taken: more of its table may come */
 
 void runtime_online_team_points_heard(const char *nick, const char *data) {
     char host[24] = "";
@@ -3593,35 +4690,112 @@ void runtime_online_team_points_heard(const char *nick, const char *data) {
     int v[5];
     if (sscanf(data, "%d %d %d %d %d", &v[0], &v[1], &v[2], &v[3], &v[4]) != 5 || (v[0] != 2 && v[0] != 4)) return;
     for (int i = 1; i < 5; ++i) if (v[i] < 0 || v[i] > 100000) return;
+    unsigned draw;
+    int first;
+    const char *names;
+    if (rpp_part(data, &draw, &first, &names)) {
+        pthread_mutex_lock(&player_points_lock);
+        if (first || heard_players_count >= 4) heard_players_count = 0;      /* the whole table again */
+        if (first || heard_players_count) {
+            heard_players[heard_players_count].draw = draw;
+            heard_players[heard_players_count].first = first;
+            snprintf(heard_players[heard_players_count++].names, sizeof heard_players[0].names, "%s", names);
+        } else if (heard_players_first_taken == draw + 1) {                   /* the first one was taken already */
+            heard_players[0].draw = draw;
+            heard_players[0].first = 0;
+            snprintf(heard_players[heard_players_count++].names, sizeof heard_players[0].names, "%s", names);
+        }
+        pthread_mutex_unlock(&player_points_lock);
+    }
     for (int i = 0; i < 5; ++i) __atomic_store_n(&heard_points[i], v[i], __ATOMIC_RELAXED);
     __atomic_add_fetch(&heard_serial, 1, __ATOMIC_RELEASE);
+}
+
+/* The room chat's server turns away a line sent right after another (429): the points and the track draw were sent
+ * in the same frame back from a race, and the draw's line was lost each time (21/11). Data lines go at least
+ * DATA_GAP_MS apart; a line not sent now goes on a later frame. */
+#define DATA_GAP_MS 1000
+static uint64_t data_sent_ms;
+
+static int send_room_data(const char *line) {
+    const uint64_t now = monotonic_ms();
+    if (data_sent_ms && now - data_sent_ms < DATA_GAP_MS) return 0;
+    if (!runtime_chat_send_data(line)) return 0;
+    data_sent_ms = now;
+    return 1;
+}
+
+/* A player who comes into the room hears only lines said after its first question to the chat, and the points went
+ * again only every 30 s: 4-5 s or more without them (21/11). room_members_publish marks when a new name shows; the
+ * host's points and draw go again 2 s and 5 s after (once the host's roster lets it read the room). */
+static uint64_t member_joined_ms;
+
+static int joiner_due(int *stage, uint64_t *seen) {
+    if (*seen != member_joined_ms) *seen = member_joined_ms, *stage = 0;
+    if (!member_joined_ms || *stage >= 2) return 0;
+    return monotonic_ms() - member_joined_ms >= (*stage ? 5000u : 2000u);
+}
+
+static int draw_count;                    /* the track draw, below */
+static unsigned draw_serial;
+
+/* A guest: the host's table, once out of the race it does not know yet, and of the draw this game knows. */
+static void take_player_points(void) {
+    if (private_single_race_active) return;
+    pthread_mutex_lock(&player_points_lock);
+    const unsigned draw = draw_count ? draw_serial : 0;
+    int taken = 0;
+    while (taken < heard_players_count && heard_players[taken].draw == draw) {
+        rpp_apply(&player_points, heard_players[taken].first, heard_players[taken].names);
+        heard_players_first_taken = draw + 1;
+        ++taken;
+    }
+    if (taken) {
+        heard_players_count -= taken;
+        memmove(heard_players, heard_players + taken, sizeof heard_players[0] * (size_t)heard_players_count);
+        printf("Team lobby: the host's points of each player taken (%d players)\n", player_points.count);
+    }
+    pthread_mutex_unlock(&player_points_lock);
 }
 
 /* Every frame: the host tells the room its points, a guest takes the host's. */
 static void share_room_points(int teams) {
     if (teams != 2 && teams != 4) return;
     const uint64_t now = monotonic_ms();
-    if (room_host()) {
+    if (team_room_host()) {
         static int sent[4] = {-1, -1, -1, -1}, sent_teams;
         static uint64_t sent_at;
-        int any = 0, changed = sent_teams != teams;
+        static int join_stage;
+        static uint64_t join_seen;
+        static int sending, next_player;  /* a long table of players takes more lines */
+        static unsigned sent_players;
+        const int joiner = !sending && joiner_due(&join_stage, &join_seen);
+        int any = 0, changed = sent_teams != teams || sending || sent_players != player_points.revision;
         for (int t = 0; t < 4; ++t) {
             any |= room_points[t] > 0;
             changed |= sent[t] != room_points[t];
         }
-        if (!any || !in_online_room() || (!changed && now - sent_at < 30000)) return;
-        char line[96];
+        if (!any || !in_online_room() || (!changed && !joiner && now - sent_at < 30000)) return;
+        char line[RPP_LINE + 1];
+        if (sent_players != player_points.revision) next_player = 0;
         snprintf(line, sizeof line, RC_TEAM_POINTS_TAG "%d %d %d %d %d", teams, room_points[0], room_points[1], room_points[2],
                  room_points[3]);
-        if (runtime_chat_send_data(line)) {
+        const unsigned revision = player_points.revision;      /* only this thread changes the table */
+        const int upto = rpp_pack(&player_points, next_player, draw_count ? draw_serial : 0, line, sizeof line);
+        if (send_room_data(line)) {
+            sent_players = revision;
+            sending = upto < player_points.count;
+            next_player = sending ? upto : 0;
             memcpy(sent, room_points, sizeof sent);
             sent_teams = teams;
             sent_at = now;
+            if (joiner) ++join_stage;
             printf("Team lobby: the room's points sent to the room (%d / %d / %d / %d)\n", room_points[0], room_points[1],
                    room_points[2], room_points[3]);
         }
         return;
     }
+    take_player_points();
     static unsigned taken;
     const unsigned serial = __atomic_load_n(&heard_serial, __ATOMIC_ACQUIRE);
     if (serial == taken) return;
@@ -3645,9 +4819,270 @@ static void share_room_points(int teams) {
     }
 }
 
+/* For the overlay (any thread): a player's own points in this room so far, by the team they were made for; 0 = nobody has
+ * any (nothing to show). */
+int runtime_online_player_points(const char *name, int teams[4]) {
+    memset(teams, 0, 4 * sizeof *teams);
+    pthread_mutex_lock(&player_points_lock);
+    const int any = rpp_any(&player_points), i = any && name ? rpp_find(&player_points, name) : -1;
+    if (i >= 0) memcpy(teams, player_points.player[i].points, 4 * sizeof *teams);
+    pthread_mutex_unlock(&player_points_lock);
+    return any;
+}
+
 /* For the overlay (any thread): team `team`'s points in this room so far. */
 int runtime_online_team_points(int team) {
     return team >= 0 && team < 4 && room_points_teams >= 2 ? __atomic_load_n(&room_points[team], __ATOMIC_RELAXED) : -1;
+}
+
+/* Track draw (Tacho): in a private room with 2 or 4 teams (Single race; Normal, Itemless or N.Sane) the host draws
+ * 3, 6, 8 or 10 different race tracks with R2 (R2 again: the next count, then off). The room shows them under the teams;
+ * the host's settings take the next drawn track whenever the room is back from a race (the host starts each race as
+ * always), and the last race's results name the team with the most points of the draw. The room's points start
+ * from 0 with each draw and again after it. The tracks are the race tracks of the game's Arcade cups (system data
+ * +0x188, the non-Gem cups the private CUP uses), each once. The host tells the room through the chat's data line
+ * (RC_TEAM_DRAW_TAG), as with the points: "<serial> <count> <next> <pool index>...". */
+#define DRAW_MAX 10
+#define DRAW_POOL 64
+static const char *draw_pool[DRAW_POOL];   /* map names (cup level +0x10), the game's own strings */
+static int draw_pool_count;
+static int draw_next, draw_tracks[DRAW_MAX];   /* the host's draw (a guest: the host's, as heard); draw_count above */
+/* draw_serial (above): a new draw or its end, the points start again */
+static int draw_raced;                     /* host: a drawn track was raced; the next one on the way back */
+static int heard_draw[3 + DRAW_MAX];       /* serial, count, next, tracks */
+static unsigned heard_draw_serial;
+
+static int build_draw_pool(void) {
+    if (draw_pool_count) return draw_pool_count;
+    unsigned char *system = system_data ? *system_data : NULL;
+    unsigned char *cups = system ? pointer_at(system, 0x188) : NULL;
+    if (!cups) return 0;
+    int count;
+    memcpy(&count, cups + 12, 4);
+    void **items = pointer_at(cups, 0x20);
+    for (int i = 0; items && i < count && i < 64; ++i) {
+        unsigned char *cup = items[i];
+        int tracks = 0;
+        if (cup) memcpy(&tracks, cup + 12, 4);
+        if (!cup || tracks != 4 || cup[0x38]) continue;   /* the Arcade cups, not the Gem cups */
+        void **levels = pointer_at(cup, 0x20);
+        for (int k = 0; levels && k < 4; ++k) {
+            const char *map = levels[k] ? pointer_at(levels[k], 0x10) : NULL;
+            if (!map || (uintptr_t)map < 0x10000 || !*map) continue;
+            int seen = 0;
+            for (int j = 0; j < draw_pool_count && !seen; ++j) seen = !strcasecmp(draw_pool[j], map);
+            if (!seen && draw_pool_count < DRAW_POOL && find_zone(*zone_manager, map)) draw_pool[draw_pool_count++] = map;
+        }
+    }
+    printf("Track draw: %d race tracks to draw from\n", draw_pool_count);
+    return draw_pool_count;
+}
+
+static void draw_points_restart(void) {
+    player_points_restart();
+    memset(room_points, 0, sizeof room_points);
+    memset(room_points_base, 0, sizeof room_points_base);
+}
+
+static uint64_t draw_changed_ms;   /* the host's last R2: the room is told once it settles (no burst of lines) */
+
+static void draw_new(int count) {
+    draw_changed_ms = monotonic_ms();
+    ++draw_serial;
+    draw_next = draw_raced = 0;
+    draw_points_restart();
+    if (count <= 0 || build_draw_pool() < count) {
+        draw_count = 0;
+        puts("Track draw: off");
+        return;
+    }
+    int order[DRAW_POOL];
+    for (int i = 0; i < draw_pool_count; ++i) order[i] = i;
+    unsigned long long seed = monotonic_ms() * 6364136223846793005ULL + 1442695040888963407ULL;
+    for (int i = draw_pool_count - 1; i > 0; --i) {   /* Fisher-Yates */
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        const int j = (int)((seed >> 33) % (unsigned long long)(i + 1));
+        const int t = order[i]; order[i] = order[j]; order[j] = t;
+    }
+    draw_count = count;
+    draw_best_forget();
+    for (int i = 0; i < count; ++i) draw_tracks[i] = order[i];
+    printf("Track draw: %d tracks:", count);
+    for (int i = 0; i < count; ++i) printf(" %s", draw_pool[draw_tracks[i]]);
+    putchar('\n');
+}
+
+/* The host's settings take the draw's next track (as the private CUP sets its first one). */
+static void draw_set_track(void) {
+    if (!draw_count || draw_next >= draw_count || !race_manager || !*race_manager) return;
+    unsigned char *settings = pointer_at(*race_manager, 0xde8);
+    unsigned char *zone = find_zone(*zone_manager, draw_pool[draw_tracks[draw_next]]);
+    const char *want = zone ? pointer_at(zone, 0x10) : NULL;
+    const char *now = settings ? pointer_at(settings, 0x10) : NULL;
+    if (!settings || !want || (now && (uintptr_t)now > 0x10000 && !strcasecmp(now, want))) return;
+    set_string(settings + 0x10, want);
+    publish_private_track(settings + 0x10);
+    printf("Track draw: track %d/%d set: %s\n", draw_next + 1, draw_count, want);
+}
+
+void runtime_online_team_draw_heard(const char *nick, const char *data) {
+    char host[24] = "";
+    runtime_room_mode_host_name(host);
+    if (!nick || !data) return;
+    if (host[0] && strcasecmp(nick, host)) return;   /* the room's host only */
+    int v[3 + DRAW_MAX] = {0}, n = 0;
+    const char *at = data;
+    while (n < 3 + DRAW_MAX) {
+        char *end;
+        const long value = strtol(at, &end, 10);
+        if (end == at || value < 0 || value > 1000000) break;
+        v[n++] = (int)value;
+        at = end;
+    }
+    if (n < 3 || v[1] < 0 || v[1] > DRAW_MAX || n < 3 + v[1] || v[2] < 0 || v[2] > v[1]) return;
+    for (int i = 0; i < v[1]; ++i) if (v[3 + i] < 0 || v[3 + i] >= DRAW_POOL) return;
+    for (int i = 0; i < 3 + DRAW_MAX; ++i) __atomic_store_n(&heard_draw[i], v[i], __ATOMIC_RELAXED);
+    __atomic_add_fetch(&heard_draw_serial, 1, __ATOMIC_RELEASE);
+}
+
+/* Every frame in the room (team_lobby_frame). */
+static void draw_frame(int teams, int racing) {
+    const int team_room = (teams == 2 || teams == 4) && in_online_room() && !runtime_public_match_active() &&
+                          is_private() && !battle_selected() && !runtime_online_mode_private_cup();
+    const uint64_t now = monotonic_ms();
+    if (team_room_host()) {
+        const int r2 = runtime_replay_signal_pressed(11);
+        if (team_room && r2 && runtime_online_mode_lobby_open() && !private_team_selector_active && !team_preview) {
+            const int next = draw_count == 0 ? 3 : draw_count == 3 ? 6 : draw_count == 6 ? 8 :
+                             draw_count == 8 ? 10 : 0;
+            draw_new(next);
+        }
+        if (now - draw_changed_ms < 700) return;
+        if (!draw_count) {
+            static unsigned told_off;
+            if (told_off == draw_serial || !in_online_room() || racing) return;
+            char line[64];
+            snprintf(line, sizeof line, RC_TEAM_DRAW_TAG "%u 0 0", draw_serial);
+            if (send_room_data(line)) told_off = draw_serial;
+            return;
+        }
+        if (racing) return;
+        if (!team_room) return;
+        if (draw_raced) {   /* back from a drawn track: the next one, or the draw is over */
+            draw_raced = 0;
+            if (++draw_next >= draw_count) {
+                puts("Track draw: all tracks raced; the draw is over and the room's points start again");
+                draw_count = draw_next = 0;
+                ++draw_serial;
+                draw_points_restart();
+                return;
+            }
+        }
+        static uint64_t set_at;
+        if (now - set_at > 500) { set_at = now; draw_set_track(); }
+        static unsigned sent_serial;
+        static int sent_next = -1;
+        static uint64_t sent_at;
+        /* again every 8 s (a lost line, a guest who just came in), at once after a change */
+        static int join_stage;
+        static uint64_t join_seen;
+        const int joiner = joiner_due(&join_stage, &join_seen);
+        if (sent_serial == draw_serial && sent_next == draw_next && !joiner && now - sent_at < 8000) return;
+        char line[128];
+        int used = snprintf(line, sizeof line, RC_TEAM_DRAW_TAG "%u %d %d", draw_serial, draw_count, draw_next);
+        for (int i = 0; i < draw_count && used < (int)sizeof line; ++i)
+            used += snprintf(line + used, sizeof line - used, " %d", draw_tracks[i]);
+        if (send_room_data(line)) {
+            if (sent_serial != draw_serial || sent_next != draw_next)
+                printf("Track draw: sent to the room (track %d/%d)\n", draw_next + 1, draw_count);
+            sent_serial = draw_serial;
+            sent_next = draw_next;
+            sent_at = now;
+            if (joiner) ++join_stage;
+        }
+        return;
+    }
+    /* a guest: the host's draw */
+    static unsigned taken;
+    const unsigned serial = __atomic_load_n(&heard_draw_serial, __ATOMIC_ACQUIRE);
+    if (serial == taken) return;
+    taken = serial;
+    int v[3 + DRAW_MAX];
+    for (int i = 0; i < 3 + DRAW_MAX; ++i) v[i] = __atomic_load_n(&heard_draw[i], __ATOMIC_RELAXED);
+    if ((unsigned)v[0] != draw_serial) {   /* a new draw, or its end: the points start again, as at the host */
+        draw_serial = (unsigned)v[0];
+        draw_points_restart();
+        if (v[1]) draw_best_forget();
+    }
+    draw_count = v[1];
+    draw_next = v[2];
+    for (int i = 0; i < v[1]; ++i) draw_tracks[i] = v[3 + i];
+    build_draw_pool();
+    printf("Track draw: the host's draw taken (%d tracks, next %d)\n", draw_count, draw_next + 1);
+}
+
+/* A drawn track's results (apply_team_results, host and guests): on the last one, the draw's winner and points. */
+static void draw_results(void) {
+    draw_series_won = 0;
+    if (!draw_count || draw_next >= draw_count) return;
+    if (team_room_host()) draw_raced = 1;
+    if (draw_next != draw_count - 1) return;
+    int teams = 2;
+    if (race_settings && *race_settings) memcpy(&teams, *race_settings + 0x28, 4);
+    if (teams < 2 || teams > 4) return;
+    int best = -1, leaders = 0, maximum = -1;
+    for (int t = 0; t < teams; ++t) if (room_points[t] > maximum) maximum = room_points[t];
+    for (int t = 0; t < teams; ++t) if (room_points[t] == maximum) ++leaders;
+    /* a tie: the team of this race's winner among the tied ones, else the first tied */
+    if (leaders > 1 && team_winner >= 0 && team_winner < teams && room_points[team_winner] == maximum) best = team_winner;
+    for (int t = 0; t < teams && best < 0; ++t) if (room_points[t] == maximum) best = t;
+    team_winner = best;
+    team_tiebreak = leaders > 1;
+    memcpy(team_totals, room_points, sizeof team_totals);
+    draw_series_won = 1;
+    pthread_mutex_lock(&player_points_lock);
+    draw_best_points = rpp_best(&player_points, draw_best, sizeof draw_best);
+    pthread_mutex_unlock(&player_points_lock);
+    printf("Track draw: the best player: %s with %d points\n", draw_best[0] ? draw_best : "none", draw_best_points);
+    printf("Track draw: the draw ends, the winner is team %d with %d points\n", best, maximum);
+}
+
+/* For the overlay (any thread): the draw's track names (the game's), their count and the next one; 0 = no draw. */
+static char draw_names[DRAW_MAX][48];
+static unsigned draw_names_seq;
+
+static void draw_publish(int shown) {
+    char names[DRAW_MAX][48];
+    memset(names, 0, sizeof names);
+    const int count = shown ? draw_count : 0;
+    for (int i = 0; i < count; ++i) {
+        const char *map = draw_tracks[i] < draw_pool_count ? draw_pool[draw_tracks[i]] : NULL;
+        unsigned char *zone = map ? find_zone(*zone_manager, map) : NULL;
+        const char *name = zone ? pointer_at(zone, 0xa0) : NULL;
+        snprintf(names[i], sizeof names[i], "%s", name && (uintptr_t)name > 0x10000 ? name : map ? map : "?");
+    }
+    if (count == draw_shown_count && draw_next == draw_shown_next && !memcmp(names, draw_names, sizeof names)) return;
+    __atomic_add_fetch(&draw_names_seq, 1, __ATOMIC_SEQ_CST);
+    memcpy(draw_names, names, sizeof names);
+    draw_shown_count = count;
+    draw_shown_next = draw_next;
+    __atomic_add_fetch(&draw_names_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+int runtime_online_team_draw(char names[][48], int max, int *next) {
+    for (int tries = 0; tries < 8; ++tries) {
+        const unsigned before = __atomic_load_n(&draw_names_seq, __ATOMIC_SEQ_CST);
+        if (before & 1) continue;
+        char copy[DRAW_MAX][48];
+        memcpy(copy, draw_names, sizeof copy);
+        const int count = draw_shown_count, shown_next = draw_shown_next;
+        if (__atomic_load_n(&draw_names_seq, __ATOMIC_SEQ_CST) != before) continue;
+        const int n = count < max ? count : max;
+        if (names && n > 0) memcpy(names, copy, (size_t)n * sizeof copy[0]);
+        if (next) *next = shown_next;
+        return count;
+    }
+    return 0;
 }
 
 /* The teams of a race, kept by player name: back in the room the game deals the teams out again, and the host puts
@@ -3689,7 +5124,7 @@ static void restore_race_teams(int teams) {
                kept_team_count, kept_count);
     }
     if (now - kept_since > 5000) { kept_pending = 0; return; }
-    if (!room_host() || !set_player_team || now - kept_asked < 400) return;
+    if (!team_room_host() || !set_player_team || now - kept_asked < 400) return;
     kept_asked = now;
     /* the room comes back from a race without teams: the host turns them on again with the race's count */
     if (teams != kept_team_count && (kept_team_count == 2 || kept_team_count == 4) && set_team_count && race_settings &&
@@ -3726,7 +5161,60 @@ static void restore_race_teams(int teams) {
     }
 }
 
+/* The room's members by name (player manager +0x10, name +0x68), for the room chat's list of who may read the room
+ * (runtime_chat.c): the host sent only the players the game exchanges packets with, none in the room before a race,
+ * so a guest was turned away there (403) and missed the team points and the track draw (21/11). Any thread. */
+#define ROOM_MEMBERS 16
+static char room_member_names[ROOM_MEMBERS][24];
+static int room_member_count;
+static unsigned room_member_seq;
+
+static void room_members_publish(void) {
+    char names[ROOM_MEMBERS][24];
+    memset(names, 0, sizeof names);
+    int n = 0;
+    void *list = in_online_room() && player_manager && *player_manager ? pointer_at(*player_manager, 0x10) : NULL;
+    int count = 0;
+    if (list) memcpy(&count, (unsigned char *)list + 12, 4);
+    unsigned char **players = list ? pointer_at(list, 0x20) : NULL;
+    for (int i = 0; players && count > 0 && count <= 16 && i < count && n < ROOM_MEMBERS; ++i) {
+        const char *name = players[i] ? pointer_at(players[i], 0x68) : NULL;
+        if (!name || (uintptr_t)name < 0x10000 || !*name) continue;
+        snprintf(names[n++], sizeof names[0], "%s", name);
+    }
+    if (n == room_member_count && !memcmp(names, room_member_names, sizeof names)) return;
+    for (int i = 0; i < n; ++i) {   /* a new name: the points and the draw again for it (share_room_points) */
+        int known = 0;
+        for (int j = 0; j < room_member_count && !known; ++j) known = !strcmp(names[i], room_member_names[j]);
+        if (!known && room_member_count) {
+            member_joined_ms = monotonic_ms();
+            printf("Team lobby: %s came into the room; the points and the draw go again\n", names[i]);
+            break;
+        }
+    }
+    __atomic_add_fetch(&room_member_seq, 1, __ATOMIC_SEQ_CST);
+    memcpy(room_member_names, names, sizeof names);
+    room_member_count = n;
+    __atomic_add_fetch(&room_member_seq, 1, __ATOMIC_SEQ_CST);
+}
+
+int runtime_online_room_members(char names[][24], int max) {
+    for (int tries = 0; tries < 8; ++tries) {
+        const unsigned before = __atomic_load_n(&room_member_seq, __ATOMIC_SEQ_CST);
+        if (before & 1) continue;
+        char copy[ROOM_MEMBERS][24];
+        memcpy(copy, room_member_names, sizeof copy);
+        const int count = room_member_count;
+        if (__atomic_load_n(&room_member_seq, __ATOMIC_SEQ_CST) != before) continue;
+        const int n = count < max ? count : max;
+        if (names && n > 0) memcpy(names, copy, (size_t)n * sizeof copy[0]);
+        return n;
+    }
+    return 0;
+}
+
 static void team_lobby_frame(void) {
+    room_members_publish();
     {   /* a room just created starts without teams (the game keeps the last room's choice) */
         static int rooms_seen = -1;
         static uint64_t new_room_until;
@@ -3736,7 +5224,10 @@ static void team_lobby_frame(void) {
             new_room_until = now + 4000;   /* the game sets the room up after its session: off for a few seconds */
             memset(room_points, 0, sizeof room_points);
             memset(room_points_base, 0, sizeof room_points_base);
+            player_points_restart();
+            draw_best_forget();
             kept_count = kept_pending = 0;
+            if (draw_count) { draw_count = draw_next = draw_raced = 0; ++draw_serial; }   /* a new room: no draw */
         }
         rooms_seen = rooms;
         if (new_room_until && now < new_room_until) {
@@ -3771,6 +5262,8 @@ static void team_lobby_frame(void) {
                 printf("Team lobby: the room's team points start again (%s)\n", gone ? "left the room" : "team count changed");
             memset(room_points, 0, sizeof room_points);
             memset(room_points_base, 0, sizeof room_points_base);
+            player_points_restart();
+            if (gone) draw_best_forget();
             kept_count = kept_pending = 0;
             room_points_teams = gone ? 0 : teams;
             if (gone) away_since = now;   /* once */
@@ -3779,6 +5272,8 @@ static void team_lobby_frame(void) {
         if (racing && private_team_race()) keep_race_teams();
         else if (kept_pending && in_online_room()) restore_race_teams(teams);   /* teams may be off: it turns them on */
         if (!racing) share_room_points(teams);
+        if (gone && draw_count) { draw_count = draw_next = draw_raced = 0; ++draw_serial; puts("Track draw: left the room, off"); }
+        draw_frame(teams, racing);
     }
     {
         int room_teams = 1;
@@ -3790,10 +5285,29 @@ static void team_lobby_frame(void) {
             unmute_other_screens();
         }
         if (team_preview) mute_other_screens();
+        /* a guest's team change reaches the host through the team screen's own timer (about 1.5 s after the
+         * change): closed sooner, the host never had it and the guest showed a team the room did not (21/11) */
+        static int preview_team = -1;
+        static uint64_t preview_team_changed;
+        if (team_preview) {
+            void *plist = player_manager && *player_manager ? pointer_at(*player_manager, 0x10) : NULL;
+            unsigned char *me = plist ? find_player(plist, controller_player(1)) : NULL;
+            int now_team = -1;
+            if (me) memcpy(&now_team, me + 0xe4, 4);
+            if (now_team != preview_team) {
+                if (preview_team >= 0) preview_team_changed = monotonic_ms();
+                preview_team = now_team;
+            }
+        } else {
+            preview_team = -1;
+            preview_team_changed = 0;
+        }
+        const int guest_waits = !team_room_host() && preview_team_changed &&
+                                monotonic_ms() - preview_team_changed < 1700;
         if (team_preview && team_preview_closing) {   /* closed once the X / circle is let go, a few frames on */
             static int free_frames;
             free_frames = runtime_replay_buttons_held() ? 0 : free_frames + 1;
-            if (free_frames >= 3) {
+            if (free_frames >= 3 && !guest_waits) {
                 free_frames = 0;
                 team_preview_closing = 0;
                 close_team_preview();
@@ -3823,6 +5337,7 @@ static void team_lobby_frame(void) {
     const int alpha_at = placeable_alpha_offset();
     /* the rows themselves are only touched in their own update (team_lobby_row); here only forgotten when gone */
     member_rows_clear = wanted;
+    draw_publish(wanted);
     for (int i = 0; i < MEMBER_ROWS; ++i)
         if (member_rows[i].row && now - member_rows[i].seen > 300) member_rows[i].row = NULL;
     {   /* once per room: what was found */
@@ -3910,6 +5425,14 @@ static int lobby_timer_texts(unsigned char **desc, unsigned char **value) {
  * the one the race starts on, the same on every screen. */
 static float ranked_component_left = -1.0f;
 static uint64_t ranked_component_at;
+static uint64_t ranked_component_room;
+static uint64_t ranked_component_seed;
+static int ranked_component_held;
+
+static int ranked_timer_matches(uint64_t room,uint64_t seed) {
+    /* A legacy timer can still be drawn without a ballot seed. */
+    return room && room==ranked_component_room && seed==ranked_component_seed;
+}
 
 /* Ranked lobby timer, the timer artwork's own two lines (TimerDesc over TimerValue): while the room is
  * short of its minimum the label reads "WAITING" and the number below reads "2/3"; from the minimum the
@@ -3923,6 +5446,11 @@ static BehaviorUpdate timer_native_update;
 static void **timer_vtable;
 static float timer_value_color[4], timer_value_scale[3];
 static uint64_t timer_pulse_at;
+
+static void forget_lobby_timer(void) {
+    timer_writer = timer_value = NULL;
+    timer_pulse_at = 0;
+}
 
 static void ABI timer_update(unsigned char *self, unsigned char *owner, float dt) {
     if (self == timer_writer) return;   /* the port writes this timer: no count, no pulse */
@@ -3962,16 +5490,134 @@ static void timer_stop_native(unsigned char *desc, unsigned char *value) {
 }
 
 static int ranked_waiting_players(void);
+struct ranked_hold_display { int players, minimum, waiting, seconds; };
+static struct ranked_hold_display ranked_hold_display(int seated,int local,int minimum,
+                                                       int64_t elapsed,float remaining) {
+    const int players=seated>0 && seated<=8 ? seated : local;
+    /* The server freezes the ballot while peer objects are being rebuilt.
+     * The display can outlive the native timer. Never count down locally. */
+    const float left=elapsed>=0 ? 60.f-(float)elapsed/1000.f : remaining;
+    const int seconds=left<0.f ? -1 : (int)ceilf(fmaxf(5.f,fminf(left,60.f)));
+    return (struct ranked_hold_display){players,minimum,players>0 && players<minimum,seconds};
+}
+static int ranked_retained_display(int survivor,struct ranked_hold_display *display) {
+    /* During promotion the retired native room owner can briefly report
+     * room zero. The authenticated handoff still owns this screen. */
+    /* The late-packet guard outlives the freeze. Once the live clock
+     * resumes, paint the ticking value even if an old close is in flight. */
+    const int guard=runtime_public_vote_keep_screen();
+    const int keep=guard && runtime_public_vote_recovering();
+    if (!guard && !(runtime_ranked_active() && runtime_public_found_room())) return 0;
+    const uint64_t seed=runtime_ranked_vote_seed();
+    const int current=seed && ranked_timer_matches(runtime_public_room(),seed);
+    if (!keep && !survivor &&
+        !(current && ranked_component_held && (guard || monotonic_ms()-ranked_component_at<1000))) return 0;
+    *display=ranked_hold_display(runtime_public_vote_players(),ranked_waiting_players(),
+                                runtime_public_ranked_min_players(),seed ? runtime_public_vote_elapsed(seed) : -1,
+                                current ? ranked_component_left : -1.f);
+    /* During the first replacement frame the new timer may not have
+     * ticked yet. A locked ballot still has a valid five-second floor. */
+    if (display->seconds<0 && guard && seed && runtime_public_countdown_locked(seed))
+        display->seconds=5;
+    return 1;
+}
+
+/* Use the same countdown and rounding as the label on this client. A
+ * retained ballot can display WAITING while its old timer still reads 05.
+ * A new room must never inherit that timer. Only inspect this on the UI thread. */
+enum { RANKED_LOBBY_EXIT_SECONDS = 12, RANKED_REFILL_BACK_MS = 10000 };
+struct ranked_back_policy {
+    uint64_t room, seed, unlock_at;
+    int counting, locked;
+};
+static struct ranked_back_policy ranked_back;
+
+static int ranked_back_step(struct ranked_back_policy *gate, uint64_t room, uint64_t seed,
+                            int waiting, int seconds, uint64_t now) {
+    if (!room || !seed || room != gate->room || seed != gate->seed)
+        *gate = (struct ranked_back_policy){.room=room, .seed=seed};
+    if (!room || !seed) return 0;
+    if (waiting) {
+        /* Start once on countdown -> WAITING. Heartbeats and a second
+         * host election during the same wait cannot extend the delay. */
+        if (gate->counting) gate->unlock_at = now + RANKED_REFILL_BACK_MS;
+        gate->counting = 0;
+        gate->locked = 0;
+        return now < gate->unlock_at;
+    }
+    /* A missing tick or replacement timer is not a new countdown. Keep
+     * the last decision for this room and ballot until the clock returns. */
+    if (seconds < 0) return gate->locked || now < gate->unlock_at;
+    gate->counting = 1;
+    gate->unlock_at = 0;
+    gate->locked = seconds <= RANKED_LOBBY_EXIT_SECONDS;
+    return gate->locked;
+}
+
+static int ranked_back_for_display(int retained, const struct ranked_hold_display *display) {
+    if (matchmaking_private_project || ranked_track_active ||
+        (!retained && (!runtime_ranked_active() || !runtime_public_match_active()))) {
+        ranked_back = (struct ranked_back_policy){0};
+        return 0;
+    }
+    const uint64_t room = runtime_public_room(), seed = runtime_ranked_vote_seed();
+    const uint64_t now = monotonic_ms();
+    const int waiting = retained ? display->waiting : runtime_online_mode_ranked_waiting();
+    /* Input may be the first callback after a long frame. A last-seconds
+     * sample from this ballot still counts, except across a refill wait. */
+    const int refilling = ranked_back.room==room && ranked_back.seed==seed && ranked_back.unlock_at;
+    const int current = ranked_timer_matches(room,seed) && ranked_component_at &&
+        ranked_component_left >= 0.f && ranked_component_left <= 60.f &&
+        (now - ranked_component_at < 1000 ||
+         (!refilling && ranked_component_left <= RANKED_LOBBY_EXIT_SECONDS));
+    const int seconds = retained ? display->seconds : current ? (int)ceilf(ranked_component_left) : -1;
+    return ranked_back_step(&ranked_back, room, seed, waiting, seconds, now);
+}
+
+int runtime_online_mode_ranked_exit_locked(void) {
+    struct ranked_hold_display display = {0};
+    const int retained = ranked_retained_display(runtime_public_waiting_for_opponent(), &display);
+    return ranked_back_for_display(retained, &display);
+}
+
+/* Native matchmaking uses legend slot 2 for the localized Back icon and
+ * label. Change only this project's entry. Input signal 9 is distinct. */
+static void ranked_back_legend(void *project, int locked) {
+    if (!project || !add_legend || !gui_manager || !*gui_manager) return;
+    if (ranked_back_hidden == locked && !(locked && ranked_back_refresh)) return;
+    unsigned char *remove = pointer_at(*gui_manager,0xf0);
+    void *vtable = pointer_at(project,0);
+    ProjectEvent dispatch = vtable ? (ProjectEvent)pointer_at(vtable,0xb0) : NULL;
+    if (!remove || !dispatch) return;
+    ranked_back_hidden = locked;
+    ranked_back_refresh = 0;
+    if (locked) {
+        int saved, button = 2;
+        memcpy(&saved,remove+0x18,sizeof saved);
+        memcpy(remove+0x18,&button,sizeof button);
+        dispatch(project,remove);
+        memcpy(remove+0x18,&saved,sizeof saved);
+    } else {
+        char *label = NULL;
+        add_legend(project,2,&label,1);
+    }
+}
+
+static char ranked_timer_desc[96];
+static const char *ranked_countdown_title(void) {
+    return ranked_timer_desc[0] && !runtime_text_is(ranked_timer_desc,"SEARCHING") &&
+        !runtime_text_is(ranked_timer_desc,"WAITING") ? ranked_timer_desc : runtime_text("Match Begins In");
+}
 static void ranked_waiting_timer(void) {
     static int shown;
-    static char saved_desc[96];
     const int survivor = runtime_public_waiting_for_opponent();
     const int found = runtime_public_found_room();
     const int ranked = runtime_ranked_active();
+    struct ranked_hold_display display={0};
+    const int retained=ranked_retained_display(survivor,&display);
     int elapsed = 0, timeout, range, search_ranked;
-    const int searching = survivor &&
+    const int searching = !retained && survivor &&
         runtime_matchmaking_view(&elapsed, &timeout, &range, &search_ranked);
-    const int retained = ranked && survivor && found;
     const int active = searching || retained || (ranked && found && runtime_public_match_active());
     if (!active && !shown) return;
     unsigned char *desc, *value;
@@ -3980,19 +5626,21 @@ static void ranked_waiting_timer(void) {
         return;
     }
     if (value != timer_value) {   /* a new timer project */
+        shown = 0;
         timer_value = value;
         timer_pulse_at = 0;
         timer_writer = NULL;
         memcpy(timer_value_color, value + 0xc0, sizeof timer_value_color);
         memcpy(timer_value_scale, value + 0x84, sizeof timer_value_scale);
     }
-    const int waiting = runtime_online_mode_ranked_waiting();
-    const int timed = ranked_component_left >= 0.0f && monotonic_ms() - ranked_component_at < 1000;
+    const int waiting = retained ? display.waiting : runtime_online_mode_ranked_waiting();
+    const int timed = ranked_component_left >= 0.0f && monotonic_ms() - ranked_component_at < 1000 &&
+                      ranked_timer_matches(runtime_public_room(),runtime_ranked_vote_seed());
     if (active && (searching || retained || waiting || timed)) {
         if (!shown) {
             const char *d = pointer_at(desc, 0x30);
-            snprintf(saved_desc, sizeof saved_desc, "%s", d && (uintptr_t)d >= 0x10000 ? d : "");
-            printf("Ranked lobby: the port writes the timer (label \"%s\")\n", saved_desc);
+            snprintf(ranked_timer_desc, sizeof ranked_timer_desc, "%s", d && (uintptr_t)d >= 0x10000 ? d : "");
+            printf("Ranked lobby: the port writes the timer (label \"%s\")\n", ranked_timer_desc);
         }
         timer_stop_native(desc, value);
         char text[128];
@@ -4001,17 +5649,17 @@ static void ranked_waiting_timer(void) {
             set_text(desc, runtime_text("SEARCHING"));
             snprintf(text, sizeof text, "%02d:%02d", elapsed / 60, elapsed % 60);
             set_text(value, text);
-        } else if (retained || waiting) {
+        } else if (waiting) {
             snprintf(text, sizeof text, "%s", runtime_text("WAITING"));
             set_text(desc, text);
-            snprintf(text, sizeof text, "%d/%d", ranked_waiting_players(),
-                     runtime_public_ranked_min_players());
+            snprintf(text, sizeof text, "%d/%d", retained ? display.players : ranked_waiting_players(),
+                     retained ? display.minimum : runtime_public_ranked_min_players());
             set_text(value, text);
-        } else {
-            seconds = (int)(ranked_component_left + 0.999f);
+        } else if (!retained || display.seconds>=0) {
+            seconds = retained ? display.seconds : (int)ceilf(ranked_component_left);
             if (seconds < 0) seconds = 0;
             if (seconds > 99) seconds = 99;
-            if (saved_desc[0]) set_text(desc, saved_desc);
+            set_text(desc, ranked_countdown_title());
             snprintf(text, sizeof text, "%02d", seconds);
             set_text(value, text);
         }
@@ -4033,7 +5681,7 @@ static void ranked_waiting_timer(void) {
         return;
     }
     if (!shown) return;
-    if (saved_desc[0]) set_text(desc, saved_desc);
+    if (ranked_timer_desc[0]) set_text(desc, ranked_timer_desc);
     if (hide_placeable) hide_placeable(value, 0);
     memcpy(value + 0xc0, timer_value_color, sizeof timer_value_color);
     memcpy(value + 0x84, timer_value_scale, sizeof timer_value_scale);
@@ -4042,10 +5690,93 @@ static void ranked_waiting_timer(void) {
     puts("Ranked lobby: the game's timer is back");
 }
 
+/* ---- Tacho: the overlay's player card (main online menu) and Mode Select panel ---------------------------------
+ * Filled on the game's thread here, where the menus' behaviour runs: the main online menu's root is named
+ * OCTR_MAIN_LOBBY (scripts/lobby_layout.py). */
+static pthread_mutex_t overlay_info_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t main_menu_ms;
+static OnlinePlayerCard player_card_info;
+
+static void upper_ascii(char *s) {
+    for (; *s; ++s) if (*s >= 'a' && *s <= 'z') *s -= 32;
+}
+
+static void fill_player_card(void) {
+    OnlinePlayerCard c;
+    memset(&c, 0, sizeof c);
+    const char *me = runtime_np_get_online_name();
+    if (me) snprintf(c.name, sizeof c.name, "%s", me);
+    int tier = 0, mmr = 0, placements = 0, position = 0;
+    c.ready = me && runtime_ranked_profile(me, 0, &tier, &mmr, &placements, &position);
+    c.tier_index = tier;
+    c.mmr = mmr;
+    c.position = position;
+    c.placements = placements;
+    snprintf(c.tier, sizeof c.tier, "%s", runtime_text(runtime_ranked_tier_name(0, tier)));
+    upper_ascii(c.tier);
+    snprintf(c.rank_word, sizeof c.rank_word, "%s", runtime_text("RANK"));
+    pthread_mutex_lock(&overlay_info_lock);
+    player_card_info = c;
+    main_menu_ms = monotonic_ms();
+    pthread_mutex_unlock(&overlay_info_lock);
+}
+
+/* Any thread: 1 while the main online menu is on screen, with the local player's ranked card. */
+int runtime_online_player_card(OnlinePlayerCard *out) {
+    pthread_mutex_lock(&overlay_info_lock);
+    const int on = main_menu_ms && monotonic_ms() - main_menu_ms < 300;
+    if (on && out) *out = player_card_info;
+    pthread_mutex_unlock(&overlay_info_lock);
+    return on;
+}
+
+/* Any thread: 1 while the Mode Select screen ("go to lobby", Game Mode, Race Type) is on screen, not for Ranked
+ * (its own notice and badge are there): the mode its selector shows (icon file name, title, description) and
+ * the race type when Cup is picked. Selector: 0 Normal, 1 Itemless, 2 Battle, 3 N.Sane, 4 Elimination. */
+int runtime_online_mode_choice(char *icon, size_t icon_size, char *title, size_t title_size, char *text, size_t text_size) {
+    const uint64_t at = __atomic_load_n(&mode_select_updated_ms, __ATOMIC_RELAXED);
+    if (!mode_select_active || !at || monotonic_ms() - at > 300 || runtime_ranked_selected()) return 0;
+    static const char *const icons[] = {"normal", "itemless", "battle", "nsane", "elimination"};
+    static const char *const names[] = {"NORMAL", "ITEMLESS", "BATTLE", "N.SANE MODE", "ELIMINATION"};
+    static const char *const texts[] = {
+        "Classic race with items: the first to cross the finish line wins.", "No items: pure driving and boosts.",
+        "Battle arenas: knock out your rivals with items.", "Two items at once: chaos from start to finish.",
+        "Every so often the last place is out. The last one standing wins."};
+    const int m = selector_mode_index >= 0 && selector_mode_index <= 4 ? selector_mode_index : 0;
+    const int cup = m != 2 && is_private() && private_cup_selected;
+    if (icon) snprintf(icon, icon_size, "%s", icons[m]);
+    if (title) {
+        if (m == 2) snprintf(title, title_size, "%s", runtime_text(names[m]));
+        else snprintf(title, title_size, "%s - %s", runtime_text(cup ? "CUP" : "SINGLE"), runtime_text(names[m]));
+    }
+    if (text) {
+        snprintf(text, text_size, "%s", runtime_text(texts[m]));
+        if (cup) snprintf(text + strlen(text), text_size - strlen(text), " %s",
+                          runtime_text("Several tracks in a row: whoever scores the most points wins."));
+    }
+    return 1;
+}
+
+/* Tacho: the main online menu is the one on screen (not under Options, the friend list...): its Ranked button
+ * (lobby_layout.py names it) is shown (no 0x400 flag, alpha over a half) along its parents up to the root. */
+static int main_menu_in_front(unsigned char *root) {
+    unsigned char *button = find_placeable(root, "OCTR_RANKED_BUTTON", 0);
+    if (!button) return 1;
+    for (int depth = 0; button && depth < 16; depth++) {
+        if ((*(uint32_t *)(button + 0xc) & 0x400) || *(float *)(button + 0xe0) < 0.5f) return 0;
+        if (button == root) break;
+        button = pointer_at(button, 0x40);
+    }
+    return 1;
+}
+
+static void ranked_ballot_tick(void);
+static void ranked_members_tick(void);
 static void ABI lobby_update(unsigned char *self, unsigned char *owner, float dt) {
     __atomic_store_n(&lobby_updated_ms, monotonic_ms(), __ATOMIC_RELAXED);
     const char *tag = owner ? pointer_at(owner, 0x28) : NULL;
     if (tag && (uintptr_t)tag < 0x10000) tag = NULL;
+    if (tag && !strcmp(tag, "OCTR_MAIN_LOBBY") && main_menu_in_front(owner)) fill_player_card();
     {   /* the menus this behavior runs in, by their tag: the private room's own (OCTR_PRIVATE_LOBBY) or any other,
          * untagged too (the online menus after leaving it); the last one seen says where the player is */
         const int private_menu = tag && !strcmp(tag, "OCTR_PRIVATE_LOBBY");
@@ -4061,10 +5792,20 @@ static void ABI lobby_update(unsigned char *self, unsigned char *owner, float dt
         void *root = project ? pointer_at(project, 0x10) : NULL;
         runtime_hof_update(runtime_online_mode_content(root), project);
     }
+    const int public_lobby = tag && !strcmp(tag, "OCTR_PUBLIC_LOBBY");
+    const unsigned generation = lobby_project_generation;
     original_lobby_update(self, owner, dt);
-    refresh_lobby_card(owner);
     refresh_lobby_members_visibility();
     runtime_public_itemless_update();
+    /* A rebind above can replace the timer, destroy the old owner or
+     * dispatch a nested close. Resolve all panels after that work, in
+     * this frame. Never dereference the previous root after an unload. */
+    if (generation == lobby_project_generation) refresh_lobby_card(owner);
+    if ((public_lobby && generation == lobby_project_generation) ||
+        (!matchmaking_private_project && runtime_public_vote_keep_screen())) {
+        ranked_members_tick();
+        ranked_ballot_tick();
+    }
     ranked_waiting_timer();
     runtime_party_experiment_tick();
     if (runtime_private_party_update()) return;
@@ -4098,10 +5839,12 @@ static void panel_visibility(unsigned char *panel, int active) {
     } else hide_placeable(panel,1);
 }
 
-static void matchmaking_labels(unsigned char *node, int active, int elapsed, int timeout, int range, int ranked, int waiting, int depth) {
+enum matchmaking_label { MATCH_SEARCH, MATCH_WAIT, MATCH_PAUSE };
+static void matchmaking_labels(unsigned char *node, int active, int elapsed, int timeout, int range, int ranked,
+                               enum matchmaking_label label, int depth) {
     if (!node || depth>16) return;
     const char *tag=pointer_at(node,0x28);
-    if (tag && !strcmp(tag,"OCTR_SEARCH_PANEL")) panel_visibility(node,active);
+    const int panel=tag && !strcmp(tag,"OCTR_SEARCH_PANEL");
     if (tag && active) {
         if (!strcmp(tag,"OCTR_SEARCH_TITLE") || !strcmp(tag,"OCTR_SEARCH_TIME")) {
             const int title=!strcmp(tag,"OCTR_SEARCH_TITLE");
@@ -4112,10 +5855,13 @@ static void matchmaking_labels(unsigned char *node, int active, int elapsed, int
                 *(unsigned *)(node+12)|=0x1000;
             }
         }
-        if (!strcmp(tag,"OCTR_SEARCH_TITLE")) set_text(node,waiting ? runtime_text("WAITING") : "SEARCHING");
+        if (!strcmp(tag,"OCTR_SEARCH_TITLE"))
+            set_text(node,label==MATCH_WAIT ? runtime_text("WAITING") :
+                          label==MATCH_PAUSE ? ranked_countdown_title() : "SEARCHING");
         else if (!strcmp(tag,"OCTR_SEARCH_TIME")) {
             char text[48];
-            if (waiting) snprintf(text,sizeof text,"%d/%d",elapsed,timeout);
+            if (label==MATCH_WAIT) snprintf(text,sizeof text,"%d/%d",elapsed,timeout);
+            else if (label==MATCH_PAUSE) snprintf(text,sizeof text,"%02d",elapsed);
             else if (!ranked) snprintf(text,sizeof text,"%02d:%02d",elapsed/60,elapsed%60);
             else snprintf(text,sizeof text,"%02d:%02d / %02d:%02d",elapsed/60,elapsed%60,timeout/60,timeout%60);
             set_text(node,text);
@@ -4135,7 +5881,9 @@ static void matchmaking_labels(unsigned char *node, int active, int elapsed, int
     int count=children ? *(int *)(children+12) : 0;
     void **items=children ? pointer_at(children,0x20) : NULL;
     for (int i=0;items && count<=256 && i<count;++i)
-        matchmaking_labels(items[i],active,elapsed,timeout,range,ranked,waiting,depth+1);
+        matchmaking_labels(items[i],active,elapsed,timeout,range,ranked,label,depth+1);
+    /* Prepare both replacement labels before exposing the parent. */
+    if (panel) panel_visibility(node,active);
 }
 
 int runtime_online_mode_matchmaking_cancel(int route) {
@@ -4159,6 +5907,65 @@ int runtime_online_mode_matchmaking_cancel(int route) {
     return 1;
 }
 
+/* The search / public room screen (Octane_Lobby_Matchmaking, root tag OCTR_PUBLIC_LOBBY) is open. */
+int runtime_online_mode_matchmaking_screen(void) {
+    return handle_object(&matchmaking_project) != NULL;
+}
+
+/* The same Back action closes customization, popups and the public lobby.
+ * Only an input delivered to the live public lobby marks a room exit. */
+int runtime_online_mode_public_input(const void *project) {
+    return project && !matchmaking_private_project && project==handle_object(&matchmaking_project);
+}
+
+/* The room's screen opened for a player still on the online menu once in a matchmaking room (the Ranked background
+ * search's direct entry, runtime_public_itemless.c), as the menus' enter-the-lobby node 0xeb81c0 does it past its
+ * checks: Octane_Lobby_Matchmaking opened with 0x986820 (the node's options: +0x08 0xfffffffe00000005, +0x18 the
+ * first local player's +0xb0, +0x1c -1; player -1), then Octane_Lobby_Main closed with 0x97e200. The node itself
+ * returns at once for the session's host (its guests' side of the host's "go to the lobby"); run with the host flag
+ * cleared, the screen came up but no map countdown nor vote started (01/12 test 15). Returns 1 when opened. */
+int runtime_online_mode_open_matchmaking_room(void) {
+    if (handle_object(&matchmaking_project)) return 0;
+    if (!open_project || !gui_manager || !*gui_manager || !finish_project_context) {
+        puts("Online UI: the room's screen: no open function");
+        return 0;
+    }
+    int local = -1;
+    void *list = player_manager && *player_manager ? pointer_at(*player_manager, 0x10) : NULL;
+    const int count = list ? *(const int *)((unsigned char *)list + 0xc) : 0;
+    unsigned char **items = list ? pointer_at(list, 0x20) : NULL;
+    for (int i = 0; items && i < count && i < 64; ++i) {
+        unsigned slot = 0;
+        if (!items[i]) continue;
+        memcpy(&slot, items[i] + 0x20, 4);
+        if (slot < 8) { memcpy(&local, items[i] + 0xb0, 4); break; }
+    }
+    unsigned char options[0x28] = {0}, context[0x10] = {0};
+    const uint64_t kind = 0xfffffffe00000005ull;
+    const int none = -1;
+    memcpy(options + 0x08, &kind, 8);
+    memcpy(options + 0x18, &local, 4);
+    memcpy(options + 0x1c, &none, 4);
+    void *result = NULL;
+    printf("Online UI: opening Octane_Lobby_Matchmaking for the room (local player %d)\n", local);
+    open_project(&result, *gui_manager, "Octane_Lobby_Matchmaking", options, -1, context, 0.0f);
+    finish_project_context(context);
+    assign_handle(context + 8, NULL);
+    assign_handle(context, NULL);
+    const int opened = result != NULL;
+    assign_handle((unsigned char *)&result, NULL);
+    unsigned char *menu = handle_object(&lobby_main_project);
+    if (opened && menu && close_gui_project) {
+        void *keep = NULL;
+        make_handle(&keep, menu);   /* alive until the game is done with it */
+        close_gui_project(*gui_manager, NULL, 0, menu);
+        assign_handle((unsigned char *)&keep, NULL);
+        puts("Online UI: Octane_Lobby_Main closed under the room's screen");
+    }
+    assign_handle((unsigned char *)&lobby_main_project, NULL);
+    return opened;
+}
+
 int runtime_online_mode_matchmaking_timeout(void) {
     return runtime_online_mode_matchmaking_cancel(0);
 }
@@ -4170,22 +5977,41 @@ void runtime_online_mode_matchmaking_update(unsigned char *root) {
     if (project && handle_object(&matchmaking_project)!=project) {
         assign_handle((unsigned char *)&matchmaking_project,NULL);
         make_handle(&matchmaking_project,project);
+        if (handle_object(&matchmaking_project)==project) ++matchmaking_project_generation;
+        ranked_back_hidden = ranked_back_refresh = 0;
         /* A new lobby project: draw the searching panel once early, off the queue. */
         search_panel_prewarm=1;
         search_panel_shrunk=0;
     }
     if (matchmaking_private_project) return;
     int elapsed=0,timeout=180,range=0,ranked=0;
-    int active=runtime_matchmaking_view(&elapsed,&timeout,&range,&ranked);
-    const int waiting = !active && runtime_ranked_active() && runtime_public_waiting_for_opponent() && runtime_public_found_room();
-    if (waiting) {
-        elapsed = ranked_waiting_players();
-        timeout = runtime_public_ranked_min_players();
-        ranked = 0; /* Rank range belongs to a search. */
+    struct ranked_hold_display display={0};
+    const int survivor=runtime_public_waiting_for_opponent();
+    const int retained=ranked_retained_display(survivor,&display);
+    const int active=!retained && runtime_matchmaking_view(&elapsed,&timeout,&range,&ranked);
+    /* A replacement project must never prewarm a visible Search label. */
+    if (retained) search_panel_prewarm=0;
+    enum matchmaking_label label=MATCH_SEARCH;
+    if (retained && (display.waiting || display.seconds>=0)) {
+        label=display.waiting ? MATCH_WAIT : MATCH_PAUSE;
+        elapsed=display.waiting ? display.players : display.seconds;
+        timeout=display.minimum;
     }
     unsigned char *desc, *value;
-    const int native_timer = runtime_public_waiting_for_opponent() && lobby_timer_texts(&desc, &value) && placeable_shown(desc, NULL);
-    matchmaking_labels(root,(active || waiting) && !native_timer,elapsed,timeout,range,ranked,waiting,0);
+    const int native_timer = (retained || survivor) &&
+        lobby_timer_texts(&desc, &value) && placeable_shown(desc, NULL) && placeable_shown(value, NULL);
+    /* The timer belongs to the native peer session. Keep the room's copy
+     * on its original anchor until the first replacement peer spawns. */
+    static int showing_copy;
+    const int copy=retained && label!=MATCH_SEARCH && !native_timer;
+    if (copy!=showing_copy) {
+        showing_copy=copy;
+        if (copy) printf("Ranked lobby: holding room panel without native timer (%d/%d, %ds)\n",
+                         display.players,display.minimum,display.seconds);
+    }
+    matchmaking_labels(root,(active || label!=MATCH_SEARCH) && !native_timer,elapsed,timeout,range,ranked,label,0);
+    if (project && project == handle_object(&matchmaking_project))
+        ranked_back_legend(project, ranked_back_for_display(retained, &display));
 }
 
 static void refresh_lobby_card(unsigned char *owner) {
@@ -4196,12 +6022,12 @@ static void refresh_lobby_card(unsigned char *owner) {
         /* Party members can retain private scene/selector state in public. */
         int type = 0;
         if (network && *network) memcpy(&type, *network + 0x13c, sizeof type);
+        const int ranked = runtime_ranked_active() || runtime_public_vote_keep_screen();
         if (type != 2) {
-            update_card(owner, NULL, runtime_ranked_active()
+            update_card(owner, NULL, ranked
                         ? (runtime_public_itemless_lobby_mode() ? "RANKED - ITEMLESS" : "RANKED - NORMAL")
                         : (runtime_public_itemless_lobby_mode() ? "SINGLE RACE - ITEMLESS" : "SINGLE RACE - NORMAL"), NULL, 0);
         }
-        const int ranked = runtime_ranked_active();
         const int mode = runtime_public_itemless_lobby_mode() ? 1 : 0;
         const char *me = runtime_np_get_online_name();
         int ignored_mode = mode;
@@ -4230,7 +6056,8 @@ static void refresh_lobby_card(unsigned char *owner) {
     char mode[48];
     /* Show the chosen/adopted mode even before another player sends game traffic. */
     snprintf(mode, sizeof mode, "%s RACE - %s", cup_mode ? "CUP" : "SINGLE",
-             runtime_speed_mode_enabled() ? "ITEMLESS" : runtime_nsane_mode_enabled() ? "N.SANE MODE" : "NORMAL");
+             runtime_speed_mode_enabled() ? "ITEMLESS" : runtime_nsane_mode_enabled() ? "N.SANE MODE" :
+             runtime_elimination_mode_enabled() ? "ELIMINATION" : "NORMAL");
     update_card(owner, name, mode, preview, 0);
 }
 
@@ -4409,8 +6236,46 @@ static void collision_selector_event(unsigned char *self, void *event, unsigned 
     collision_selector_visibility(self, owner);
 }
 
+/* The TEAMS row: hidden in an Elimination room (one racer wins, teams mean nothing there), its neighbours' up/down
+ * navigation going round it; shown again for another mode. */
+static void team_row_visibility(unsigned char *self, unsigned char *owner) {
+    static unsigned char *hidden_owner;
+    if (!owner) return;
+    const int hide = is_private() && !battle_selected() && runtime_elimination_mode_enabled();
+    if (!hide && hidden_owner != owner) return;   /* never hidden by us: as the game has it */
+    unsigned flags;
+    memcpy(&flags, owner + 12, 4);
+    const unsigned wanted = hide ? flags | 0x1400u : ((flags & ~0x1400u) | 0x1000u);
+    if (wanted != flags) {
+        memcpy(owner + 12, &wanted, 4);
+        static int told = -1;   /* the game sets the row's flags again and again: told once per change */
+        if (told != hide) printf("Native private TEAM: the teams row %s (Elimination room)\n", hide ? "hidden" : "shown again");
+        told = hide;
+    }
+    hidden_owner = hide ? owner : NULL;
+    unsigned char *before = pointer_at(self, 0x110), *after = pointer_at(self, 0x118);
+    unsigned char *previous = row_behavior(before), *next = row_behavior(after);
+    void *down = hide ? (void *)after : owner, *up = hide ? (void *)before : owner;
+    if (previous) memcpy(previous + 0x118, &down, sizeof down);
+    if (next) memcpy(next + 0x110, &up, sizeof up);
+}
+
 static void ABI team_count_update(unsigned char *self, unsigned char *owner, float dt) {
     original_selector_update(self, owner, dt);
+    if (!collision_selector(self)) {
+        if (runtime_elimination_mode_enabled() && is_private() && race_settings && *race_settings) {
+            int teams;
+            memcpy(&teams, *race_settings + 0x28, 4);
+            if (teams != 1) {
+                normalize_race_teams();
+                const int index = 0;
+                memcpy(self + 0x190, &index, 4);
+                if (pointer_at(self, 0x198)) refresh_selector(self);
+                if (!runtime_room_mode_following()) broadcast_private_race_settings(*race_settings);
+            }
+        }
+        team_row_visibility(self, owner);
+    }
     if (collision_selector(self)) {
         int selected;
         memcpy(&selected, self + 0x190, 4);
@@ -4517,7 +6382,7 @@ static void refresh_mode_options(unsigned char *self) {
     unsigned char *options = pointer_at(self, 0x1a8);
     const int count = options ? *(int *)(options + 12) : 0;
     /* NORMAL / ITEMLESS / BATTLE, and N.SANE as a fourth option (private rooms only). */
-    if (count != 3 && !(count == 4 && mode_selector(self, count))) return;
+    if (count != 3 && !(count >= 4 && mode_selector(self, count))) return;
     unsigned char *available = pointer_at(self, 0x1b0);
     unsigned char *items = available ? pointer_at(available, 0x20) : NULL;
     if (!items) return;
@@ -4525,7 +6390,8 @@ static void refresh_mode_options(unsigned char *self) {
     const unsigned char enabled[] = {1,
         (unsigned char)(private || runtime_public_itemless_available()),
         (unsigned char)(private || !runtime_ranked_selected()),
-        (unsigned char)(private && runtime_nsane_available())};
+        (unsigned char)(private && runtime_nsane_available()),
+        (unsigned char)(private && runtime_elimination_available())};   /* ELIMINATION: private rooms only */
     const int changed = memcmp(items, enabled, (size_t)count);
     memcpy(items, enabled, (size_t)count);
     self[0x194] = 1;
@@ -4538,15 +6404,17 @@ static void refresh_mode_options(unsigned char *self) {
 
 static void ABI selector_update(unsigned char *self, unsigned char *owner, float dt) {
     if (runtime_private_party_update()) return;
+    const unsigned generation = lobby_project_generation;
     refresh_mode_options(self);
     original_selector_update(self, owner, dt);
+    if (generation != lobby_project_generation || runtime_public_vote_guest_holding()) return;
     unsigned char *options = pointer_at(self, 0x1a8);
     int count = 0;
     if (options) memcpy(&count, options + 12, 4);
-    if (count == 3 || (count == 4 && mode_selector(self, count))) {
+    if (count == 3 || (count >= 4 && mode_selector(self, count))) {
         if (mode_select_active)
             __atomic_store_n(&mode_select_updated_ms, monotonic_ms(), __ATOMIC_RELAXED);
-        race_type_visibility(self, owner, is_private() && selector_mode_index != 2);
+        race_type_visibility(self, owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
         unsigned char *root = ranked_mode_select_root(owner);
         if (root) {
             const int ranked = runtime_ranked_selected() && !is_private();
@@ -4558,7 +6426,7 @@ static void ABI selector_update(unsigned char *self, unsigned char *owner, float
     } else if (count == 2 && race_type_selector(self)) {
         unsigned char *mode_owner = pointer_at(self, 0x110);
         unsigned char *mode = row_behavior(mode_owner);
-        if (mode) race_type_visibility(mode, mode_owner, is_private() && selector_mode_index != 2);
+        if (mode) race_type_visibility(mode, mode_owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
     }
 }
 
@@ -4645,10 +6513,10 @@ int runtime_online_mode_in_private(void) {
  * flag does not hold during these races (runtime_speed_race_active, Itemless). */
 int runtime_online_mode_private_cup_race(void) { return private_cup_race_active; }
 
-/* The Game Mode selector: NORMAL / ITEMLESS / BATTLE (/ N.SANE MODE), recognized by its labels so that
- * another selector with as many options (team count) is never taken for it. */
+/* The Game Mode selector: NORMAL / ITEMLESS / BATTLE (/ N.SANE MODE / ELIMINATION), recognized by its labels so
+ * that another selector with as many options (team count) is never taken for it. */
 static int mode_selector(const unsigned char *self, int count) {
-    if (count != 3 && count != 4) return 0;
+    if (count < 3 || count > 5) return 0;
     unsigned char *options = pointer_at(self, 0x1a8);
     const char **labels = options ? pointer_at(options, 0x20) : NULL;
     return labels && runtime_text_is(labels[1], "ITEMLESS");
@@ -4670,11 +6538,13 @@ static void ABI select_mode(void *sender, int index) {
         original_choice(sender, index);
         return;
     }
+    if (runtime_public_vote_guest_holding()) return;
     const int private = is_private();
     if (!private && index == 2 && runtime_ranked_selected()) return;
     if (!private) private_collision_selected = 0;
     if (!private && index == 1 && !runtime_public_itemless_available()) return;
     if (index == 3 && (!private || !runtime_nsane_available())) return; /* N.Sane: private rooms only */
+    if (index == 4 && (!private || !runtime_elimination_available())) return; /* Elimination: private rooms only */
     selector_mode_index = index;
     clear_team_selector();
     cup_timer_pending = 0;
@@ -4682,20 +6552,23 @@ static void ABI select_mode(void *sender, int index) {
     runtime_public_itemless_select(!private && index == 1);
     const int speed = index == 1 && private;
     const int nsane = index == 3 && private;
+    const int elimination = index == 4 && private;
     if (private) {
         private_speed_selected = speed;
         private_nsane_selected = nsane;
-        if (index == 2) {
+        private_elimination_selected = elimination;
+        if (index == 2 || index == 4) {   /* BATTLE, ELIMINATION: no CUP */
             private_cup_selected = 0;
             remote_cup_selected = -1;
         }
     }
-    /* Room mode for RyuNET: 0 normal, 1 itemless (speed), 2 n.sane. */
-    if (runtime_online_mode_chosen) runtime_online_mode_chosen(speed ? 1 : nsane ? 2 : 0, private);
+    /* Room mode for RyuNET: 0 normal, 1 itemless (speed), 2 n.sane, 3 elimination. */
+    if (runtime_online_mode_chosen) runtime_online_mode_chosen(speed ? 1 : nsane ? 2 : elimination ? 3 : 0, private);
     runtime_speed_mode_set(speed);
     runtime_nsane_mode_set(nsane);
+    runtime_elimination_mode_set(elimination);
     printf("Native Online mode: %s (%s)\n", index == 1 ? "ITEMLESS" : index == 2 ? "BATTLE" :
-           index == 3 ? "N.SANE" : "NORMAL", private ? "private" : "public");
+           index == 3 ? "N.SANE" : index == 4 ? "ELIMINATION" : "NORMAL", private ? "private" : "public");
     original_choice(sender, index == 2 ? 1 : 0);
 }
 
@@ -4713,6 +6586,14 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         base_event(self, event, owner);
         printf("Native Race Type selector initialized: %s\n", private_cup_selected ? "CUP" : "SINGLE");
     } else if ((count == 3 || mode_selector(self, count)) && vtable[0](event) == *initialize_type) {
+        /* A detached guest can visit Mode Select on the way back into
+         * the same room. Leave the return choice and party intact. */
+        if (runtime_public_vote_guest_hold()) {
+            const int index = !!runtime_public_itemless_lobby_mode();
+            memcpy(self + 0x190, &index, sizeof index);
+            base_event(self, event, owner);
+            return;
+        }
         if (ranked_mode_select_root(owner)) runtime_public_itemless_menu_return();
         fprintf(stderr, "ModeSelect selector: ranked=%d private=%d\n",
             runtime_ranked_selected(), is_private());
@@ -4725,14 +6606,17 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         mode_select_active = 1;
         if (!private) private_collision_selected = 0;
         /* N.Sane (the fourth option): private rooms only, when its hooks are in. */
-        if (count == 4) items[3] = (unsigned char)(private && runtime_nsane_available());
+        if (count >= 4) items[3] = (unsigned char)(private && runtime_nsane_available());
+        if (count >= 5) items[4] = (unsigned char)(private && runtime_elimination_available());   /* ELIMINATION */
         int type;
         memcpy(&type, *network + 0x13c, sizeof type);
         const int following = runtime_room_mode_following();
         const int private_speed = following ? runtime_speed_mode_enabled() : private_speed_selected;
-        const int private_nsane = count == 4 && items[3] &&
+        const int private_nsane = count >= 4 && items[3] &&
             (following ? runtime_nsane_mode_enabled() : private_nsane_selected);
-        int index = type == 2 && items[2] ? 2 : private && private_nsane ? 3 :
+        const int private_elimination = count >= 5 && items[4] &&
+            (following ? runtime_elimination_mode_enabled() : private_elimination_selected);
+        int index = type == 2 && items[2] ? 2 : private && private_nsane ? 3 : private && private_elimination ? 4 :
                     (items[1] && (private ? private_speed : runtime_public_itemless_selected()) ? 1 : 0);
         if (!private && matchmaking_return_mode>=0) {
             if (matchmaking_return_mode<3 && items[matchmaking_return_mode]) index=matchmaking_return_mode;
@@ -4748,20 +6632,23 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         }
         selector_mode_index = index;
         memcpy(self + 0x190, &index, sizeof index);
+        if (!private) runtime_public_itemless_shown(index == 1);
         runtime_speed_mode_set(private && index == 1);
         runtime_nsane_mode_set(private && index == 3);
+        runtime_elimination_mode_set(private && index == 4);
         /* The asset already supplies all options. Keep the base selector initialization. */
         base_event(self, event, owner);
-        race_type_visibility(self, owner, private && index != 2);
+        race_type_visibility(self, owner, private && index != 2 && index != 4);   /* BATTLE, ELIMINATION: single races */
     } else {
         const int previous = customized_selector;
         const int mode = mode_selector(self, count);
+        const unsigned generation = lobby_project_generation;
         customized_selector = race ? 2 : mode;
         original_event(self, event, owner);
         customized_selector = previous;
-        if (mode) {
+        if (mode && generation == lobby_project_generation && !runtime_public_vote_guest_holding()) {
             /* The emitted choice precedes both native UI and network updates. */
-            race_type_visibility(self, owner, is_private() && selector_mode_index != 2);
+            race_type_visibility(self, owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
         }
     }
 }
@@ -4797,29 +6684,206 @@ static NativeEvent native_loopback_destroy, native_loopback_delete;
 static pthread_mutex_t loopback_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Native enqueue caches the tail across allocation; dequeue can free it meanwhile. */
+
+/* The queue of the messages this game sends itself (a host is also a player): +0x38 head, +0x40 tail, +0x48
+ * count; a node of 0x18 bytes: message, next, previous. Since v0.9.6 about a quarter of the crashes read a head
+ * that is not an address (0x19f7e4, online, in the menus): something writes over the queue or a node of it.
+ * Every change goes through the four functions below, so a copy kept here says what the queue must hold. When
+ * the game's differs, the messages are given from the copy, in order, and the damage is logged: the crash does
+ * not happen and the log shows what was written and where. Not the fix of what writes it. */
+enum { LOOPBACK_QUEUES = 8, LOOPBACK_TRACKED = 256 };
+typedef struct {
+    unsigned char *self;
+    void *nodes[LOOPBACK_TRACKED], *messages[LOOPBACK_TRACKED], *kinds[LOOPBACK_TRACKED];
+    unsigned first, count;       /* what the game's list holds */
+    unsigned rescued;            /* the first ones, taken out of a damaged list: given from here */
+    int untracked;               /* more than fit: not checked until the game's list is empty */
+} LoopbackCopy;
+static LoopbackCopy loopback_copies[LOOPBACK_QUEUES];
+static int loopback_damages;
+static uintptr_t loopback_vtable;   /* the queue's own table: an object without it is not a queue (any more) */
+
+int runtime_host_readable(const void *p, size_t n);   /* runtime_hero_guard.c */
+
+/* Tacho (crash of 21/12, a new Casual search after leaving a room): a call can come for a queue that is gone.
+ * Nothing is done with one that is not readable or has not the queue's table; its copy is forgotten. */
+static int loopback_owner(unsigned char *self, const char *operation) {
+    uintptr_t table = 0;
+    if (self && !((uintptr_t)self & 7) && runtime_host_readable(self, 0x50)) memcpy(&table, self, sizeof table);
+    if (loopback_vtable && table == loopback_vtable) return 1;
+    static unsigned reports;
+    if (reports < 8) {
+        ++reports;
+        fprintf(stderr, "Loopback queue: %s for %p ignored: not a queue now\n", operation, (void *)self);
+    }
+    for (int i = 0; i < LOOPBACK_QUEUES; ++i)
+        if (loopback_copies[i].self == self) memset(&loopback_copies[i], 0, sizeof loopback_copies[i]);
+    return 0;
+}
+
+static LoopbackCopy *loopback_copy(unsigned char *self, int create) {
+    LoopbackCopy *unused = NULL;
+    for (int i = 0; i < LOOPBACK_QUEUES; ++i) {
+        if (loopback_copies[i].self == self) return &loopback_copies[i];
+        if (!loopback_copies[i].self && !unused) unused = &loopback_copies[i];
+    }
+    if (!create || !unused) return NULL;
+    memset(unused, 0, sizeof *unused);
+    unused->self = self;
+    unsigned count;
+    memcpy(&count, self + 0x48, sizeof count);
+    unused->untracked = count != 0;
+    return unused;
+}
+
+static void loopback_words(const char *what, const unsigned char *from, size_t length) {
+    fprintf(stderr, "  %s %p:", what, (const void *)from);
+    if (!from || ((uintptr_t)from & 7) || !runtime_host_readable(from, length)) { fputs(" not readable\n", stderr); return; }
+    for (size_t i = 0; i < length; i += 8) {
+        unsigned long long word;
+        memcpy(&word, from + i, sizeof word);
+        fprintf(stderr, " %llx", word);
+    }
+    fputc('\n', stderr);
+}
+
+/* 1 when the game's list is what the copy says (only its ends are looked at: the next message to give). */
+static int loopback_intact(const LoopbackCopy *q) {
+    void *head = pointer_at(q->self, 0x38), *tail = pointer_at(q->self, 0x40);
+    unsigned count;
+    memcpy(&count, q->self + 0x48, sizeof count);
+    const unsigned expected = q->count - q->rescued;
+    if (count != expected) return 0;
+    if (!expected) return !head && !tail;
+    const unsigned first = (q->first + q->rescued) % LOOPBACK_TRACKED;
+    const unsigned last = (q->first + q->count - 1) % LOOPBACK_TRACKED;
+    if (head != q->nodes[first] || tail != q->nodes[last]) return 0;
+    return pointer_at(head, 0) == q->messages[first] &&
+        pointer_at(head, 8) == (expected > 1 ? q->nodes[(first + 1) % LOOPBACK_TRACKED] : NULL);
+}
+
+/* The game's list starts again empty; its messages wait in the copy, each with the reference its node held. The
+ * nodes are left alone: who wrote over them may still use them. */
+static void loopback_rescue(LoopbackCopy *q, const char *when) {
+    if (loopback_damages++ < 4) {
+        const unsigned first = (q->first + q->rescued) % LOOPBACK_TRACKED;
+        fprintf(stderr, "Loopback queue: damaged (%s), %u messages kept; expected head %p, tail %p\n", when,
+                q->count - q->rescued, q->count > q->rescued ? q->nodes[first] : NULL,
+                q->count > q->rescued ? q->nodes[(q->first + q->count - 1) % LOOPBACK_TRACKED] : NULL);
+        loopback_words("queue", q->self, 0x50);
+        loopback_words("before the queue", q->self - 0x60, 0x60);
+        if (q->count > q->rescued) {
+            loopback_words("first node", q->nodes[first], 0x18);
+            loopback_words("before the node", (unsigned char *)q->nodes[first] - 0x60, 0x60);
+        }
+        fflush(stderr);
+    }
+    q->rescued = q->count;
+    memset(q->self + 0x38, 0, 0x14);
+}
+
+/* A rescued message given as the native receive does: the node's reference passes to the caller. */
+static int loopback_give(LoopbackCopy *q, void **out, unsigned char *reliable) {
+    while (q->rescued) {
+        void *message = q->messages[q->first], *kind = q->kinds[q->first];
+        q->first = (q->first + 1) % LOOPBACK_TRACKED;
+        --q->rescued;
+        --q->count;
+        int references;
+        memcpy(&references, (unsigned char *)message + 8, sizeof references);
+        if (pointer_at(message, 0) != kind || references <= 0) continue;   /* given back already: not a message now */
+        unsigned char *old = *out;
+        if (old && __atomic_sub_fetch((int *)(void *)(old + 8), 1, __ATOMIC_SEQ_CST) == 0)
+            ((NativeEvent)pointer_at(pointer_at(old, 0), 8))(old);
+        *out = message;
+        *reliable = 1;
+        return 1;
+    }
+    return 0;
+}
+
 static unsigned char ABI loopback_send(void *self, void *message) {
     pthread_mutex_lock(&loopback_mutex);
+    if (!loopback_owner(self, "send")) {
+        pthread_mutex_unlock(&loopback_mutex);
+        return 0;
+    }
+    LoopbackCopy *q = loopback_copy(self, 1);
+    if (q && !q->untracked && !loopback_intact(q)) loopback_rescue(q, "sending");
     unsigned char result = native_loopback_send(self, message);
+    if (q && !q->untracked && result) {
+        if (q->count < LOOPBACK_TRACKED) {
+            const unsigned at = (q->first + q->count++) % LOOPBACK_TRACKED;
+            q->nodes[at] = pointer_at(self, 0x40);
+            q->messages[at] = pointer_at(message, 0);
+            q->kinds[at] = pointer_at(q->messages[at], 0);
+        } else if (!q->rescued) {
+            q->untracked = 1;
+        }
+    }
     pthread_mutex_unlock(&loopback_mutex);
     return result;
 }
 
 static unsigned char ABI loopback_receive(void *self, void *message, void *reliable) {
     pthread_mutex_lock(&loopback_mutex);
+    if (!loopback_owner(self, "receive")) {
+        pthread_mutex_unlock(&loopback_mutex);
+        return 0;
+    }
+    LoopbackCopy *q = loopback_copy(self, 0);
+    if (!q || q->untracked) {   /* not watched: at least a head that is not a node is not read (Tacho) */
+        unsigned count;
+        memcpy(&count, (unsigned char *)self + 0x48, sizeof count);
+        void *head = pointer_at(self, 0x38);
+        if (count && (!head || ((uintptr_t)head & 7) || !runtime_host_readable(head, 0x18))) {
+            fprintf(stderr, "Loopback queue: an unwatched list with %u messages and head %p discarded\n", count, head);
+            memset((unsigned char *)self + 0x38, 0, 0x14);
+            if (q) memset(q, 0, sizeof *q);
+            pthread_mutex_unlock(&loopback_mutex);
+            return 0;
+        }
+    }
+    if (q && !q->untracked && !loopback_intact(q)) loopback_rescue(q, "receiving");
+    if (q && q->rescued && loopback_give(q, message, reliable)) {
+        pthread_mutex_unlock(&loopback_mutex);
+        return 1;
+    }
     unsigned char result = native_loopback_receive(self, message, reliable);
+    if (q && q->untracked) {
+        unsigned count;
+        memcpy(&count, (unsigned char *)self + 0x48, sizeof count);
+        if (!count) memset(q, 0, sizeof *q);
+    } else if (q && result && q->count) {
+        q->first = (q->first + 1) % LOOPBACK_TRACKED;
+        --q->count;
+    }
     pthread_mutex_unlock(&loopback_mutex);
     return result;
 }
 
+static void loopback_forget(unsigned char *self) {
+    LoopbackCopy *q = loopback_copy(self, 0);
+    if (!q) return;
+    if (!q->untracked && !loopback_intact(q)) loopback_rescue(q, "closing");
+    memset(q, 0, sizeof *q);
+}
+
 static void ABI loopback_destroy(unsigned char *self) {
     pthread_mutex_lock(&loopback_mutex);
-    native_loopback_destroy(self);
+    if (loopback_owner(self, "destroy")) {
+        loopback_forget(self);
+        native_loopback_destroy(self);
+    }
     pthread_mutex_unlock(&loopback_mutex);
 }
 
 static void ABI loopback_delete(unsigned char *self) {
     pthread_mutex_lock(&loopback_mutex);
-    native_loopback_delete(self);
+    if (loopback_owner(self, "delete")) {
+        loopback_forget(self);
+        native_loopback_delete(self);
+    }
     pthread_mutex_unlock(&loopback_mutex);
 }
 
@@ -4829,6 +6893,7 @@ static int loopback_queue_start(unsigned char *image) {
     if (slots[0] != image + 0x19f920 || slots[1] != image + 0x19fa20 ||
         slots[2] != image + 0x19f570 || slots[3] != image + 0x19f580 ||
         slots[4] != image + 0x19f7a0) return 0;
+    loopback_vtable = (uintptr_t)(image + 0x2423cc8);
     native_loopback_destroy = (NativeEvent)slots[0];
     native_loopback_delete = (NativeEvent)slots[1];
     native_loopback_send = (LoopbackSend)slots[3];
@@ -4844,11 +6909,16 @@ static int loopback_queue_start(unsigned char *image) {
  * time: the same on every game, a late joiner included). */
 static unsigned char *countdown_started_timer;
 static float countdown_started_full;
+static float countdown_cutoffs[3];
+extern int runtime_public_vote_result(uint64_t seed,const char *observed_name,int observed_mode,
+                                      char name[256],int *mode);
+extern int runtime_public_ranked_vote(uint64_t seed,uint64_t pid,int observed);
 static void countdown_init_native(unsigned char *self);
 static void ABI countdown_init(unsigned char *self) {
     countdown_init_native(self);
     countdown_started_timer = self;
     memcpy(&countdown_started_full, self + 0x28, sizeof countdown_started_full);
+    memcpy(countdown_cutoffs,self+0x30,sizeof countdown_cutoffs);
 }
 
 /* Initialize before the native timer creates its UI and replication state. */
@@ -4880,14 +6950,6 @@ static void countdown_init_native(unsigned char *self) {
     } else original_countdown_init(self);
 }
 
-/* Ranked: the map countdown waits for the players the server asks for (RYUNET_RANKED_MIN_PLAYERS,
- * from room-alive): below it, the host keeps the timer at its full time every tick, so it neither
- * counts down nor ends; when a player leaves during the countdown it goes back to full and waits
- * again. The host alone: only the host's timer counts (0xeb7950 subtracts the frame's time when the
- * component has no network object or its +0x3b bit 0 is set), a guest's +0x28 is the host's,
- * replicated. Holding it on the guests too (test19/20) wrote each guest's own "full" over the
- * host's value and the rooms' countdowns drifted apart (20/11: 23 on one screen, 00 on another).
- * The cancel at the map vote's end (runtime_public_ranked_short) stays as the last net. */
 /* Players in the online room now, from the game's own player list (any thread reads it as the menus do). */
 int runtime_online_mode_room_players(void) {
     void *list = player_manager && *player_manager ? pointer_at(*player_manager, 0x10) : NULL;
@@ -4905,26 +6967,55 @@ int runtime_online_mode_ranked_waiting(void) {
     return players > 0 && players < runtime_public_ranked_min_players();
 }
 
-/* The players shown in "WAITING x/y": the server's count when it has one (it counts a guest still
- * joining through the relay), else the game's own list. */
+/* Both timer projects display the roster that is actually on this screen.
+ * The promotion document may still say one when a guest has already joined.
+ * Reservations have their own rows and are not connected players. Never
+ * use this display fallback to release the authoritative vote hold. */
 static int ranked_waiting_players(void) {
-    const int players = runtime_public_waiting_for_opponent();
-    if (players) return players;
-    return runtime_online_mode_room_players();
+    const int present = runtime_online_mode_room_players();
+    return present ? present : runtime_public_waiting_for_opponent();
 }
 
-/* Ranked: every game, host or guest, keeps its map countdown at 60 while its own list of the room's
- * players is short of the server's minimum (RYUNET_RANKED_MIN_PLAYERS, from room-alive), and lets it
- * run once the minimum is there: they all see the last player come in at about the same moment and
- * start together, and the game's own updates from the host keep them close. Each game runs its own
- * timer (the host's value reaches the guests only now and then), so a guest left alone counted on
- * behind "WAITING 2/3". Nothing here waits on the network: following the server's clock depended on
- * answers that took 3 to 21 s with three games on one PC (20/11 tests). The server's clock is still
- * read for the log. */
-static void ranked_hold_countdown(unsigned char *self) {
+/* A replacement timer can start at 60 or receive one last tick from the
+ * retired host. Hold the checkpoint until both rosters are ready. The
+ * server's running clock already excludes the time spent refilling. */
+struct ranked_pause { uint64_t seed; float left; int held; };
+static float ranked_resume_time(struct ranked_pause *pause,uint64_t seed,float remaining,
+                                int64_t elapsed,int64_t since,int locked,int hold) {
+    if (seed!=pause->seed || !seed) *pause=(struct ranked_pause){.seed=seed,.left=-1.f};
+    if (!seed || (elapsed<0 && !hold && pause->left<0.f)) return -1.f;
+    if (elapsed>=0) pause->left=60.f-(float)elapsed/1000.f;
+    else if (!pause->held && hold) pause->left=remaining;
+    if (pause->left<5.f) pause->left=5.f;
+    if (pause->left>60.f) pause->left=60.f;
+    /* A confirmed winner means native already crossed the 30s mark. */
+    if (locked && pause->left>30.f) pause->left=30.f;
+    float left=pause->left;
+    if (!hold) {
+        if (since>=0) left=fminf(left,60.f-(float)since/1000.f);
+        else if (!pause->held) left=fminf(left,remaining);
+    }
+    pause->held=hold;
+    return left>0.f ? left : 0.f;
+}
+
+static void rewind_ranked_vote(unsigned char *self,int ai_slots);
+/* The authenticated seat count controls the label only. The clock must
+ * also be current and the peers must be back in the native player list. */
+static int ranked_clock_held(int recovering,int checkpoint,int players,int needed,
+                             int fresh,int64_t since,int server_players) {
+    return recovering || (checkpoint && (players<needed || !fresh || since==-1 ||
+        (since>=0 && server_players>0 && server_players<needed)));
+}
+extern int runtime_public_grid_commit(uint64_t,int,int);
+static int ranked_final_wait(int humans,int minimum,int approved) {
+    return minimum>0 && (humans<minimum || humans>8 || !approved);
+}
+static int ranked_hold_countdown(unsigned char *self, int recovering) {
     static unsigned char *timer;
     static float full;
     static int held = -1;
+    static struct ranked_pause pause;
     float remaining;
     memcpy(&remaining, self + 0x28, 4);
     if (self != timer) { timer = self; full = 0; held = -1; }
@@ -4933,31 +7024,74 @@ static void ranked_hold_countdown(unsigned char *self) {
      * value seen is wrong for a player joining a countdown already running (it would take 37 for the
      * full time and count from there). */
     if (self == countdown_started_timer && countdown_started_full > 0.0f) full = countdown_started_full;
-    if (!runtime_ranked_active() || !runtime_public_match_active() || full <= 0) return;
+    if (!recovering && (!runtime_ranked_active() || !runtime_public_match_active() || full <= 0)) return 0;
     full = 60.0f;   /* Ranked: the map vote counts 60 seconds from the minimum, on every screen (user, 20/11) */
     int64_t since = 0;
-    int players = 0, state;   /* 1 held at full, 2 the server's time, 0 left alone */
+    int players = 0, state;   /* 1 initial wait, 2 resumed, 3 paused, 0 native */
     const int needed = runtime_public_ranked_min_players();
     const int host = room_host();
     int server_players = 0;
     const int fresh = runtime_public_ranked_clock(&since, &server_players);
     players = runtime_online_mode_room_players();
     state = players > 0 && players < needed;   /* needed 0: the minimum not known yet, left alone */
+    const uint64_t seed=runtime_ranked_vote_seed();
+    const uint64_t room=runtime_public_room();
+    if (room!=ranked_component_room) pause=(struct ranked_pause){0};
+    const int64_t elapsed=seed ? runtime_public_vote_elapsed(seed) : -1;
+    const int checkpoint=elapsed>=0 || (seed && seed==pause.seed && pause.left>=0.f);
+    const int closing=seed && needed>0 && remaining<=RANKED_LOBBY_EXIT_SECONDS && !ranked_track_active;
+    const int locked=seed && runtime_public_countdown_locked(seed);
+    const int hold=ranked_clock_held(recovering,checkpoint || closing || locked,players,needed,fresh,since,server_players);
+    const float resumed=ranked_resume_time(&pause,seed,remaining,elapsed,fresh ? since : -1,locked,hold);
+    if (hold) state=3;
+    else if (resumed>=0.f) state=2;
     if (state != held) {
         held = state;
         printf("Ranked lobby: %d/%d players, map countdown %s (%s)\n", players, needed,
-               state == 1 ? "held at full" : state == 2 ? "on the server's clock" : state < 0 ? "the host's" : "running",
+               state == 1 ? "held at full" : state == 2 ? "resumed" : state == 3 ? "paused for refill" : "running",
                host ? "host" : "guest");
     }
     float target = remaining;
     ranked_component_at = monotonic_ms();
-    if (state == 1 && remaining < full) {
+    ranked_component_room = room;
+    ranked_component_seed = seed;
+    ranked_component_held = hold;
+    if (state==3) {
+        unsigned char *slots=racer_manager && *racer_manager ? pointer_at(*racer_manager,0x30) : NULL;
+        int reserved=-1;
+        if (slots) memcpy(&reserved,slots+0xc,4);
+        target=ranked_component_left=resumed>=0.f ? resumed : full;
+        rewind_ranked_vote(self,reserved);
+    } else if (state == 1 && remaining < full) {
         target = full;
         memcpy(self + 0x28, &full, 4);
     } else if (state == 2) {
-        target = full - (float)since / 1000.0f;
-        if (target < 0.0f) target = 0.0f;
+        target = resumed;
         if (remaining - target > 0.1f || target - remaining > 0.1f) memcpy(self + 0x28, &target, 4);
+    }
+    /* The ordinary, unpromoted host used to cross zero on a stale 4/4.
+     * Wait at one on every peer until the actual end-of-vote sample.
+     * A short roster takes the five-second recovery branch above. */
+    if (seed && needed>0 && !ranked_track_active) {
+        const int final=!hold && target<=1.f;
+        int reserved=-1;
+        unsigned char *slots=racer_manager && *racer_manager ? pointer_at(*racer_manager,0x30) : NULL;
+        if (slots) memcpy(&reserved,slots+0xc,4);
+        ranked_grid_ai(race_settings ? *race_settings : NULL,players,reserved,final && players>=needed);
+        if (final && ranked_final_wait(players,needed,fresh && since>=61500 &&
+                                        runtime_public_grid_commit(seed,players,needed))) {
+            target=ranked_component_left=1.f;
+            memcpy(self+0x28,&target,4);
+            return 1;
+        }
+        if (final) {
+            /* Use one common deadline, not the arrival of each HTTP response. */
+            target=0.f;
+            memcpy(self+0x28,&target,4);
+            if (ranked_component_left>0.f)
+                printf("Ranked grid: approved humans=%d reserved=%d elapsed=%lld host=%d\n",
+                       players,reserved,(long long)since,host);
+        }
     }
     ranked_component_left = target;   /* what the timer has now: the port writes it (ranked_waiting_timer) */
     {   /* every 2 s, with the wall clock: the screens' countdowns compared across logs (20/11 test) */
@@ -4973,13 +7107,43 @@ static void ranked_hold_countdown(unsigned char *self) {
                    (long long)wall.tv_sec, wall.tv_nsec / 1000000, (void *)self, remaining, target, server, state,
                    fresh ? "fresh" : "MISSING", (long long)since, players, needed, host ? "host" : "guest",
                    runtime_public_itemless_lobby_mode());
+            if (target <= 15.0f && target >= 0.0f) {
+                int race_mode = -1, reserved = -1;
+                unsigned char *slots = racer_manager && *racer_manager ? pointer_at(*racer_manager, 0x30) : NULL;
+                if (slots) memcpy(&reserved, slots + 0xc, 4);
+                if (race_manager && *race_manager) memcpy(&race_mode, (unsigned char *)*race_manager + 0xd4c, 4);
+                printf("Ranked grid: humans=%d persistent=%d wantAI=%d raceMode=%d track=%d\n",
+                       players, reserved, race_settings && *race_settings ? (*race_settings)[0x10] : -1,
+                       race_mode, ranked_track_active);
+            }
         }
+    }
+    return hold;
+}
+
+/* Work on the component currently ticking, never the retired timer. Native
+ * spends its three thresholds by writing -1. Re-arm the vote and lobby
+ * lock if the same component survives. Never create a second AI grid. */
+static void rewind_ranked_vote(unsigned char *self,int ai_slots) {
+    const float full=60.f;
+    const float held=ranked_component_left>=0.f ? ranked_component_left : full;
+    memcpy(self+0x28,&held,sizeof held);
+    if (self!=countdown_started_timer) return;
+    for (int i=0;i<3;++i) {
+        if (!i && ai_slots!=0) continue;
+        float mark;
+        memcpy(&mark,self+0x30+i*4,sizeof mark);
+        const float saved=countdown_cutoffs[i];
+        if (mark==-1.f && saved>=0.f && saved<full)
+            memcpy(self+0x30+i*4,&saved,sizeof saved);
     }
 }
 
 static void ABI lobby_countdown(unsigned char *self) {
-    if (runtime_public_waiting_for_opponent()) return;
-    ranked_hold_countdown(self);
+    const int recovering=runtime_public_vote_recovering() && !runtime_online_mode_race_running() &&
+                         !runtime_replay_race_active();
+    if (!recovering && runtime_public_waiting_for_opponent()) return;
+    if (ranked_hold_countdown(self,recovering)) return;
     int mode = 0, teams = 0;
     if (race_manager && *race_manager) memcpy(&mode, (unsigned char *)*race_manager + 0xd40, 4);
     if (race_settings && *race_settings) memcpy(&teams, *race_settings + 0x28, 4);
@@ -4993,10 +7157,19 @@ static void ABI lobby_countdown(unsigned char *self) {
     original_lobby_countdown(self);
 }
 
+struct ranked_result { char name[256]; int mode; };
+static int confirmed_ranked_result(uint64_t seed,struct ranked_result *result) {
+    return seed && runtime_public_vote_result(seed,NULL,0,result->name,&result->mode) &&
+        result->mode==1 && result->name[0];
+}
+
 /* Native receipt appends three entries; a repeated room snapshot replaces that snapshot. */
 static void ABI receive_map_choices(void *self, void *event) {
     /* Late party packets must not reopen voting after the found room was left. */
     if (!runtime_public_found_room()) return;
+    /* A delayed three-choice packet cannot reopen a confirmed result. */
+    struct ranked_result result;
+    if (confirmed_ranked_result(runtime_ranked_vote_seed(),&result)) return;
     unsigned char *names = pointer_at(self, 0x48), *modes = pointer_at(self, 0x50);
     clear_map_choice_names(names);
     const int empty = 0;
@@ -5004,19 +7177,458 @@ static void ABI receive_map_choices(void *self, void *event) {
     original_map_choices(self, event);
 }
 
+/* ---- The map vote's draw: the port's new tracks in Ranked rooms only (27/11) ----
+ * The lobby host draws each map of the vote (image+0xebe740: the playlist's tracks this game has, into a list made
+ * for the draw, then image+0xebee30 picks one by weight; the list's count +0xc, its items +0x20, each a
+ * COnlinePlaylistMapData: its name, an igString, at +0x10, its _weight, an int, at +0x18). The port's new tracks
+ * are in the playlist at three times a track's weight (scripts/online_playlist.py; BB_RANKED_ONLY_TRACKS from
+ * run.py names them when BB_TRACKS_ONLINE=0; empty since v0.9.9), and then only a Ranked room draws them.
+ * This replaces the game's pick, which also could return an entry of weight 0 (its draw went to sum + 1, and
+ * the first entry the remainder reached was taken, whatever its weight). */
+static char ranked_only_tracks[512];
+static int ranked_only_loaded;
+static int ranked_only_track(const char *name) {
+    if (!ranked_only_loaded) {
+        const char *list = getenv("BB_RANKED_ONLY_TRACKS");
+        snprintf(ranked_only_tracks, sizeof ranked_only_tracks, "%s", list ? list : "");
+        ranked_only_loaded = 1;
+    }
+    if (!name || !ranked_only_tracks[0]) return 0;
+    for (const char *p = ranked_only_tracks; *p;) {
+        const char *end = strchr(p, ',');
+        const size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n) {
+            for (const char *s = name; (s = strchr(s, p[0])); ++s)
+                if (!strncasecmp(s, p, n)) return 1;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+/* Each pick removes one map (42, 41, 40). A server-generated ballot seed
+ * and the remaining choices are shared by every potential host. Sort a
+ * scratch index by internal track ID so local playlist order cannot change
+ * the result. Never retain game objects or change the game's list. */
+static uint64_t finished_vote_seed;
+/* The game clears both map lists when the last remote peer leaves, even
+ * for a retained Ranked room. Snapshot values, never engine handles. A new
+ * native lobby may own the lists by the time the replacement host is up. */
+struct ranked_ballot {
+    uint64_t room, seed;
+    char names[3][256];
+    int modes[3];
+    int winner, votes;
+};
+static struct ranked_ballot saved_ballot;
+
+static int retain_ranked_ballot(struct ranked_ballot *saved, unsigned char *lobby,
+                                uint64_t room, uint64_t seed, int held) {
+    if (!room || !seed || seed == __atomic_load_n(&finished_vote_seed, __ATOMIC_ACQUIRE) ||
+        !lobby || lobby[0x44]) return 0;
+    const char *winner = pointer_at(lobby, 0x60);
+    if (winner && *winner) return 0;
+    unsigned char *names = pointer_at(lobby, 0x48), *modes = pointer_at(lobby, 0x50);
+    if (!names || !modes || *(int *)(names + 0x10) < 3 || *(int *)(modes + 0x10) < 3) return 0;
+    const int n = *(int *)(names + 0xc), m = *(int *)(modes + 0xc);
+    char **ids = pointer_at(names, 0x20);
+    int *types = pointer_at(modes, 0x20);
+    if (!ids || !types) return 0;
+    const int same = saved->room == room && saved->seed == seed;
+    if (n == 3 && m == 3 && !same) {
+        struct ranked_ballot next = {.room = room, .seed = seed};
+        for (int i = 0; i < 3; ++i) {
+            if (!ids[i] || !*ids[i]) return 0;
+            const size_t len = strnlen(ids[i], sizeof next.names[i]);
+            if (len == sizeof next.names[i]) return 0;
+            memcpy(next.names[i], ids[i], len + 1);
+            next.modes[i] = types[i];
+        }
+        *saved = next;
+        return 1;
+    }
+    /* Native clear releases and nulls each name, retaining the list storage.
+     * A restarted timer can already have +0x42 set. Only restore a completed
+     * ballot in that case, so its result can be sent to joining players. */
+    if (!held || !same || n || m || (lobby[0x42] && !saved->winner) || ids[0] || ids[1] || ids[2] ||
+        !intern_string || !drop_string || !string_pool || !*string_pool) return 0;
+    char *owned[3];
+    for (int i = 0; i < 3; ++i) {
+        owned[i] = intern_string(*string_pool, saved->names[i]);
+        if (!owned[i]) {
+            while (i) drop_string(*string_pool, owned[--i] - 0x10);
+            return 0;
+        }
+    }
+    memcpy(ids, owned, sizeof owned);
+    memcpy(types, saved->modes, sizeof saved->modes);
+    *(int *)(modes + 0xc) = 3;
+    *(int *)(names + 0xc) = 3;
+    return 2;
+}
+
+static int ranked_ballot_lists(unsigned char *lobby, char ***ids, int **types) {
+    if (!lobby || lobby[0x44]) return 0;
+    unsigned char *names=pointer_at(lobby,0x48), *modes=pointer_at(lobby,0x50);
+    if (!names || !modes || *(int *)(names+12)!=3 || *(int *)(modes+12)!=3) return 0;
+    *ids=pointer_at(names,0x20);
+    *types=pointer_at(modes,0x20);
+    if (!*ids || !*types) return 0;
+    for (int i=0;i<3;i++) if (!(*ids)[i] || !*(*ids)[i]) return 0;
+    return 1;
+}
+
+/* CPlayer vote indices are provisional. Only the committed lobby result
+ * (including a resolved Random) identifies a winner on this exact draw. */
+static int ranked_winner_slot(unsigned char *lobby) {
+    char **ids;
+    int *types, match=0;
+    if (!ranked_ballot_lists(lobby,&ids,&types)) return 0;
+    const char *winner=pointer_at(lobby,0x60);
+    if (!winner || !*winner) return 0;
+    for (int i=0;i<3;i++) {
+        if (types[i]==*(int *)(lobby+0x68) && !strcmp(ids[i],winner)) {
+            if (match) return 0;
+            match=i+1;
+        }
+    }
+    return match;
+}
+
+/* Rebuild the result panel locally while the roster is still refilling.
+ * The engine takes its own reference and posts its regular UI message.
+ * Only the timer's authoritative completion may send the network event. */
+static int restore_ranked_result(unsigned char *lobby, int locked, int votes) {
+    char **ids;
+    int *types;
+    if (locked<1 || locked>3 || !show_vote_result || !ranked_ballot_lists(lobby,&ids,&types) ||
+        ranked_winner_slot(lobby)==locked) return 0;
+    show_vote_result(lobby, &ids[locked-1], types[locked-1], votes>=0 && votes<=8 ? votes : 0);
+    return ranked_winner_slot(lobby)==locked;
+}
+
+static int matches_ranked_result(unsigned char *lobby,const struct ranked_result *result) {
+    const char *name=pointer_at(lobby,0x60);
+    return name && *(int *)(lobby+0x68)==result->mode && !strcmp(name,result->name);
+}
+
+/* A guest can join after voting with no ballot at all, or a different
+ * playlist at the same slot. Native +0xeb94a0 checks the zone, updates
+ * the card and retains its own igString reference on success. */
+static int apply_ranked_result(unsigned char *lobby,const struct ranked_result *result,int votes,int refresh) {
+    if (!lobby || lobby[0x44] || result->mode!=1 || !result->name[0]) return 0;
+    if (!refresh && matches_ranked_result(lobby,result)) return 1;
+    if (!show_vote_result || !intern_string || !drop_string || !string_pool || !*string_pool) return 0;
+    void *pool=*string_pool;
+    char *id=intern_string(pool,result->name);
+    if (!id) return 0;
+    show_vote_result(lobby,&id,result->mode,votes>=0 && votes<=8 ? votes : 0);
+    drop_string(pool,id-0x10);
+    if (!matches_ranked_result(lobby,result)) return 0;
+    printf("Ranked vote: restored confirmed track %s mode=%d\n",result->name,result->mode);
+    return 1;
+}
+
+/* Let native select, retain its string, replicate the map and fire the
+ * usual start events. The synchronous selector sees only the previously
+ * committed result regardless of new votes or its Random branch. No
+ * mutation of votes, permanent choice arrays or string ownership. */
+static int replay_ranked_track(unsigned char *lobby,char *id,int mode) {
+    if (!lobby || lobby[0x44] || !id || !*id || !original_map_vote_finished) return 0;
+    unsigned char *names=pointer_at(lobby,0x48), *modes=pointer_at(lobby,0x50);
+    if (!names || !modes) return 0;
+    char **ids=pointer_at(names,0x20);
+    int *types=pointer_at(modes,0x20);
+    const int n=*(int *)(names+12), m=*(int *)(modes+12);
+    if (n!=m || (n!=0 && n!=3)) return 0;
+    char *locked_ids[3]={id,id,id};
+    int locked_types[3]={mode,mode,mode};
+    *(char ***)(names+0x20)=locked_ids;
+    *(int **)(modes+0x20)=locked_types;
+    *(int *)(names+12)=*(int *)(modes+12)=3;
+    original_map_vote_finished(lobby);
+    *(int *)(names+12)=n;
+    *(int *)(modes+12)=m;
+    *(char ***)(names+0x20)=ids;
+    *(int **)(modes+0x20)=types;
+    return 1;
+}
+
+static int replay_ranked_winner(unsigned char *lobby,int slot) {
+    char **ids;
+    int *types;
+    if (slot<1 || slot>3 || !ranked_ballot_lists(lobby,&ids,&types) ||
+        !replay_ranked_track(lobby,ids[slot-1],types[slot-1])) return 0;
+    printf("Ranked countdown recovery: retained locked track slot %d\n",slot);
+    return 1;
+}
+
+/* Each client carries its own choice across replacement of its CPlayer.
+ * Never fill a new player's vote or override an updated local choice. */
+struct carried_vote { uint64_t room,seed,pid; int choice,restore; };
+static struct carried_vote previous_vote;
+static void carry_ranked_vote(struct carried_vote *v,uint64_t room,uint64_t seed,
+                              unsigned char *me,int recovering) {
+    if (v->room!=room || v->seed!=seed)
+        *v=(struct carried_vote){.room=room,.seed=seed,.choice=-1};
+    if (recovering) v->restore=1;
+    if (!me || !room || !seed) return;
+    uint64_t pid;
+    int choice;
+    memcpy(&pid,me+0xa8,sizeof pid);
+    memcpy(&choice,me+0x70,sizeof choice);
+    if (!pid) return;
+    if (v->pid!=pid) { v->pid=pid; v->choice=-1; }
+    if (choice>=0 && choice<=3) v->choice=choice;
+    if (v->restore && choice==-1 && v->choice>=0 && v->choice<=3)
+        memcpy(me+0x70,&v->choice,sizeof v->choice);
+    if (!recovering) v->restore=0;
+}
+
+/* Native counts each live CPlayer exactly once (image+0xec1120). Choices
+ * 0..2 are the three maps, 3 is Random and -1 is an empty vote. A peer
+ * number can be reassigned while the account id at +0xa8 stays stable. */
+static void sync_ranked_votes(uint64_t room, uint64_t seed, int recovering) {
+    unsigned char *list=player_manager && *player_manager ? pointer_at(*player_manager,0x10) : NULL;
+    const int count=list ? *(int *)(list+12) : 0;
+    unsigned char **players=count>0 && count<=8 ? pointer_at(list,0x20) : NULL;
+    const int id=players && controller_player ? controller_player(1) : -1;
+    unsigned char *me=id>=0 && find_player ? find_player(list,id) : NULL;
+    carry_ranked_vote(&previous_vote,room,seed,NULL,recovering);
+    for (int i=0;players && i<count;++i) {
+        unsigned char *p=players[i];
+        if (!p) continue;
+        const uint64_t pid=*(uint64_t *)(p+0xa8);
+        if (!pid) continue;
+        int j=0;
+        for (;j<count;++j) if (j!=i && players[j] && *(uint64_t *)(players[j]+0xa8)==pid) break;
+        if (j!=count) continue; /* The old row has not been removed yet. */
+        if (p==me) carry_ranked_vote(&previous_vote,room,seed,p,recovering);
+        const int choice=*(int *)(p+0x70);
+        if (choice < -1 || choice > 3 || (p!=me && choice!=-1)) continue;
+        const int saved=runtime_public_ranked_vote(seed,pid,p==me ? choice : -1);
+        if (choice==-1 && saved>=0 && saved<=3) {
+            memcpy(p+0x70,&saved,sizeof saved);
+            printf("Ranked vote: restored room %" PRIu64 " player %" PRIu64 " choice %d\n",room,pid,saved);
+        }
+    }
+}
+
+static void update_ranked_ballot(unsigned char *lobby,uint64_t room,uint64_t seed,int recovering,int held) {
+    /* +0x42 is set when native starts the lobby timer, before voting ends. */
+    if (!lobby || lobby[0x44]) return;
+    /* Native can keep the result while replacing the GUI that received
+     * the result event. Resend it once to the new project, never from a
+     * saved engine pointer or on every frame of the same screen. */
+    struct result_panel { uint64_t room,seed; unsigned project,timer; };
+    static struct result_panel shown;
+    const struct result_panel current={room,seed,matchmaking_project_generation,lobby_timer_generation};
+    const int seen=shown.room==room && shown.seed==seed;
+    struct ranked_result result;
+    if (confirmed_ranked_result(seed,&result)) {
+        /* Promotion can restart the native vote UI on the first rejoin
+         * without replacing the enclosing matchmaking project. Resend
+         * only the local result event once for that new timer. */
+        const int refresh=seen && (shown.project!=current.project || shown.timer!=current.timer);
+        const int votes=matches_ranked_result(lobby,&result) ? *(int *)(lobby+0x6c) : 0;
+        if (apply_ranked_result(lobby,&result,votes,refresh)) shown=current;
+        return;
+    }
+    const int selected=ranked_winner_slot(lobby);
+    const int locked=runtime_public_locked_pick(seed,selected);
+    if (locked && !selected &&
+        seed==__atomic_load_n(&finished_vote_seed,__ATOMIC_ACQUIRE))
+        __atomic_store_n(&finished_vote_seed,0,__ATOMIC_RELEASE);
+    const int action = retain_ranked_ballot(&saved_ballot, lobby, room, seed, held || locked);
+    if (action) printf("Ranked lobby: room %" PRIu64 " %s three map choices%s\n",
+                       room, action == 1 ? "saved" : "restored", action == 2 ? " while waiting" : "");
+    const int same=saved_ballot.room==room && saved_ballot.seed==seed;
+    if (selected && same && !saved_ballot.winner) {
+        saved_ballot.winner=selected;
+        memcpy(&saved_ballot.votes,lobby+0x6c,sizeof saved_ballot.votes);
+        /* Capture the old host's result on the original draw only. No
+         * display string, stale selection or provisional vote is sent. */
+        if (!recovering && !locked && *(int *)(lobby+0x68)==saved_ballot.modes[selected-1] &&
+            !strcmp(pointer_at(lobby,0x60),saved_ballot.names[selected-1]))
+            runtime_public_vote_result(seed,saved_ballot.names[selected-1],
+                                       saved_ballot.modes[selected-1],NULL,NULL);
+    }
+    const char *winner=pointer_at(lobby,0x60);
+    if (winner && *winner) {
+        if (!seen) shown=current;
+        return; /* Preserve the native result even on an unfamiliar list. */
+    }
+    if (locked) {
+        /* Legacy slot-only recovery is meaningful on the same ballot. */
+        char **ids;
+        int *types;
+        if (same && saved_ballot.winner==locked && ranked_ballot_lists(lobby,&ids,&types) &&
+            types[locked-1]==saved_ballot.modes[locked-1] &&
+            !strcmp(ids[locked-1],saved_ballot.names[locked-1]) &&
+            restore_ranked_result(lobby,locked,saved_ballot.votes)) {
+            shown=current;
+            printf("Ranked vote: room %" PRIu64 " restored committed slot %d before start\n",room,locked);
+        }
+    } else {
+        char **ids;
+        int *types;
+        if (ranked_ballot_lists(lobby,&ids,&types)) sync_ranked_votes(room,seed,recovering);
+    }
+}
+
+static void ranked_ballot_tick(void) {
+    uint64_t room = 0;
+    if (runtime_online_mode_race_running() || runtime_replay_race_active()) return;
+    if (!runtime_ranked_session(&room,NULL)) {
+        /* A retiring native owner can temporarily report room zero. Only
+         * the display may fall back to the confirmed matchmaking ticket. */
+        if (!runtime_public_vote_keep_screen()) return;
+        room=runtime_public_room();
+    }
+    const uint64_t seed = runtime_ranked_vote_seed();
+    if (!seed) return;
+    const int recovering=runtime_public_vote_recovering();
+    const int held=runtime_public_waiting_for_opponent() || recovering || runtime_public_vote_elapsed(seed)>=0;
+    update_ranked_ballot(runtime_public_vote_lobby(room, seed),room,seed,recovering,held);
+}
+
+static void finish_ranked_vote(void) {
+    const uint64_t seed = runtime_ranked_vote_seed();
+    if (seed) __atomic_store_n(&finished_vote_seed, seed, __ATOMIC_RELEASE);
+}
+struct ranked_choice { const char *name; int index, weight; };
+static int ranked_choice_order(const void *a, const void *b) {
+    const struct ranked_choice *x = a, *y = b;
+    return strcmp(x->name, y->name);
+}
+static int ranked_shared_pick(unsigned char **items, int count, uint64_t seed) {
+    struct ranked_choice choices[256];
+    if (!seed || seed == __atomic_load_n(&finished_vote_seed, __ATOMIC_ACQUIRE) ||
+        count <= 0 || (size_t)count > sizeof choices / sizeof *choices) return -1;
+    int n = 0;
+    uint64_t total = 0;
+    for (int i = 0; i < count; ++i) {
+        const int weight = items[i] ? *(int *)(items[i] + 0x18) : 0;
+        if (weight <= 0) continue;
+        const char *name = *(const char **)(items[i] + 0x10);
+        if (!name || !*name) return -1;
+        choices[n++] = (struct ranked_choice){name, i, weight};
+        total += (unsigned)weight;
+    }
+    if (!total) return -1;
+    qsort(choices, (size_t)n, sizeof *choices, ranked_choice_order);
+    /* SplitMix64 at position n. Repeated callbacks have no mutable cursor. */
+    uint64_t x = seed + UINT64_C(0x9e3779b97f4a7c15) * (unsigned)n;
+    x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+    uint64_t ticket = (x ^ (x >> 31)) % total;
+    for (int i = 0; i < n; ++i) {
+        if (ticket < (unsigned)choices[i].weight) return choices[i].index;
+        ticket -= (unsigned)choices[i].weight;
+    }
+    return -1;
+}
+static uint32_t ABI vote_pick_map(unsigned char *list) {
+    const int count = list ? *(int *)(list + 0xc) : 0;
+    unsigned char **items = count > 0 ? *(unsigned char ***)(list + 0x20) : NULL;
+    if (!items) return 0;
+    const int ranked = runtime_ranked_active();
+    if (ranked) {
+        const int shared = ranked_shared_pick(items, count, runtime_ranked_vote_seed());
+        if (shared >= 0) {
+            printf("Map vote: drew %s (%d tracks; Ranked shared draw)\n", *(const char **)(items[shared] + 0x10), count);
+            return (uint32_t)shared;
+        }
+    }
+    int64_t total = 0;
+    int first = -1, last = -1, left_out = 0;
+    for (int i = 0; i < count; ++i) {
+        const char *name = items[i] ? *(const char **)(items[i] + 0x10) : NULL;
+        if (!ranked && ranked_only_track(name)) { ++left_out; continue; }
+        const int weight = items[i] ? *(int *)(items[i] + 0x18) : 0;
+        if (first < 0) first = i;
+        last = i;
+        if (weight > 0) total += weight;
+    }
+    if (first < 0) return 0;   /* only Ranked tracks here: the game's first (never with a whole playlist) */
+    static uint64_t state;
+    if (!state) state = runtime_stutter_clock_us() | 1;
+    state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+    int picked = last;
+    if (total > 0) {
+        int64_t r = (int64_t)(state % (uint64_t)total);
+        for (int i = 0; i < count; ++i) {
+            const char *name = items[i] ? *(const char **)(items[i] + 0x10) : NULL;
+            if (!ranked && ranked_only_track(name)) continue;
+            const int weight = items[i] ? *(int *)(items[i] + 0x18) : 0;
+            if (weight <= 0) continue;
+            if (r < weight) { picked = i; break; }
+            r -= weight;
+        }
+    }
+    const char *chosen = items[picked] ? *(const char **)(items[picked] + 0x10) : NULL;
+    printf("Map vote: drew %s (%d tracks%s; %s room)\n", chosen ? chosen : "?", count - left_out,
+           left_out ? ", the Ranked-only ones left out" : "", ranked ? "Ranked" : "public or private");
+    return (uint32_t)picked;
+}
+
+/* The native timer sends its completion only on the authoritative peer.
+ * A session's host flag may still name the previous peer for this tick.
+ * Never fall through to a fresh draw if the locked list isn't ready. */
+static void complete_ranked_ballot(unsigned char *lobby,uint64_t room,uint64_t seed) {
+    if (!lobby || lobby[0x44]) return;
+    struct ranked_result result;
+    if (confirmed_ranked_result(seed,&result)) {
+        if (apply_ranked_result(lobby,&result,0,0) &&
+            replay_ranked_track(lobby,pointer_at(lobby,0x60),result.mode)) finish_ranked_vote();
+        return;
+    }
+    const char *winner=pointer_at(lobby,0x60);
+    const int had_result=winner && *winner;
+    const int locked=runtime_public_locked_pick(seed,ranked_winner_slot(lobby));
+    if (locked) {
+        if (had_result && ranked_winner_slot(lobby)==locked ?
+                         replay_ranked_track(lobby,pointer_at(lobby,0x60),*(int *)(lobby+0x68)) :
+                         replay_ranked_winner(lobby,locked)) finish_ranked_vote();
+        return;
+    }
+    /* The replacement CPlayer may first appear on the very frame the
+     * cutoff is crossed. Restore empty rows before native counts them. */
+    sync_ranked_votes(room,seed,0);
+    finish_ranked_vote();
+    original_map_vote_finished(lobby);
+    const int selected=ranked_winner_slot(lobby);
+    /* Publish only a new choice from the host's synchronous chooser.
+     * A retained guest card can predate this draw or even this room. */
+    if (!had_result && selected)
+        runtime_public_vote_result(seed,pointer_at(lobby,0x60),*(int *)(lobby+0x68),NULL,NULL);
+    runtime_public_locked_pick(seed,selected);
+}
+
 /* Ranked: the exact native map-selection moment. COctaneLobbyTimerComponent posts
  * CLobbyMapVoteFinishedMessage (sender image+0x120f740, called from image+0xeb7ee0), and the
- * lobby subscribes this handler (image+0xebcd40) to that message. Every client runs it once per
- * match, whatever the lobby timer marks look like, so it is the reliable "map picked" trigger.
+ * lobby subscribes this handler (image+0xebcd40) to that message.
  * Below the server's min_players, show the notice and cancel before the native handler selects
  * the map. */
 static void ABI ranked_map_vote_finished(unsigned char *self) {
-    if (runtime_public_waiting_for_opponent()) return;
+    if (runtime_public_waiting_for_opponent() || runtime_public_vote_recovering()) return;
     if (!is_private() && runtime_public_found_room()) {
         static uint64_t handled_room;
+        const uint64_t seed=runtime_ranked_vote_seed();
+        const int locked=seed && runtime_public_countdown_locked(seed);
+        if (locked || (seed && runtime_public_vote_elapsed(seed)>=0)) {
+            int64_t since=-1;
+            int count=0;
+            const int fresh=runtime_public_ranked_clock(&since,&count);
+            if (ranked_clock_held(0,1,runtime_online_mode_room_players(),
+                                  runtime_public_ranked_min_players(),fresh,since,count)) return;
+        }
         /* Status codes, not booleans: -1 means the room is already dissolved, so it must not be
          * fed to a truthiness test that would cancel a second time. */
-        const int st = runtime_public_ranked_short();
+        /* A late vote-finished callback must not cancel a locked room
+         * locally. The lobby clock above waits for both live rosters,
+         * and the server can still explicitly close a dissolved room. */
+        const int st = locked ? 0 : runtime_public_ranked_short();
         if (st == 1 || st == -1) {
             /* This handler can run more than once while a room dissolves; notice and cancel
              * once per room instead. */
@@ -5031,6 +7643,10 @@ static void ABI ranked_map_vote_finished(unsigned char *self) {
             return; /* do not let the native handler select the map / start the race */
         }
         handled_room = 0;
+        if (seed) {
+            complete_ranked_ballot(self,runtime_public_room(),seed);
+            return;
+        }
     }
     original_map_vote_finished(self);
 }
@@ -5148,7 +7764,8 @@ static int name_colors_off(void) {
 
 static void colored_name(unsigned char *placeable, int allowed) {
     if (!placeable || name_colors_off()) return;
-    const char *text = (const char *)pointer_at(placeable, 0x30);
+    char account[17];
+    const char *text = runtime_clan_identity((const char *)pointer_at(placeable, 0x30), account);
     float rgb[3];
     const int colored = allowed && text && runtime_name_color(text, rgb);
     ColoredName *entry = NULL, *free_entry = NULL;
@@ -5223,7 +7840,8 @@ static void online_name_badge(unsigned char *name, int human) {
         if (label && !strncmp(label,"OCTR_NAME_ICON_",15)) { badges=1;break; }
     }
     if (!badges) return;
-    const char *nick = pointer_at(name,0x30);
+    char account[17];
+    const char *nick = runtime_clan_identity(pointer_at(name,0x30), account);
     int mode = runtime_speed_race_active() != 0, tier = -1;
     const int online=in_network_game() && !battle_selected();
     human=online && human>0 && nick && *nick;
@@ -5350,9 +7968,178 @@ static EventHandler original_member_event;
 static BehaviorUpdate original_member_update;
 static int ranked_icon_logged;
 
+/* The old lobby teardown removes every remote CPlayer, including the other
+ * survivors. Keep only names seen in this ballot. The confirmed admission
+ * controls which of those are still present and who wears the crown. These
+ * display rows are never counted by voting, matchmaking, chat or racing. */
+struct ranked_name { uint64_t pid; char nick[17]; };
+/* At most eight admitted accounts and eight native rows. Both sets can
+ * coexist while the old peer list is torn down and replacements arrive. */
+enum { RANKED_NAME_CACHE = 16 };
+struct ranked_members {
+    uint64_t room,seed,at;
+    struct ranked_name seen[RANKED_NAME_CACHE];
+    char missing[8][17], host[17];
+    int count, admitted;
+};
+static struct ranked_members ranked_members;
+
+static int ranked_name_index(const struct ranked_name *rows,int count,uint64_t pid) {
+    for (int i=0;pid && i<count;++i) if (rows[i].pid==pid) return i;
+    return -1;
+}
+
+static void ranked_members_refresh(struct ranked_members *m,uint64_t room,uint64_t seed,uint64_t now,
+                                   unsigned char **players,int n,const uint64_t ids[8],int count,uint64_t host) {
+    struct ranked_members next={.room=room,.seed=seed};
+    if (!room || !seed) { *m=next; return; }
+    struct ranked_name native[8]={0};
+    int live=0;
+    for (int i=0;players && n<=8 && i<n;++i) {
+        if (!players[i]) continue;
+        uint64_t pid;
+        memcpy(&pid,players[i]+0xa8,sizeof pid);
+        const char *nick=pointer_at(players[i],0x68);
+        if (!pid || ranked_name_index(native,live,pid)>=0 || (uintptr_t)nick<0x10000) continue;
+        const size_t len=strnlen(nick,sizeof native[0].nick);
+        if (!len || len==sizeof native[0].nick) continue;
+        native[live].pid=pid;
+        memcpy(native[live++].nick,nick,len+1);
+    }
+    const int same=m->room==room && m->seed==seed;
+    int valid=host && ids && count>0 && count<=8, leader=0;
+    for (int i=0;valid && i<count;++i) {
+        if (!ids[i]) valid=0;
+        if (ids[i]==host) leader=1;
+        for (int j=0;j<i;++j) if (ids[i]==ids[j]) valid=0;
+    }
+    valid=valid && leader;
+    /* Resolve admitted accounts first. Native rows can still include the
+     * retired host. Never let those rows evict a survivor. A gap between
+     * admissions preserves the names without authorising any UI writes. */
+    const int seats=valid ? count : same ? m->admitted : 0;
+    for (int i=0;i<seats;++i) {
+        const uint64_t pid=valid ? ids[i] : m->seen[i].pid;
+        const int pos=ranked_name_index(native,live,pid);
+        const int old=same ? ranked_name_index(m->seen,RANKED_NAME_CACHE,pid) : -1;
+        if (pos<0 && old<0) continue; /* never invent a name for a new player */
+        const struct ranked_name *name=pos>=0 ? &native[pos] : &m->seen[old];
+        next.seen[next.admitted++]=*name;
+        if (!valid) continue;
+        if (pid==host) strcpy(next.host,name->nick);
+        if (pos<0) strcpy(next.missing[next.count++],name->nick);
+    }
+    if (next.host[0]) next.at=now;
+    else next.count=0;
+    /* The new native peer can arrive before its admission, or disappear
+     * again before the next document. Keep both kinds of observation. */
+    int known=next.admitted;
+    for (int i=0;i<live;++i)
+        if (ranked_name_index(next.seen,known,native[i].pid)<0)
+            next.seen[known++]=native[i];
+    for (int i=0;same && i<RANKED_NAME_CACHE && known<RANKED_NAME_CACHE;++i)
+        if (m->seen[i].pid && ranked_name_index(next.seen,known,m->seen[i].pid)<0)
+            next.seen[known++]=m->seen[i];
+    *m=next;
+}
+
+static void ranked_members_tick(void) {
+    const uint64_t seed=runtime_ranked_vote_seed();
+    if (!seed || runtime_online_mode_race_running() || runtime_replay_race_active()) {
+        ranked_members=(struct ranked_members){0};
+        return;
+    }
+    unsigned char *list=player_manager && *player_manager ? pointer_at(*player_manager,0x10) : NULL;
+    const int n=list ? *(int *)(list+12) : 0;
+    unsigned char **players=n>0 && n<=8 ? pointer_at(list,0x20) : NULL;
+    uint64_t ids[8]={0}, host=0;
+    const int count=runtime_public_vote_members(ids,&host);
+    const int before=ranked_members.count;
+    ranked_members_refresh(&ranked_members,runtime_public_room(),seed,monotonic_ms(),players,n,ids,count,host);
+    if (before!=ranked_members.count)
+        printf("Ranked member list: room %" PRIu64 " native=%d admitted=%d retained=%d\n",
+               ranked_members.room,n,count,ranked_members.count);
+}
+
+/* A list can be rebuilt inside one frame. A row address is an identity
+ * only, never a target for a deferred write. Change only the current row
+ * inside its own update. Restore the placeholder before a native member
+ * event so an actual join with exactly the same name takes ownership. */
+struct ranked_label { unsigned char *row; uint64_t seen; char nick[17]; };
+static struct ranked_label ranked_labels[MEMBER_ROWS];
+static void ranked_rows_replaced(void) {
+    /* These are row identities in the old list. Preserve the by-value
+     * roster, but let the new list use every name immediately. */
+    memset(ranked_labels,0,sizeof ranked_labels);
+}
+static int ranked_members_current(const struct ranked_members *m,uint64_t now) {
+    return m->at && now-m->at<250;
+}
+static const char *ranked_label_for(struct ranked_label slots[MEMBER_ROWS],unsigned char *row,
+                                    const char *current,const char *waiting,int empty,int visible,
+                                    const struct ranked_members *m,uint64_t now) {
+    struct ranked_label *slot=NULL,*free_slot=NULL;
+    const int active=visible && ranked_members_current(m,now);
+    unsigned claimed=0;
+    for (int i=0;i<MEMBER_ROWS;++i) {
+        struct ranked_label *other=&slots[i];
+        if (other->row==row) { slot=other; continue; }
+        if (!other->row || now-other->seen>250) { if (!free_slot) free_slot=other; continue; }
+        if (active) for (int j=0;j<m->count;++j)
+            if (!strcasecmp(other->nick,m->missing[j])) claimed|=1u<<j;
+    }
+    const int ours=slot && current && !strcasecmp(current,slot->nick);
+    if (slot) {
+        if (ours && active) for (int i=0;i<m->count;++i) if (!strcasecmp(slot->nick,m->missing[i])) {
+            slot->seen=now;
+            return NULL;
+        }
+        slot->row=NULL;
+        if (ours && !active) return waiting;
+        if (ours) empty=1;
+        free_slot=slot;
+    }
+    if (!active || !empty || !free_slot) return NULL;
+    for (int i=0;i<m->count;++i) if (!(claimed&(1u<<i))) {
+        free_slot->row=row;
+        free_slot->seen=now;
+        strcpy(free_slot->nick,m->missing[i]);
+        return free_slot->nick;
+    }
+    return ours ? waiting : NULL;
+}
+
+static void ranked_member_label(unsigned char *self,int update) {
+    /* A new row's placeables may not be initialized before the first
+     * native event. Only unwind rows borrowed by an earlier update. */
+    if (!self) return;
+    if (!update || !ranked_members.count) {
+        int i=0;
+        while (i<MEMBER_ROWS && ranked_labels[i].row!=self) ++i;
+        if (i==MEMBER_ROWS) return;
+    }
+    unsigned char *name=pointer_at(self,0x10);
+    const char *waiting=pointer_at(self,0x28);
+    const char *text=name ? pointer_at(name,0x30) : NULL;
+    if ((uintptr_t)waiting<0x10000 || (uintptr_t)text<0x10000) return;
+    char account[17];
+    const char *nick=runtime_clan_identity(text,account);
+    const uint64_t now=monotonic_ms();
+    const int visible=update && ranked_members_current(&ranked_members,now) &&
+        !matchmaking_private_project && placeable_shown(name,NULL);
+    const int empty=visible && (!strcmp(text,waiting) || !strcmp(text,runtime_text("Reserved...")));
+    const char *label=ranked_label_for(ranked_labels,self,nick,waiting,empty,visible,&ranked_members,now);
+    if (label) {
+        /* Don't localize a nickname that coincides with a menu string. */
+        set_string(name+0x30,label);
+        name_color_changed(name);
+    }
+}
+
 static void ranked_member_icons(unsigned char *self) {
     unsigned char *name = pointer_at(self, 0x10);
-    const char *nick = name ? pointer_at(name, 0x30) : NULL;
+    char account[17];
+    const char *nick = name ? runtime_clan_identity(pointer_at(name, 0x30), account) : NULL;
     if (!name) return;
     int mode = 0, selected_mode = -1;
     const uint64_t at = __atomic_load_n(&mode_select_updated_ms, __ATOMIC_RELAXED);
@@ -5406,11 +8193,13 @@ static void ranked_member_icons(unsigned char *self) {
             continue;
         }
         if (icon_mode == 2) {
-            /* "Mode" 2: the room host's crown (runtime_room_host.c), on the host's row only. */
+            /* "Mode" 2: the room host's crown (runtime_room_host.c), on the host's row only: private rooms,
+             * public matchmaking and Ranked (the server names a found room's host, also after a migration),
+             * in the lobby and in the race's pause menu, whose racers list is this same list (user, 25/11). */
             unsigned crown_flags;
             memcpy(&crown_flags, icon + 12, sizeof crown_flags);
-            const int crown_hidden = !is_private() || !runtime_online_mode_lobby_open() ||
-                                     !nick || !runtime_room_host_is(nick);
+            const int crown_hidden = !nick || (ranked_members_current(&ranked_members,monotonic_ms()) &&
+                !matchmaking_private_project ? strcasecmp(nick,ranked_members.host)!=0 : !runtime_room_host_is(nick));
             if (!!(crown_flags & 0x400) != crown_hidden) hide_placeable(icon, crown_hidden);
             if (!crown_hidden) {
                 /* Left of the name, first in the row (the user's pick, 19/11; scripts/online_mode.py places it at
@@ -5447,24 +8236,143 @@ static void ranked_member_icons(unsigned char *self) {
 }
 
 static void ABI member_event(unsigned char *self, void *event, void *owner) {
+    ranked_member_label(self,0);
     original_member_event(self, event, owner);
+    /* A list can render between the native event and its next update. */
+    if (ranked_members.count) ranked_member_label(self,1);
     /* Lobby Members rows only exist inside a room; in a private one this guest is in the host's
      * room, and leaving it must also leave the host's party (runtime_public_itemless.c). */
     if (runtime_online_mode_in_private()) runtime_public_itemless_guest_room(1);
+    clan_name(pointer_at(self, 0x10), 2);
     colored_name(pointer_at(self, 0x10), name_colors_allowed());
     ranked_member_icons(self);
+}
+
+/* "Reserved..." on empty rows of a Ranked room (02/12, the user): as many as players of that mode wait in the
+ * background (runtime_ranked_queue_reserved, from the server). An empty row's name is the row's own
+ * _waitingForPlayerString (+0x28: the event handler 0x1281810 copies it when the member data's +0x9a is set,
+ * "Waiting on player..."); the rows written here are remembered and given that text back when fewer wait, when
+ * a player takes the row (the game writes the name) or out of the room. Rows not updated for a second are gone
+ * (the list is rebuilt when a player joins). */
+int runtime_ranked_queue_reserved(int mode);
+const char *runtime_text(const char *english);
+static struct { unsigned char *self; uint64_t seen; } reserved_rows[MEMBER_ROWS];
+static void reserved_row(unsigned char *self) {
+    unsigned char *name = pointer_at(self, 0x10);
+    const char *waiting = pointer_at(self, 0x28);
+    if (!name || !waiting) return;
+    const char *text = pointer_at(name, 0x30);
+    const uint64_t now = monotonic_ms();
+    int slot = -1, used = 0;
+    for (int i = 0; i < MEMBER_ROWS; ++i) {
+        if (reserved_rows[i].self && now - reserved_rows[i].seen > 1000) reserved_rows[i].self = NULL;
+        if (!reserved_rows[i].self) continue;
+        if (reserved_rows[i].self == self) slot = i;
+        ++used;
+    }
+    const int in_room = runtime_ranked_active() && runtime_public_found_room() && !is_private() && !battle_selected();
+    const int wanted = in_room ? runtime_ranked_queue_reserved(runtime_public_itemless_lobby_mode() ? 1 : 0) : 0;
+    const char *label = runtime_text("Reserved...");
+    if (slot >= 0) {
+        if (!text || strcmp(text, label)) { reserved_rows[slot].self = NULL; return; }   /* the game wrote it again */
+        if (used > wanted || !placeable_shown(name, NULL)) {   /* fewer wait, or a list not on screen */
+            set_text(name, waiting);
+            reserved_rows[slot].self = NULL;
+            return;
+        }
+        reserved_rows[slot].seen = now;
+        return;
+    }
+    if (used >= wanted || !text || strcmp(text, waiting)) return;   /* not an empty row, or enough reserved */
+    /* only a row on screen: the lobby keeps other member lists (02/12: the guest's reservation went to one not shown) */
+    if (!placeable_shown(name, NULL)) return;
+    for (int i = 0; i < MEMBER_ROWS; ++i) {
+        if (reserved_rows[i].self) continue;
+        set_text(name, label);
+        reserved_rows[i].self = self;
+        reserved_rows[i].seen = now;
+        return;
+    }
+}
+
+/* ---- Tacho: the invite list's friends with their Discord picture ---------------------------------------------
+ * ui/Octane_Online_FriendList: each row is a CGuiBehaviorFriendListEntry (vtable 0x2772740: update at +0xd8,
+ * 0x126c390, called every frame with the row). Each row's nickname ([FriendName]: text at +0x30) and its rectangle
+ * on screen (igGuiPlaceable::getWorldBound, 0x251da0: the bound at +0x100, min +0x40, max +0x4c) are kept for the
+ * overlay, which draws the picture at the row's left (runtime_friend_rows). */
+#define FRIEND_ROWS 16
+static BehaviorUpdate original_friend_update;
+typedef void (ABI *WorldBound)(unsigned char *, float *, float *);
+static WorldBound world_bound;        /* igGuiPlaceable::getWorldBound, 0x251da0 */
+static pthread_mutex_t friend_rows_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { unsigned char *row; uint64_t seen; FriendPictureRow at; } friend_rows[FRIEND_ROWS];
+
+static void friend_row_seen(unsigned char *row) {
+    if (!row) return;
+    unsigned char *name = find_placeable(row, "[FriendName]", 0);
+    const char *nick = name ? pointer_at(name, 0x30) : NULL;
+    if (!nick || (uintptr_t)nick < 0x10000 || !*nick || !pointer_at(row, 0x100) || !world_bound) return;
+    FriendPictureRow at;
+    memset(&at, 0, sizeof at);
+    snprintf(at.name, sizeof at.name, "%s", nick);
+    float lo[3], hi[3];
+    world_bound(row, lo, hi);           /* the game's getWorldBound: the local bound (+0x100) on screen */
+    at.x0 = lo[0]; at.y0 = lo[1]; at.x1 = hi[0]; at.y1 = hi[1];
+    at.shown = placeable_shown(row, NULL);
+    const uint64_t now = monotonic_ms();
+    pthread_mutex_lock(&friend_rows_lock);
+    int slot = -1, free_slot = -1, oldest = 0;
+    for (int i = 0; i < FRIEND_ROWS; ++i) {
+        if (friend_rows[i].row == row) slot = i;
+        else if ((!friend_rows[i].row || now - friend_rows[i].seen > 500) && free_slot < 0) free_slot = i;
+        if (friend_rows[i].seen < friend_rows[oldest].seen) oldest = i;
+    }
+    if (slot < 0) slot = free_slot >= 0 ? free_slot : oldest;
+    friend_rows[slot].row = row;
+    friend_rows[slot].seen = now;
+    friend_rows[slot].at = at;
+    pthread_mutex_unlock(&friend_rows_lock);
+    static int told;
+    if (told < 3) {   /* for calibration: the rectangles' space */
+        ++told;
+        printf("Friend pictures: row \"%s\" bound (%.1f, %.1f) - (%.1f, %.1f), %s\n", at.name, at.x0, at.y0, at.x1, at.y1,
+               at.shown ? "shown" : "hidden");
+    }
+}
+
+/* For the overlay (any thread): the rows updated in the last 250 ms; their count (0 none). */
+int runtime_friend_rows(FriendPictureRow *out, int max) {
+    const uint64_t now = monotonic_ms();
+    int n = 0;
+    pthread_mutex_lock(&friend_rows_lock);
+    for (int i = 0; i < FRIEND_ROWS; ++i)
+        if (friend_rows[i].row && now - friend_rows[i].seen < 250 && friend_rows[i].at.shown) {
+            if (out && n < max) out[n] = friend_rows[i].at;
+            ++n;
+        }
+    pthread_mutex_unlock(&friend_rows_lock);
+    return out && n > max ? max : n;
+}
+
+static void ABI friend_update(unsigned char *self, unsigned char *owner, float dt) {
+    original_friend_update(self, owner, dt);
+    friend_row_seen(owner);
 }
 
 static void ABI member_update(unsigned char *self, unsigned char *owner, float dt) {
     original_member_update(self, owner, dt);
     if (runtime_online_mode_in_private()) runtime_public_itemless_guest_room(1);
     team_lobby_row(self);
+    ranked_member_label(self,1);
+    clan_name(pointer_at(self, 0x10), 2);
     colored_name(pointer_at(self, 0x10), name_colors_allowed());
     ranked_member_icons(self);
+    reserved_row(self);
 }
 
 static void ABI marker_update(unsigned char *self, unsigned char *owner, float dt) {
     original_marker_update(self, owner, dt);
+    clan_name(pointer_at(self, 0x50), racer_is_player(handle_object((void **)(self + 0x70))));
     colored_name(pointer_at(self, 0x50), name_colors_allowed() && !self[0x88]); /* _playerTagPlaceable, _isBattle */
 }
 
@@ -5478,8 +8386,10 @@ static void ABI results_item_update(unsigned char *self, unsigned char *owner, f
     }
     colored_name(pointer_at(self, 0xa8), name_colors_allowed() && !self[0xd8]); /* _namePlaceable, _isTeamBattle */
     unsigned char *racer=handle_object((void **)(self+0x78));
-    const struct RaceIdentity *saved=saved_race_identity(racer);
+    struct RaceIdentity *saved=saved_race_identity(racer);
     if (saved && saved->report.dc) set_text(pointer_at(self,0xa8),saved->report.name);
+    if (!team_ranking_project) refresh_ranked_finish(self,saved);
+    clan_name(pointer_at(self,0xa8),saved || racer_is_player(racer));
     if (!team_ranking_project) online_name_badge(pointer_at(self,0xa8),saved || (racer && handle_object((void **)(racer+0x10))!=NULL));
 }
 
@@ -5487,6 +8397,7 @@ static void ABI team_slot_update(unsigned char *self, unsigned char *owner, floa
     if (runtime_private_party_update()) return;
     if (resume_private_map()) return; /* Loading may invalidate the old UI objects. */
     original_team_slot_update(self, owner, dt);
+    clan_name(pointer_at(self, 0x10), 2);
     colored_name(pointer_at(self, 0x10), name_colors_allowed()); /* _namePlaceable */
     refresh_lobby_members_visibility();
     if (!private_team_selector_allowed()) return;
@@ -5609,6 +8520,39 @@ void runtime_online_mode_hof_legend(void *project) {
                           "To Parameters" : "To Leaderboard");
     add_legend(project, list_button, &label, 1);
     if (label) drop_string(*string_pool, label - 16);
+}
+
+/* The Leaderboards' own button bar: Cross (1) and Triangle (4) for the focused record, as runtime_ttrun.c says. The
+ * screen itself uses Circle (2) and Square (3). The bar belongs to the project: it goes with the screen. */
+static void leaderboards_legend(void) {
+    static void *shown_on;      /* (only compared) */
+    static unsigned shown_turn;
+    static char shown[2][64];
+    void *project = handle_object(&leaderboards_project);
+    if (!project || !add_legend) { shown_on = NULL; return; }
+    if (project != shown_on) shown_on = project, shown[0][0] = shown[1][0] = 0;
+    const char *text[2] = {"", ""};
+    unsigned turn = 0;
+    const int on = runtime_ttrun_legend(&text[0], &text[1], &turn);
+    /* (a new focus: the screen may have set its bar up again) */
+    if (!strcmp(text[0], shown[0]) && !strcmp(text[1], shown[1]) && (!on || turn == shown_turn)) return;
+    unsigned char *remove = gui_manager && *gui_manager ? pointer_at(*gui_manager, 0xf0) : NULL;
+    if (!remove) return;
+    ProjectEvent dispatch = (ProjectEvent)pointer_at(pointer_at(project, 0), 0xb0);
+    static const int buttons[2] = {1, 4};
+    for (int i = 0; i < 2; i++) {
+        if (shown[i][0] || text[i][0]) {
+            memcpy(remove + 0x18, &buttons[i], 4);
+            dispatch(project, remove);
+        }
+        if (text[i][0]) {
+            char *label = intern_string(*string_pool, runtime_text(text[i]));
+            add_legend(project, buttons[i], &label, 1);
+            if (label) drop_string(*string_pool, label - 16);
+        }
+        snprintf(shown[i], sizeof shown[i], "%s", text[i]);
+    }
+    shown_turn = turn;
 }
 
 static void refresh_team_legend(unsigned char *self) {
@@ -5809,6 +8753,8 @@ static size_t podium_slot_stub(unsigned char *code, unsigned char *image) {
     return at;
 }
 
+#include "runtime_recovery_effects.h"
+
 int runtime_online_mode_start(unsigned char *image, size_t size) {
     const char *setting = getenv("BB_ONLINE_MODE_HOOK");
     if (!setting || !*setting) return 1;
@@ -5818,6 +8764,8 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     else if (!strcmp(setting, "1277df0")) shift = 0x10;
     else return 0;
     if (size < 0x2af1fb0) return 0;
+    stutter_image = image;
+    stutter_image_bytes = size;
     const char *online = getenv("BB_ONLINE");
     const int startup = online && !strcmp(online, "1");
     static const unsigned char navigation_prefix[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,
@@ -6205,6 +9153,14 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     jump_to(trampoline + 2752 + sizeof map_vote_prefix,
             image + (0xebcd40 - shift) + sizeof map_vote_prefix);
     original_map_vote_finished = (NativeEvent)(trampoline + 2752);
+    /* The chooser uses this same local result handler before broadcasting.
+     * Validate the call as well as its destination on each supported image. */
+    static const unsigned char result_call[] = {0x48,0x8d,0x75,0xc8,0x44,0x89,0xf2,0x44,0x89,0xe1,
+                                                0xe8,0xa4,0xc5,0xff,0xff};
+    const unsigned char *result_entry = image + (0xeb94a0 - shift);
+    show_vote_result = !memcmp(image + (0xebceed - shift), result_call, sizeof result_call) &&
+                       !memcmp(result_entry, map_vote_prefix, sizeof map_vote_prefix - 1) &&
+                       result_entry[sizeof map_vote_prefix - 1] == 0x28 ? (ShowVoteResult)result_entry : NULL;
     memcpy(trampoline + 2800, legend_prefix, sizeof legend_prefix);
     jump_to(trampoline + 2800 + sizeof legend_prefix,
             image + (0xeba370 - shift) + sizeof legend_prefix);
@@ -6281,6 +9237,10 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     original_race_finished = (RaceFinished)(trampoline + 576);
     original_finish_racer = (SetSeason)(trampoline + 624);
     racer_manager = (void **)(image + 0x2ad4b70);
+    /* the lobby karts' watch: the same three as runtime_elimination.c (one address in both games) */
+    lobby_kart_position = (LobbyKartRead)(image + 0x3dc720);
+    lobby_kart_place = (LobbyKartWrite)(image + 0x3dc8e0);
+    lobby_kart_velocity = (LobbyKartWrite)(image + 0xbb5060);
     racer_faction = (RacerFaction)(image + (0xff1810 - shift));
     play_result_sound = (PlayResultSound)(image + (0x1024340 - shift));
     release_result_sound = (NativeEvent)(image + (0x149d260 - shift));
@@ -6426,6 +9386,15 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     }
     jump_to(jump, team_ready_broadcast);
     if (!write_code(image + 0x248d10, jump, sizeof jump)) return 0;
+    /* The VSC display-text setter's vtable slot (0x268ef0, the same in the European game), only when it is the
+     * stock one: the signed-in name's clan tag (menu_display_text). */
+    if (pointer_at(image, 0x2807238) == image + 0x268ed0 && pointer_at(image, 0x2807170) == image + 0x268ef0) {
+        original_display_text = (VscDisplayText)(image + 0x268ef0);
+        const VscDisplayText writer = menu_display_text;
+        if (!write_code(image + 0x2807170, &writer, sizeof writer)) return 0;
+    } else {
+        puts("Clan tags: the signed-in name's setter is not the expected one; that name stays as it is");
+    }
     const BehaviorUpdate team_slot_replacement = team_slot_update;
     if (!write_code(image + 0x2544140, &team_slot_replacement, sizeof team_slot_replacement)) return 0;
     const EventHandler team_selector_replacement = team_selector_event;
@@ -6451,8 +9420,15 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
         puts("Native Online: nicknames in color (lobby, race, results)");
     }
     /* the members rows' behavior: only when its slots hold the game's own functions */
+    /* the EU game's functions there start `shift` (16) bytes earlier: only the USA addresses were accepted, and on EU
+     * the rows had no rank icons, crown, speaker, clan tags or "Reserved..." (02/12, the user) */
     unsigned char *member_event_native = pointer_at(image, 0x2774d88), *member_update_native = pointer_at(image, 0x2774d98);
-    if (member_event_native == image + 0x1281810 && member_update_native == image + 0x273fc0) {
+    const int member_event_known = member_event_native == image + 0x1281810 || member_event_native == image + (0x1281810 - shift);
+    const int member_update_known = member_update_native == image + 0x273fc0 || member_update_native == image + (0x273fc0 - shift);
+    if (!member_event_known || !member_update_known)
+        printf("Native Online: the lobby members list keeps the game's rows (event +0x%llx, update +0x%llx)\n",
+               (unsigned long long)(member_event_native - image), (unsigned long long)(member_update_native - image));
+    if (member_event_known && member_update_known) {
         original_member_event = (EventHandler)member_event_native;
         original_member_update = (BehaviorUpdate)member_update_native;
         const EventHandler member_handler = member_event;
@@ -6460,6 +9436,17 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
         if (!write_code(image + 0x2774d88, &member_handler, sizeof member_handler) ||
             !write_code(image + 0x2774d98, &member_tick, sizeof member_tick)) return 0;
         puts("Native Online: the lobby members list shows the nicknames' colors");
+    }
+    /* Tacho: the invite list's rows (their nicknames and places, for the overlay's Discord pictures) */
+    unsigned char *friend_update_native = pointer_at(image, 0x2772818);
+    if (friend_update_native == image + (0x126c390 - shift)) {   /* getWorldBound 0x251da0: the same in both */
+        original_friend_update = (BehaviorUpdate)friend_update_native;
+        world_bound = (WorldBound)(image + 0x251da0);
+        const BehaviorUpdate friend_tick = friend_update;
+        if (write_code(image + 0x2772818, &friend_tick, sizeof friend_tick))
+            puts("Native Online: the invite list's rows get the friends' pictures");
+    } else {
+        puts("Native Online: the invite list's row update is not the game's: no friends' pictures");
     }
     const NativeEvent results_replacement = race_results_received;
     if (!write_code(image + 0x254c430, &results_replacement, sizeof results_replacement)) return 0;
@@ -6483,6 +9470,17 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     if (!write_code(image + (0xeb7950 - shift), jump, sizeof jump)) return 0;
     jump_to(jump, ranked_map_vote_finished);
     if (!write_code(image + (0xebcd40 - shift), jump, sizeof jump)) return 0;
+    {   /* the map vote's weighted pick (vote_pick_map): USA 0xebee30, EU 0x10 lower; the game's own if it differs */
+        static const unsigned char pick_prefix[] = {0x55,0x48,0x89,0xe5,0x41,0x56,0x53,0x49,0x89,0xfe,0x49,0x63,0x46,0x0c};
+        if (!memcmp(image + (0xebee30 - shift), pick_prefix, sizeof pick_prefix)) {
+            jump_to(jump, vote_pick_map);
+            if (write_code(image + (0xebee30 - shift), jump, sizeof jump))
+                printf("Map vote: Ranked-only tracks drawn in Ranked rooms only (%s)\n",
+                       getenv("BB_RANKED_ONLY_TRACKS") && *getenv("BB_RANKED_ONLY_TRACKS") ? getenv("BB_RANKED_ONLY_TRACKS") : "none");
+        } else {
+            puts("Map vote: the draw is not the expected code; the game's own (no Ranked-only tracks)");
+        }
+    }
     jump_to(jump, receive_map_choices);
     if (!write_code(image + (0xeba370 - shift), jump, sizeof jump)) return 0;
     jump_to(jump, team_selector_disable_node);
@@ -6572,6 +9570,7 @@ int runtime_online_mode_start(unsigned char *image, size_t size) {
     } else {
         puts("Native Online: remote kart spawner not recognized; driverless karts are not guarded");
     }
+    if (!recovery_install(image, shift, trampoline + 3648)) return 0;
     puts("Native Online mode: NORMAL / ITEMLESS / BATTLE selector installed");
     return 1;
 }

@@ -148,8 +148,9 @@ every AppImage release.
 - `BB_FRAME_STATS=1`: explicitly enable frame statistics, including VRAM, GTT and RSS.
   Combined with `BB_SAVE_LOG=1`, the launchers also choose frame/readback CSV paths.
 - `BB_NET_TRACE=1`: opt into packet send/receive logging; online setup no longer forces it.
-- `BB_PERF_LOG=1`, `BB_PRESENTER_TRACE=1`, `BB_GRAPHICS_TAB_TRACE=1`, and
-  `BB_GUEST_WRITE_TRACE=1`: opt into their respective verbose diagnostics. Use `=1` so
+- `BB_PERF_LOG=1`: keep the frame time lines in the log. The game always prints them for the
+  performance report, which the launchers make; `BB_PERF_LOG=0` turns them off, and the report with them.
+- `BB_PRESENTER_TRACE=1`, `BB_GRAPHICS_TAB_TRACE=1`, and `BB_GUEST_WRITE_TRACE=1`: opt into their respective verbose diagnostics. Use `=1` so
   native emission and launcher filtering agree. Guest-write report requests remain active
   even when their textual trace is disabled.
 - `BB_TIMEOUT=N`: stop after N seconds with thread stacks; 0 never stops.

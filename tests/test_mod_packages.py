@@ -15,6 +15,9 @@ from mod_variants import choose
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
+        # the port's own content (scripts/builtin_content.py) is a download: never fetched here
+        import builtin_content
+        own=patch.object(builtin_content,'active',return_value={});own.start();self.addCleanup(own.stop)
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
         self.root=Path(self.temp.name);self.port=self.root/'port';self.port.mkdir()
         self.mods=self.port/'mods';self.mods.mkdir();(self.port/'patches').mkdir()
@@ -228,6 +231,21 @@ class PackageTests(unittest.TestCase):
             (sessions/name).mkdir();save_json(sessions/name/'result.json',{'exit_code':0})
         self.assertEqual(adapter.prune_sessions(sessions,keep=3),[sessions/'d'])
         self.assertTrue((sessions/'e').exists() and (sessions/'f').exists())
+    def test_old_unpacked_packages_are_pruned_at_the_launch(self):
+        cache=self.root/'port/mod-state/packages'
+        first=self.package();self.enable('sample');self.prepare()
+        old,=[p.name for p in cache.iterdir()]
+        first.unlink();newer=self.manifest();newer['version']='1.0.1';self.package(manifest=newer);(cache/'notes').mkdir()
+        self.scan()                                     # the Mods page: a game may be running
+        self.assertTrue((cache/old).exists())
+        self.prepare()
+        kept={p.name for p in cache.iterdir()}
+        self.assertEqual((len(kept),old in kept,'notes' in kept),(2,False,True))
+        # an older copy that is still in the mods folder is not unpacked again each time; a damaged package stops it
+        self.package(filename='older.zip');self.prepare()
+        self.assertEqual({p.name for p in cache.iterdir()}-kept,{old})
+        (self.mods/'older.zip').unlink();(self.mods/'bad.zip').write_bytes(b'not a zip');self.prepare()
+        self.assertTrue((cache/old).exists())
     def test_offline_package_cannot_start_online(self):
         self.package();self.enable('sample');self.ini.write_text(self.ini.read_text().replace('online=0','online=1'))
         with self.assertRaisesRegex(ValueError,'offline-only'):self.prepare()
@@ -299,13 +317,26 @@ class PackageTests(unittest.TestCase):
         self.package('child',self.manifest('child')|{'requiresCapabilities':['dependencies'],'requires':[{'id':'base','version':'>=1.0.0'}]})
         self.enable('child')
         with self.assertRaisesRegex(ValueError,'dependency'):self.prepare()
-    def test_overlapping_file_mods_rejected(self):
-        for ident in ('one','two'):
+    def test_overlapping_file_mods_keep_the_first(self):
+        for ident,data in (('one',b'x'),('two',b'y')):
             m=self.manifest(ident)|{'requiresCapabilities':['game-files'],'operations':[
-                {'kind':'game_file','target':'new.txt','original_sha256':None,'patched_sha256':sha_bytes(b'x'),'payload':'payload.txt'}]}
-            self.package(ident,m,{'payload.txt':b'x'})
-        self.enable('one','two')
-        with self.assertRaisesRegex(ValueError,'Mod conflicts'):self.prepare()
+                {'kind':'game_file','target':'new.txt','original_sha256':None,'patched_sha256':sha_bytes(data),'payload':'payload.txt'}]}
+            self.package(ident,m,{'payload.txt':data})
+        self.enable('one','two');self.prepare()
+        self.assertEqual(self.read_game('new.txt'),b'x')
+        self.assertEqual(self.environment['BB_MOD_PACKAGES_USED'].split(',')[0],'one')
+        self.assertNotIn('two',self.environment['BB_MOD_PACKAGES_USED'].split(','))
+    def test_failed_preparation_leaves_nothing_behind(self):
+        # each failed launch used to leave about 1 GB in mod-state/extensions/overlays/building-*
+        self.package();self.enable('sample');overlays=self.port/'mod-state/extensions/overlays'
+        (overlays/'building-old/files').mkdir(parents=True);(overlays/'building-old/files/big').write_bytes(b'x')
+        with patch.object(composer,'publish_profile',side_effect=OSError('disk')):
+            with self.assertRaises(OSError):self.prepare()
+        self.assertEqual([p.name for p in overlays.iterdir()],[])
+        self.prepare();self.assertTrue(all(not p.name.startswith('building-') for p in overlays.iterdir()))
+    def test_a_new_install_has_no_mods_folder(self):
+        # the release's zip has no empty folders: the port's own content was left out until the Mods page was opened
+        self.mods.rmdir();self.prepare();self.assertTrue(self.mods.is_dir())
     def test_two_racer_mods_get_one_registration(self):
         # Each racer mod's update archive carries the whole registration; the session serves one
         # with both racers, in the higher archive (racer_registry.py; its own tests cover the merge).

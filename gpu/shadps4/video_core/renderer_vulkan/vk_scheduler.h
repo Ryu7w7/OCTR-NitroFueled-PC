@@ -75,6 +75,9 @@ struct SubmitInfo {
     vk::Fence fence;
     u32 num_wait_semas;
     u32 num_signal_semas;
+    /// SacredFire: the frame this submission draws or presents (bbport_low_latency.h), 0: none. The
+    /// draw scheduler fills it in itself.
+    u64 present_id = 0;
     /// bbport: queue operations that go out right before the submission, in queue order (sparse
     /// binds): with BB_ASYNC_SUBMIT the submission itself goes out later, on a recording thread.
     std::vector<std::function<void()>> before_submit;
@@ -1009,6 +1012,9 @@ public:
     }
 
     static std::mutex submit_mutex;
+
+    /// SacredFire: this scheduler's submissions draw the game's frames (SubmitInfo::present_id).
+    bool renders_frames = false;
 
 private:
     static constexpr u32 MaxSegments = SubmissionBatch::MaxSegments;

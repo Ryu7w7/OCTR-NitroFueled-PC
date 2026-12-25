@@ -184,6 +184,46 @@ int main(void) {
     sendto(bridge, m, len, 0, (const struct sockaddr *)&to_game, sizeof to_game);
     assert(game_read(buf, sizeof buf, ip, &port) < 0);
 
+    /* A strict NAT gives one PC two addresses: the one the server sees (the game's, port 28880)
+     * and the one its direct packets come from (51418). Both announce the same id, in either
+     * order: its datagrams through EOS are the game's address's, or the game drops them. */
+    for (int round = 0; round < 2; round++) {
+        const char *twin = round ? "twinid0004" : "twinid0003", *where = round ? "198.51.100.9" : "198.51.100.8";
+        OrbisNetSockaddrIn two = orbis(where, 28880);
+        for (int k = 0; k < 2; k++) {
+            int learned = 0;
+            char id[EOSP_ID_MAX];
+            const uint16_t at = (k ^ round) ? 51418 : 28880;
+            if (at == 28880) eosp_on_capable(two.sin_addr.s_addr, at, now_ms());
+            len = with_id(m, 'A', twin, NULL);
+            assert(eosp_take_announce(m, len, two.sin_addr.s_addr, at, now_ms(), id, &learned) && learned);
+        }
+        for (int sent = 0; sent < 2; sent++) {   /* before the game's first datagram to it, and after */
+            if (sent) assert(runtime_net_sendto(1, "lap6", 4, 0, (const OrbisNetSockaddr *)&two, sizeof two) == 4);
+            len = with_id(m, 'R', twin, "race");
+            sendto(bridge, m, len, 0, (const struct sockaddr *)&to_game, sizeof to_game);
+            n = game_read(buf, sizeof buf, ip, &port);
+            if (n != 4 || memcmp(buf, "race", 4) || strcmp(ip, where) || port != 28880) {
+                printf("FAIL: round %d sent %d: from %s:%u\n", round, sent, ip, port);
+                return 1;
+            }
+        }
+        assert(eosp_reached(two.sin_addr.s_addr, 28880, now_ms()));
+        /* The game moves to another address of that PC (it came back to the room): the newest counts. */
+        int learned = 0;
+        char id[EOSP_ID_MAX];
+        len = with_id(m, 'A', twin, NULL);
+        assert(eosp_take_announce(m, len, two.sin_addr.s_addr, 30000, now_ms(), id, &learned) && learned);
+        struct timespec tick = {0, 50000000};
+        nanosleep(&tick, NULL);
+        two = orbis(where, 30000);
+        assert(runtime_net_sendto(1, "lap7", 4, 0, (const OrbisNetSockaddr *)&two, sizeof two) == 4);
+        len = with_id(m, 'R', twin, "next");
+        sendto(bridge, m, len, 0, (const struct sockaddr *)&to_game, sizeof to_game);
+        n = game_read(buf, sizeof buf, ip, &port);
+        assert(n == 4 && !memcmp(buf, "next", 4) && !strcmp(ip, where) && port == 30000);
+    }
+
     puts("EOS P2P: capability, ids, datagrams through EOS, the tunnel as fallback, strangers dropped: passed");
     return 0;
 }

@@ -68,6 +68,8 @@ static void push_event_locked(int kind, const char *name) {
     snprintf(s_events[at].name, RF_NAME, "%s", name);
 }
 
+#include "runtime_dm.inc"
+
 static int in_list(char (*list)[RF_NAME], int count, const char *name) {
     for (int i = 0; i < count; i++)
         if (!_stricmp(list[i], name)) return 1;
@@ -145,6 +147,11 @@ static void take_view(char *text, RfView *next) {
             RfFriend *f = &next->friends[next->friend_count++];
             clean_name(f->name, name);
             f->online = a, f->players = b, f->max = c;
+        } else if (sscanf(line, "closed %63s", name) == 1) {   /* after the friend lines */
+            char clean[RF_NAME];
+            clean_name(clean, name);
+            for (int i = 0; i < next->friend_count; ++i)
+                if (!_stricmp(next->friends[i].name, clean)) next->friends[i].closed = 1;
         } else if (sscanf(line, "incoming %63s", name) == 1 && next->incoming_count < RF_MAX_PENDING) {
             clean_name(next->incoming[next->incoming_count++], name);
         } else if (sscanf(line, "outgoing %63s", name) == 1 && next->outgoing_count < RF_MAX_PENDING) {
@@ -202,6 +209,7 @@ static void refresh(const char *me) {
     s_view.state = RF_READY;
     s_view.friend_count = next->friend_count;
     memcpy(s_view.friends, next->friends, sizeof next->friends);
+    dm_refresh_locked();
     s_view.incoming_count = next->incoming_count;
     memcpy(s_view.incoming, next->incoming, sizeof next->incoming);
     s_view.outgoing_count = next->outgoing_count;
@@ -434,6 +442,7 @@ void runtime_friends_start(void) {
     pthread_mutex_unlock(&s_lock);
     if (!start) return;
     pthread_t thread;
+    if (pthread_create(&thread, NULL, dm_thread, NULL) == 0) pthread_detach(thread);
     if (pthread_create(&thread, NULL, friends_thread, NULL) == 0) {
         pthread_detach(thread);
         runtime_net_trace("Friends: started");
@@ -525,6 +534,14 @@ int runtime_friends_take_message(char text[RF_MESSAGE]) {
     }
     pthread_mutex_unlock(&s_lock);
     return got;
+}
+
+void runtime_friends_notice(int kind, const char *name) {
+    char clean[RF_NAME];
+    clean_name(clean, name);
+    pthread_mutex_lock(&s_lock);
+    push_event_locked(kind, clean);
+    pthread_mutex_unlock(&s_lock);
 }
 
 int runtime_friends_take_event(char name[RF_NAME]) {

@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // bbport: see bbport_d3d11.h.
+#include "bbport_low_latency.h"
 #include "bbport_d3d11.h"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -64,15 +67,18 @@ ComPtr<ID3D11RenderTargetView> target;
 HWND window_handle = nullptr;
 UINT width = 0, height = 0, swap_flags = 0, present_flags = 0;
 std::uint64_t presents = 0;
-// How pictures reach the screen (issues #247, #251: single black frames in the menus, at ~150
-// presents a second, outside anything drawn here): 0 tearing allowed and no vblank wait (as
-// before), 1 no tearing and no wait, 2 vsync. BB_D3D11_PRESENT=tearing|flip|vsync, default flip;
-// Ctrl+F12 switches in play, with a notice.
+// How pictures reach the screen: 0 tearing allowed and no vblank wait, 1 no tearing and no wait, 2
+// vsync. The launcher's presentation (BB_PRESENT_MODE) chooses, as in Vulkan: Immediate 0, the Fifo
+// ones 2, any other 1. BB_D3D11_PRESENT=tearing|flip|vsync goes before it, and Ctrl+F12 switches in
+// play, with a notice: tearing was suspected of single black frames in the menus (issues #247, #251).
 int present_mode = [] {
     const char* v = std::getenv("BB_D3D11_PRESENT");
     if (v && !std::strcmp(v, "tearing")) return 0;
+    if (v && !std::strcmp(v, "flip")) return 1;
     if (v && !std::strcmp(v, "vsync")) return 2;
-    return 1;
+    const char* chosen = std::getenv("BB_PRESENT_MODE");
+    if (chosen && !std::strcmp(chosen, "Immediate")) return 0;
+    return chosen && !std::strncmp(chosen, "Fifo", 4) ? 2 : 1;
 }();
 const char* const present_mode_names[3] = {"tearing, no vblank wait", "no tearing, no vblank wait", "vsync"};
 std::uint64_t last_address = 0;
@@ -88,22 +94,77 @@ __attribute__((sysv_abi)) bool SkipCopy(std::uint64_t, const std::uint32_t*, con
     return true;
 }
 
-[[noreturn]] void Stop(const char* what, HRESULT result) {
-    std::fprintf(stderr, "STOP: Direct3D 11: %s failed (0x%08lx)\n", what, (unsigned long)result);
+/// The process ends here, its reason already in the log. Not with exit(): that destroys our own data
+/// while the game's threads still use it, and their crash (code 3) was reported instead of the reason.
+[[noreturn]] void End(int code) {
+    std::fflush(stdout);
     std::fflush(stderr);
-    std::exit(UnsupportedExitCode);
+    TerminateProcess(GetCurrentProcess(), UINT(code)); // nor the driver's own ending: its GPU may be gone
+    std::_Exit(code);
 }
 
-void MakeTarget() {
+[[noreturn]] void Stop(const char* what, HRESULT result) {
+    std::fprintf(stderr, "STOP: Direct3D 11: %s failed (0x%08lx)\n", what, (unsigned long)result);
+    End(UnsupportedExitCode);
+}
+
+/// The game ends as Vulkan's does (code 23) when the GPU is gone, whichever call says it first.
+void StopIfLost(HRESULT result) {
+    const HRESULT reason = device->GetDeviceRemovedReason();
+    if (SUCCEEDED(reason) && result != DXGI_ERROR_DEVICE_REMOVED && result != DXGI_ERROR_DEVICE_RESET &&
+        result != DXGI_ERROR_DEVICE_HUNG && result != DXGI_ERROR_DRIVER_INTERNAL_ERROR) {
+        return;
+    }
+    // scripts/perf_report.py reads this line and Stop's
+    std::fprintf(stderr, "STOP: Direct3D 11: the GPU was lost (0x%08lx, reason 0x%08lx)\n", (unsigned long)result,
+                 (unsigned long)reason);
+    End(23);
+}
+
+// The GPU counts the flipped pictures it has drawn (PictureMark, WaitPicture), and BbSignals retires the
+// game's frames by it. The game then waits for the GPU between two frames, as on the PS4, at most
+// frames_ahead of it (BB_D3D11_FRAMES=1..8 for tests). Without this only a full queue held the game, in
+// Present and with Direct3D's own lock taken: its next frame could not be drawn meanwhile (3.5 of every
+// 7.7 ms on a GTX 1650), and the GPU ran out of work now and then.
+ComPtr<ID3D11Fence> picture_fence; // none before Windows 10 1703 or in an old driver: Present waits
+ComPtr<ID3D11DeviceContext4> fence_context;
+std::atomic<std::uint64_t> picture_mark{0};
+int frames_ahead = 1;
+
+void FollowFrames() {
+    if (const char* const frames = std::getenv("BB_D3D11_FRAMES")) {
+        frames_ahead = std::clamp(std::atoi(frames), 1, 8);
+    }
+    if (ComPtr<IDXGIDevice1> queue; SUCCEEDED(device.As(&queue))) {
+        // Pictures that wait for the screen (vsync): Windows' own 3 only made the controls answer later.
+        queue->SetMaximumFrameLatency(2);
+    }
+    ComPtr<ID3D11Device5> device5;
+    if (FAILED(device.As(&device5)) || FAILED(context.As(&fence_context)) ||
+        FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&picture_fence)))) {
+        picture_fence.Reset();
+        std::printf("D3D11: no fences here: the game waits for the GPU in Present\n");
+    }
+}
+
+/// False when the window has no picture to draw on now: that frame is not shown, the next one tries again.
+bool MakeTarget() {
     ComPtr<ID3D11Texture2D> back_buffer;
     HRESULT result = swap_chain->GetBuffer(0, IID_PPV_ARGS(&back_buffer));
-    if (FAILED(result)) {
-        Stop("the swap chain's picture", result);
+    if (SUCCEEDED(result)) {
+        result = device->CreateRenderTargetView(back_buffer.Get(), nullptr, &target);
     }
-    result = device->CreateRenderTargetView(back_buffer.Get(), nullptr, &target);
-    if (FAILED(result)) {
-        Stop("the render target", result);
+    if (SUCCEEDED(result)) {
+        return true;
     }
+    StopIfLost(result);
+    target.Reset();
+    static int failures = 0;
+    if (failures++ % 600 == 0) {
+        std::fprintf(stderr, "D3D11: no picture to draw on (0x%08lx); trying again\n", (unsigned long)result);
+        std::fflush(stderr);
+    }
+    return false;
 }
 
 /// The swap chain follows the window, as the Vulkan swapchain does. A minimized window keeps it.
@@ -120,11 +181,22 @@ void FollowWindow() {
     context->OMSetRenderTargets(0, nullptr, nullptr);
     context->Flush();
     const HRESULT result = swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, swap_flags);
-    if (FAILED(result)) {
-        Stop("resizing the swap chain", result);
+    if (FAILED(result)) { // the old pictures stay, stretched to the window; tried again with the next frame
+        StopIfLost(result);
+        static int failures = 0;
+        if (failures++ % 600 == 0) {
+            std::fprintf(stderr, "D3D11: resizing the swap chain to %ux%u failed (0x%08lx); trying again\n", w, h,
+                         (unsigned long)result);
+            std::fflush(stderr);
+        }
+    } else {
+        width = w;
+        height = h;
+        static int told = 0;
+        if (told++ < 8) {
+            std::printf("D3D11: the picture follows the window: %ux%u\n", w, h);
+        }
     }
-    width = w;
-    height = h;
     MakeTarget();
 }
 
@@ -136,8 +208,14 @@ void LogAdapter(IDXGIAdapter* adapter, D3D_FEATURE_LEVEL level) {
     }
     char name[256] = "";
     WideCharToMultiByte(CP_UTF8, 0, description.Description, -1, name, sizeof name, nullptr, nullptr);
-    std::printf("GPU: %s, %llu MiB VRAM; Direct3D 11, feature level %x_%x\n", name,
-                (unsigned long long)(description.DedicatedVideoMemory >> 20), (unsigned)level >> 12,
+    // scripts/perf_report.py reads this line: which cards and drivers the engine fails on.
+    char driver[40] = "";
+    if (LARGE_INTEGER v{}; SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &v))) {
+        std::snprintf(driver, sizeof driver, "driver %u.%u.%u.%u, ", HIWORD(v.HighPart), LOWORD(v.HighPart),
+                      HIWORD(v.LowPart), LOWORD(v.LowPart));
+    }
+    std::printf("GPU: %s, %llu MiB VRAM; %sDirect3D 11, feature level %x_%x\n", name,
+                (unsigned long long)(description.DedicatedVideoMemory >> 20), driver, (unsigned)level >> 12,
                 ((unsigned)level >> 8) & 0xf);
 }
 } // namespace
@@ -149,8 +227,7 @@ void PatchImage(unsigned char* image, std::uint64_t size) {
     const std::uint64_t shift = BbHook::EditionShift(image, size);
     if (shift == BbHook::UnknownEdition) {
         std::fprintf(stderr, "STOP: Direct3D 11: not a USA or EU 1.21 executable\n");
-        std::fflush(stderr);
-        std::exit(UnsupportedExitCode);
+        End(UnsupportedExitCode);
     }
     GlueInstall(image, size);
     BbHook::Replace(image, size, BbHook::ClearFunction - shift, BbHook::ClearPrologue,
@@ -199,6 +276,7 @@ void Start(void* window) {
         Stop("reaching the adapter", result);
     }
     LogAdapter(adapter.Get(), level);
+    FollowFrames();
     // Present runs outside GfxMutex, so that the game's draws never wait for the screen.
     ComPtr<ID3D11Multithread> protection;
     if (SUCCEEDED(context.As(&protection))) {
@@ -219,7 +297,10 @@ void Start(void* window) {
     description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     description.SampleDesc.Count = 1;
     description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    description.BufferCount = 2;
+    // One on the screen, one waiting for it, two to draw to. With two in all, Present waited for the
+    // next vblank whenever the window's pictures went to the screen directly: the game ran at the
+    // monitor's rate at most, and a slow frame cost a whole vblank more.
+    description.BufferCount = 4;
     description.Scaling = DXGI_SCALING_STRETCH;
     description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     description.Flags = swap_flags;
@@ -231,13 +312,22 @@ void Start(void* window) {
     swap_chain->GetDesc1(&description);
     width = description.Width;
     height = description.Height;
-    MakeTarget();
+    if (!MakeTarget()) {
+        Stop("the swap chain's picture", E_FAIL);
+    }
 
     BbOverlay::InitD3d11(device.Get(), context.Get());
+    BbLatency::InitD3d11(device.Get());
     BbMem::Install(); // no Rasterizer: as the native Vulkan renderer alone
     GfxStart(device.Get(), context.Get(), swap_chain.Get(), shaders);
     std::printf("D3D11: %s\n", shaders ? "renderer on" : "no shaders (BB_D3D11_SHADERS): the game runs behind an empty picture");
     std::fflush(stdout);
+}
+
+void NoteCrash() {
+    if (On() && shaders) {
+        GfxNoteCrash();
+    }
 }
 
 void SetGamma(float gamma) {
@@ -246,6 +336,7 @@ void SetGamma(float gamma) {
 
 void OnDraw(bool indexed, std::uint32_t count, std::uint64_t index_addr) {
     if (shaders) {
+        BbLatency::RenderStart(BbLatency::GuestFrame());
         GfxDraw(count, index_addr, indexed);
     }
 }
@@ -263,10 +354,40 @@ void OnDrawUnsupported(const char* kind) {
 }
 
 std::uint32_t Snapshot(std::uint64_t address) {
-    return swap_chain && shaders ? GfxSnapshot(address) : 0;
+    if (!swap_chain || !shaders) {
+        return 0;
+    }
+    const std::uint32_t snapshot = GfxSnapshot(address);
+    if (picture_fence) {
+        std::scoped_lock lock{GfxMutex()};
+        const std::uint64_t mark = picture_mark.load(std::memory_order_relaxed) + 1;
+        fence_context->Signal(picture_fence.Get(), mark);
+        context->Flush(); // the GPU starts on it now, whenever its turn on the screen comes
+        picture_mark.store(mark, std::memory_order_release);
+    }
+    return snapshot;
 }
 
-void Present(std::uint64_t address, std::uint32_t snapshot) {
+std::uint64_t PictureMark() {
+    return picture_mark.load(std::memory_order_acquire);
+}
+
+void WaitPicture(std::uint64_t mark) {
+    static const HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr); // one thread waits (BbSignals)
+    const std::uint64_t before = std::uint64_t(frames_ahead) - 1;
+    if (!picture_fence || !done || mark <= before) {
+        return;
+    }
+    // A lost GPU counts as done (the value is then the largest there is), and no wait lasts for ever.
+    for (int tries = 0; picture_fence->GetCompletedValue() < mark - before && tries < 5; ++tries) {
+        if (FAILED(picture_fence->SetEventOnCompletion(mark - before, done))) {
+            return;
+        }
+        WaitForSingleObject(done, 1000);
+    }
+}
+
+void Present(std::uint64_t address, std::uint32_t snapshot, std::uint64_t present_id) {
     if (!swap_chain) {
         return;
     }
@@ -276,6 +397,9 @@ void Present(std::uint64_t address, std::uint32_t snapshot) {
     }
     std::unique_lock lock{GfxMutex()};
     FollowWindow();
+    if (!target && !MakeTarget()) {
+        return;
+    }
     ID3D11RenderTargetView* const view = target.Get();
     if (shaders) {
         GfxPresent(last_address, view, last_snapshot);
@@ -313,14 +437,13 @@ void Present(std::uint64_t address, std::uint32_t snapshot) {
             std::printf("D3D11: presenting with %s (Ctrl+F12 switches)\n", present_mode_names[present_mode]);
         }
     }
+    BbLatency::PresentStart(present_id);
     const auto present_start = std::chrono::steady_clock::now();
     const HRESULT result = swap_chain->Present(present_mode == 2 ? 1 : 0, present_mode == 0 ? present_flags : 0);
+    BbLatency::PresentEnd(present_id);
     GfxNotePresent(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_start).count());
-    if (result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET) {
-        std::fprintf(stderr, "STOP: Direct3D 11: the GPU was lost (0x%08lx, reason 0x%08lx)\n", (unsigned long)result,
-                     (unsigned long)device->GetDeviceRemovedReason());
-        std::fflush(stderr);
-        std::exit(23); // as Vulkan's device lost
+    if (FAILED(result)) {
+        StopIfLost(result); // anything else: that picture was not shown
     }
     if (++presents % 600 == 0) {
         std::printf("D3D11: %llu pictures presented\n", (unsigned long long)presents);
@@ -330,6 +453,7 @@ void Present(std::uint64_t address, std::uint32_t snapshot) {
 #else
 void PatchImage(unsigned char*, std::uint64_t) {}
 void Start(void*) {}
+void NoteCrash() {}
 void SetGamma(float) {}
 void OnDraw(bool, std::uint32_t, std::uint64_t) {}
 void OnDrawOffset(std::uint32_t, std::uint32_t) {}
@@ -337,7 +461,11 @@ void OnDrawUnsupported(const char*) {}
 std::uint32_t Snapshot(std::uint64_t) {
     return 0;
 }
-void Present(std::uint64_t, std::uint32_t) {}
+std::uint64_t PictureMark() {
+    return 0;
+}
+void WaitPicture(std::uint64_t) {}
+void Present(std::uint64_t, std::uint32_t, std::uint64_t) {}
 #endif
 
 } // namespace BbD3d11

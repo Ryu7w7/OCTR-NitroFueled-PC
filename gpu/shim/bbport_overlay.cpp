@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "bbport_low_latency.h"
 #include "bbport_overlay.h"
 #include "bbport_overlay_d3d11.h"
 #ifdef _WIN32
@@ -30,6 +31,7 @@
 #include <miniz.h>
 #include "bbport_perf.h"
 #include "bbport_settings.h"
+#include "bbport_rtl.h"
 #include "bbport_voice.h"
 #include "../../src/runtime_friends.h"
 #include "../../src/runtime_http.h"
@@ -37,8 +39,11 @@
 #include "../../src/runtime_chat.h"
 #include "../../src/runtime_name_colors.h"
 #include "../../src/runtime_replay_list.h"
+#include "../../src/runtime_time_text.h"
 #include "../../src/runtime_net_ping.h"
 #include "../../src/runtime_avatars.h"
+#include "../../src/runtime_party_room.h"
+extern "C" int runtime_room_members(char out[][24], int max);   // src/runtime_public_itemless.c: the party's roster
 #include <cctype>
 #include <map>
 #include "imgui.h"
@@ -76,9 +81,49 @@ struct TeamLobbyMember {
     int team, ready, local;
 };
 extern "C" int runtime_online_team_lobby(TeamLobbyMember* out, int max, int* teams);
+// 1 while the online RANKED Mode Select screen shows (src/runtime_online_mode.c): the rules notice shows there only.
+extern "C" int runtime_online_mode_select_screen(void);
+// The rules notice's texts from RyuNET (src/runtime_ranked.c, the server's ranked_rules.go, edited in its admin
+// panel): the rules' count, 0 none to show, -1 no answer yet (the built-in Polswid notice below).
+extern "C" int runtime_ranked_rules(char* title, size_t title_size, char* subtitle, size_t subtitle_size, int* kinds,
+                                    char (*texts)[1280], int max);
+// Elimination mode's notices (src/runtime_elimination.c): 1 while one shows; NULL buffers only ask that.
+extern "C" int runtime_elimination_banner(char* title, size_t title_size, char* detail, size_t detail_size,
+                                          float* age, int* won);
+// Elimination mode's spectator (src/runtime_elimination.c): 1 while the player out watches; the racer watched.
+extern "C" int runtime_free_camera_on(void);
+extern "C" int runtime_free_camera_legend(int* follow);  // Tacho: src/runtime_free_camera.c
+extern "C" int runtime_free_camera_recording(float* seconds_so_far);  // flyby takes: src/runtime_free_camera.c
+extern "C" int runtime_elimination_spectator(char* name, size_t size, int* place, int* lap, int* wide_on);
+struct FriendPictureRow {  // Tacho: src/runtime.h (the invite list's rows, runtime_online_mode.c)
+    char name[40];
+    float x0, y0, x1, y1;
+    int shown;
+};
+extern "C" int runtime_friend_rows(FriendPictureRow* out, int max);
+struct OnlinePlayerCard {  // Tacho: src/runtime.h (runtime_online_mode.c)
+    char name[32];
+    char tier[64];
+    char rank_word[32];
+    int tier_index, mmr, position, placements, ready;
+};
+extern "C" int runtime_online_player_card(OnlinePlayerCard* out);
+extern "C" int runtime_online_mode_choice(char* icon, size_t icon_size, char* title, size_t title_size, char* text,
+                                          size_t text_size);
 extern "C" int runtime_online_team_color(int team, unsigned char rgb[3], char* name, size_t size);
 extern "C" int runtime_online_team_points(int team);   // the room's points so far, -1 none
+extern "C" int runtime_online_player_points(const char* name, int teams[4]);   // a player's own points by team, 0 nobody has any
 extern "C" void runtime_online_team_text(int which, int team, char* out, size_t size);   // 0 title, 1 hint
+// The background Ranked search (src/runtime_ranked_queue.c): RankedTab and RankedQueueBanner.
+extern "C" int runtime_ranked_queue_banner(int* state, int* mode, int* count, int* needed, int* seconds);
+extern "C" int runtime_ranked_queue_banner_text(char* title, size_t title_size, char* detail, size_t detail_size);
+extern "C" void runtime_ranked_queue_request(int what);   // 0/1 search Normal/Itemless, 2 cancel (game thread)
+extern "C" int runtime_ranked_queue_available(void);      // 0 (the default): the search and its page are off
+extern "C" int runtime_net_is_online(void);
+extern "C" int runtime_public_match_active(void);
+extern "C" int runtime_replay_race_active(void);   // a race running (time trial, bots, online), not a replay
+
+extern "C" int runtime_online_team_draw(char names[][48], int max, int* next);   // the track draw: its tracks, 0 none
 extern "C" const unsigned char bb_font_ttf_end[];
 
 extern "C" void runtime_restart(void); // bb-probe (probe.c)
@@ -99,6 +144,7 @@ std::atomic<bool> menu_open{false};
 // OpenMenu (a game thread): opened on the window thread.
 std::atomic<bool> open_request{false};
 bool quit_dialog_open = false; // guarded by imgui_mutex
+bool dm_dialog_open = false; // guarded by imgui_mutex
 // SacredFire: the ultrawide question at start (first start, or every start with ultrawide_ask).
 std::atomic<bool> ultrawide_prompt{false};
 bool ultrawide_prompt_checked = false;
@@ -489,6 +535,7 @@ void SetOpen(bool value) {
             ImGui::GetIO().AddMousePosEvent(x * density, y * density);
         }
     }
+    if (!value) dm_dialog_open = false;
     if (!value && dirty) {
         dirty = false;
         BbSettings::Save();
@@ -674,6 +721,7 @@ void PollFriends() {
     if (!privacy_sent) { // the server learns "appear offline" once per game
         privacy_sent = true;
         runtime_friends_set_hidden(s.friends_hide_me);
+        runtime_party_server_set_closed(s.room_closed);
         runtime_spectate_set_share(s.spectate_share);
         runtime_chat_set_enabled(s.chat_enabled);
         runtime_chat_set_public(s.chat_public);
@@ -687,15 +735,28 @@ void PollFriends() {
     while (runtime_friends_take_message(message)) {
         Notify(BbSettings::MenuText("Message from the server", "Сообщение сервера"), message, "", 7, nullptr, 0);
     }
+    // The race's new host after the old one left mid-race: always shown (not a friends notice).
+    char host[24];
+    for (int self = 0; runtime_public_itemless_take_host_change(host, &self);) {
+        runtime_avatar_want(host);
+        NotifyWithPicture(BbSettings::MenuText("New host", "Новый хост"), host,
+                          self ? BbSettings::MenuText("You are now the host", "Теперь вы хост")
+                               : BbSettings::MenuText("is now the host", "теперь хост"), 5);
+    }
     char name[RF_NAME];
     for (int kind; (kind = runtime_friends_take_event(name));) {
-        const bool own = kind == RF_EVENT_INVITED || kind == RF_EVENT_NO_ONE_ONLINE;
+        const bool own = kind == RF_EVENT_INVITED || kind == RF_EVENT_NO_ONE_ONLINE ||
+                         (kind >= RF_EVENT_ROOM_KICKED && kind <= RF_EVENT_KICKED_OUT);
         if ((s.friends_no_notices && !own) || (s.friends_hide_activity && kind == RF_EVENT_ONLINE)) {
             continue;
         }
         const char *title = "", *detail = "";
         std::string shown = name;
         switch (kind) {
+        case RF_EVENT_DM:
+            title = BbSettings::MenuText("Direct message", "Личное сообщение");
+            detail = BbSettings::MenuText("Insert > Friends > chat icon", "Insert > Друзья > значок чата");
+            break;
         case RF_EVENT_ONLINE:
             title = BbSettings::MenuText("Friend online", "Друг в сети");
             detail = BbSettings::MenuText("has come online", "в сети");
@@ -729,6 +790,24 @@ void PollFriends() {
         case RF_EVENT_ACCEPTED:
             title = BbSettings::MenuText("New friend", "Новый друг");
             detail = BbSettings::MenuText("accepted your request", "принял ваш запрос");
+            break;
+        // joining a room (src/runtime_party_room.h): name is its host
+        case RF_EVENT_ROOM_CLOSED:
+            title = BbSettings::MenuText("Closed group", "Закрытая группа");
+            detail = BbSettings::MenuText("this player has their group closed: ask them for an invitation",
+                                          "у этого игрока закрытая группа: попросите приглашение");
+            break;
+        case RF_EVENT_ROOM_KICKED:
+            title = BbSettings::MenuText("Can't join yet", "Пока нельзя войти");
+            detail = BbSettings::MenuText("kicked you: you can join again in a few seconds", "выгнал вас: войти снова можно через несколько секунд");
+            break;
+        case RF_EVENT_ROOM_FULL:
+            title = BbSettings::MenuText("Room full", "Комната заполнена");
+            detail = BbSettings::MenuText("has no free place in their room", "в комнате нет мест");
+            break;
+        case RF_EVENT_KICKED_OUT:
+            title = BbSettings::MenuText("Kicked from the room", "Вас выгнали из комнаты");
+            detail = BbSettings::MenuText("kicked you from their room", "выгнал вас из своей комнаты");
             break;
         default: continue;
         }
@@ -904,7 +983,21 @@ void ChatLine(const RcLine& line) {
     else
         ImGui::TextColored(color, "%s:", line.nick);
     ImGui::SameLine();
-    ImGui::TextWrapped("%s", line.text);
+    if (!BbRtl::HasRtl(line.text)) {
+        ImGui::TextWrapped("%s", line.text);
+        return;
+    }
+    // Arabic, Persian, Hebrew: joined letters in display order (bbport_rtl.h), wrapped by words as TextWrapped
+    // would, each line under the first.
+    const float wrap = ImGui::GetCurrentWindow()->DC.TextWrapPos;
+    const float x = ImGui::GetCursorPosX();
+    const float right = wrap > 0.0f ? wrap : x + ImGui::GetContentRegionAvail().x;
+    const float width = std::max(right - x, ImGui::GetFontSize() * 4.0f);
+    const auto lines = BbRtl::WrapVisual(line.text, width, width,
+                                         [](const std::string& s) { return ImGui::CalcTextSize(s.c_str()).x; });
+    ImGui::BeginGroup();
+    for (const std::string& text : lines) ImGui::TextUnformatted(text.c_str());
+    ImGui::EndGroup();
 }
 
 /// The lines over the lobby, the races and the results, with no menu open. T writes (HandleEvent). During a race the
@@ -1059,9 +1152,104 @@ void ChatSection() {
     ImGui::Spacing();
 }
 
+
+// The menu's Ranked page: the background search (runtime_ranked_queue.c), the same as the Online menu's button.
+void RankedTab() {
+    MenuSection(BbSettings::MenuText("Background Ranked search", "Фоновый поиск рейтингового матча"));
+    int state = 0, mode = 0, count = 0, needed = 0, seconds = 0;
+    const bool on = runtime_ranked_queue_banner(&state, &mode, &count, &needed, &seconds);
+    if (on) {
+        if (state == 2) {
+            ImGui::TextWrapped("%s", BbSettings::MenuText("The match is ready: open Online > Ranked to join it.",
+                                                          "Матч готов: откройте Онлайн > Рейтинг, чтобы войти."));
+        } else {
+            const char* format = mode ? BbSettings::MenuText("Searching Ranked Itemless: %d/%d players (%d:%02d)",
+                                                             "Поиск рейтингового матча без предметов: %d/%d игроков (%d:%02d)")
+                                      : BbSettings::MenuText("Searching Ranked Normal: %d/%d players (%d:%02d)",
+                                                             "Поиск обычного рейтингового матча: %d/%d игроков (%d:%02d)");
+            ImGui::TextWrapped(format, count, needed > 0 ? needed : count, seconds / 60, seconds % 60);
+        }
+        if (ImGui::Button(BbSettings::MenuText("Cancel the search", "Отменить поиск"))) runtime_ranked_queue_request(2);
+    } else {
+        const bool can = runtime_net_is_online() && !runtime_public_match_active();
+        ImGui::BeginDisabled(!can);
+        if (ImGui::Button(BbSettings::MenuText("Search Ranked Normal", "Искать обычный рейтинговый матч"))) runtime_ranked_queue_request(0);
+        ImGui::SameLine();
+        if (ImGui::Button(BbSettings::MenuText("Search Ranked Itemless", "Искать рейтинговый матч без предметов"))) runtime_ranked_queue_request(1);
+        ImGui::EndDisabled();
+        if (!can) ImGui::TextDisabled("%s", BbSettings::MenuText("Online only, and not during public matchmaking.",
+                                                                  "Только онлайн и не во время публичного подбора."));
+    }
+    Hint(BbSettings::MenuText(
+        "Look for a Ranked match while you play time trial, private rooms or races with bots; public matchmaking "
+        "stays closed meanwhile. When enough players are waiting, the match is ready.",
+        "Ищите рейтинговый матч, пока играете в гонку на время, приватные комнаты или с ботами; публичный подбор "
+        "в это время закрыт. Когда наберётся достаточно игроков, матч готов."));
+}
+
+/// The host's part of the Room tab (src/runtime_party_room.h): who may join their group or private room, and a
+/// Kick button by each player. Shown while this player owns the session they are in.
+void RoomHostSection() {
+    auto& s = BbSettings::Get();
+    int server_closed = 0;
+    if (!runtime_party_server_room_host(&server_closed)) return;
+    MenuSection(BbSettings::MenuText("Who can join your group", "Кто может войти в вашу группу"));
+    int closed = s.room_closed ? 1 : 0;
+    bool changed = ImGui::RadioButton(BbSettings::MenuText("Open: any friend can join", "Открытая: может войти любой друг"),
+                                      &closed, 0);
+    changed |= ImGui::RadioButton(BbSettings::MenuText("Closed: only players you invite", "Закрытая: только приглашённые"),
+                                  &closed, 1);
+    if (changed) {
+        s.room_closed = closed != 0;
+        BbSettings::Save();
+        runtime_party_server_set_closed(closed);
+    }
+    ImGui::TextDisabled("%s", BbSettings::MenuText(
+        "Closed: friends can't use Join on your group or private room; an invitation from you (Friends > Invite, or "
+        "the game's Invite) lets that player in for 5 minutes. It applies to every room you host.",
+        "Закрытая: друзья не могут нажать «Войти» в вашу группу или комнату; ваше приглашение (Друзья > Пригласить "
+        "или «Пригласить» в игре) впускает игрока на 5 минут. Действует для всех ваших комнат."));
+
+    // Kick: the party's roster (not in a public match: those players are the matchmaking's, not the host's)
+    if (runtime_public_match_active()) return;
+    char members[8][24];
+    const int n = runtime_room_members(members, 8);
+    const char* me = runtime_np_get_online_name();
+    static char asking[24] = "";   // the player whose kick waits for a confirmation
+    int shown = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!members[i][0] || (me && !SDL_strcasecmp(members[i], me))) continue;
+        if (!shown++) ImGui::Spacing();
+        ImGui::PushID(i);
+        ImGui::AlignTextToFramePadding();
+        Avatar(members[i]);
+        ImGui::TextUnformatted(members[i]);
+        ImGui::SameLine();
+        if (!std::strcmp(asking, members[i])) {
+            if (ImGui::Button(BbSettings::MenuText("Kick: yes", "Выгнать: да"))) {
+                runtime_party_server_kick(members[i]);
+                asking[0] = 0;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(BbSettings::MenuText("Cancel", "Отмена"))) asking[0] = 0;
+        } else if (ImGui::Button(BbSettings::MenuText("Kick", "Выгнать"))) {
+            std::snprintf(asking, sizeof asking, "%s", members[i]);
+        }
+        ImGui::PopID();
+    }
+    if (shown) {
+        ImGui::TextDisabled("%s", BbSettings::MenuText(
+            "A kicked player leaves the room and can't come back for 10 seconds. Players with an older version are "
+            "not sent out by their game.",
+            "Выгнанный игрок покидает комнату и не может вернуться 10 секунд. Игроков со старой версией "
+            "их игра не выводит."));
+    }
+}
+
 void RoomTab() {
     auto& s = BbSettings::Get();
     ChatSection();
+    RoomHostSection();
     MenuSection(BbSettings::MenuText("Players in the room", "Игроки в комнате"));
     if (!InOnlineRoom()) {
         ImGui::TextDisabled("%s", BbSettings::MenuText("You are not in an online room right now.",
@@ -1421,6 +1609,199 @@ void ReplaysTab() {
     }
 }
 
+// Direct messages use the friends worker exclusively. No shared input or send path with room chat.
+int UnreadFrom(const RfDmView& inbox, const char* name) {
+    int count = 0;
+    for (int i = 0; i < inbox.count; ++i) {
+        const RfDmLine& line = inbox.lines[i];
+        if (line.unread && !SDL_strcasecmp(name, line.peer)) ++count;
+    }
+    return count;
+}
+
+bool MessageBubble(const char* name, int unread) {
+    const float h = ImGui::GetFrameHeight();
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h * 0.28f);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.08f, 0.26f, 0.46f, 0.95f));
+    // A real button retains keyboard/gamepad navigation. Draw the glyph so every font supports it.
+    const bool pressed = ImGui::Button("##private_message", ImVec2(h * 1.35f, h));
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    const ImVec2 pos = ImGui::GetItemRectMin();
+    const auto pt = [pos, h](float x, float y) { return ImVec2(pos.x + h * x, pos.y + h * y); };
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 ink = ImGui::GetColorU32(ImVec4(0.92f, 0.98f, 1.00f, 1.0f));
+    dl->AddRectFilled(pt(0.26f, 0.17f), pt(1.09f, 0.72f), ink, h * 0.18f);
+    dl->AddTriangleFilled(pt(0.45f, 0.59f), pt(0.72f, 0.59f), pt(0.40f, 0.88f), ink);
+    for (int i = -1; i <= 1; ++i)
+        dl->AddCircleFilled(pt(0.675f + i * 0.196f, 0.45f), h * 0.057f, IM_COL32(18, 66, 108, 255));
+    if (unread) {
+        dl->AddCircleFilled(pt(1.11f, 0.21f), h * 0.20f, IM_COL32(12, 39, 70, 255));
+        dl->AddCircleFilled(pt(1.11f, 0.21f), h * 0.14f, ImGui::GetColorU32(kMenuYellow));
+    }
+    if (ImGui::IsItemHovered() || ImGui::IsItemFocused()) {
+        ImGui::BeginTooltip();
+        ImGui::Text(BbSettings::MenuText("Message %s", "Написать %s"), name);
+        if (unread) ImGui::TextColored(kMenuYellow, BbSettings::MenuText("%d unread", "Непрочитанных: %d"), unread);
+        ImGui::EndTooltip();
+    }
+    return pressed;
+}
+
+void PrivateConversation(const RfView& view, const RfDmView& inbox, const char* clicked) {
+    struct Conversation {
+        std::string peer;
+        char draft[RF_DM_TEXT]{};
+        unsigned completed = 0;
+        int feedback = 0;
+        long long shown = 0;
+        bool focus = true, scroll = true;
+    };
+    static Conversation chat;
+    const char* title = BbSettings::MenuText("Private chat###friend_chat", "Личный чат###friend_chat");
+    if (clicked) {
+        chat = {};
+        chat.peer = clicked;
+        chat.completed = inbox.completed;
+        dm_dialog_open = true;
+        ImGui::OpenPopup(title);
+    }
+    if (!ImGui::IsPopupOpen(title)) {
+        dm_dialog_open = false;
+        if (!chat.peer.empty()) chat = {};
+        return;
+    }
+    const RfFriend* recipient = nullptr;
+    if (view.state == RF_READY || view.state == RF_UNREACHABLE) {
+        for (int i = 0; i < view.friend_count; ++i)
+            if (chat.peer == view.friends[i].name) recipient = &view.friends[i];
+    }
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const float em = ImGui::GetFontSize();
+    ImGui::SetNextWindowPos(viewport->GetWorkCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(std::min(30.0f * em, viewport->WorkSize.x * 0.94f),
+                                    std::min(27.0f * em, viewport->WorkSize.y * 0.92f)));
+    ImGui::SetNextWindowBgAlpha(0.99f);
+    if (!ImGui::BeginPopupModal(title, &dm_dialog_open, ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                               ImGuiWindowFlags_NoSavedSettings)) {
+        if (!dm_dialog_open) chat = {};
+        return;
+    }
+    if (!recipient || ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        dm_dialog_open = false;
+        chat = {};
+        return;
+    }
+    const char* peer = chat.peer.c_str();
+    if (chat.completed != inbox.completed) {
+        chat.completed = inbox.completed;
+        if (!SDL_strcasecmp(peer, inbox.peer)) {
+            chat.feedback = inbox.result;
+            if (chat.feedback == 200) {
+                chat.draft[0] = 0;
+                chat.scroll = true;
+            }
+        }
+        chat.focus = true;
+    }
+    ImGui::PushID(peer);
+    Avatar(peer, ImGui::GetFrameHeight() * 1.55f);
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted(peer);
+    ImGui::TextColored(recipient->online ? kFriendGreen : kMenuGrey, "%s", recipient->online
+                       ? BbSettings::MenuText("Online", "В сети") : BbSettings::MenuText("Offline", "Не в сети"));
+    ImGui::EndGroup();
+    bool muted = runtime_chat_muted(peer);
+    const char* mute_label = BbSettings::MenuText("Mute chat", "Без чата");
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float mute_width = ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(mute_label).x;
+    const float mute_x = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x - mute_width;
+    if (mute_x > ImGui::GetItemRectMax().x + style.ItemSpacing.x)
+        ImGui::SameLine(mute_x - ImGui::GetWindowPos().x);
+    if (ImGui::Checkbox(mute_label, &muted)) runtime_chat_mute(peer, muted);
+    ImGui::PushStyleColor(ImGuiCol_Text, kMenuGrey);
+    ImGui::TextWrapped("%s", BbSettings::MenuText("30 min history. HTTP is unencrypted. Avoid sensitive info.",
+                                                   "История 30 мин. HTTP без шифрования."));
+    ImGui::PopStyleColor();
+
+    const float row = ImGui::GetTextLineHeightWithSpacing();
+    const float log_h = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() - 2.0f * row;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.025f, 0.07f, 0.13f, 0.87f));
+    if (ImGui::BeginChild("##dm_log", ImVec2(0.0f, std::max(2.0f * row, log_h)), ImGuiChildFlags_Borders)) {
+        const bool bottom = ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - row * 0.5f;
+        long long last = 0;
+        for (int i = 0; !muted && i < inbox.count; ++i) {
+            const auto& line = inbox.lines[i];
+            if (SDL_strcasecmp(peer, line.peer)) continue;
+            last = line.id;
+            std::time_t stamp = (std::time_t)line.at;
+            std::tm t{};
+#ifdef _WIN32
+            localtime_s(&t, &stamp);
+#else
+            localtime_r(&stamp, &t);
+#endif
+            ImGui::TextColored(line.mine ? ImVec4(0.48f, 0.79f, 1.0f, 1.0f) : kFriendGreen, "%s",
+                               line.mine ? BbSettings::MenuText("You", "Вы") : peer);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%02d:%02d", t.tm_hour, t.tm_min);
+            ImGui::TextWrapped("%s", line.text);
+            ImGui::Spacing();
+        }
+        if (!last) ImGui::TextDisabled("%s", muted ? BbSettings::MenuText("Chat muted", "Чат отключён")
+                                                   : BbSettings::MenuText("No recent messages", "Нет сообщений"));
+        if (last && (chat.scroll || (chat.shown != last && bottom))) ImGui::SetScrollHereY(1.0f);
+        if (last && bottom && chat.shown == last && UnreadFrom(inbox, peer)) runtime_dm_read(peer);
+        chat.shown = last;
+        chat.scroll = false;
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    const bool available = inbox.status == 200 && view.state == RF_READY;
+    const bool can_type = !muted && !inbox.pending && available;
+    const char* send_label = BbSettings::MenuText("Send", "Отправить");
+    const float send_width = ImGui::CalcTextSize(send_label).x + 2.0f * style.FramePadding.x;
+    const float input_width = ImGui::GetContentRegionAvail().x - send_width - style.ItemSpacing.x;
+    ImGui::BeginDisabled(!can_type);
+    ImGui::PushID((int)chat.completed);
+    if (chat.focus && can_type) {
+        ImGui::SetKeyboardFocusHere();
+        chat.focus = false;
+    }
+    ImGui::SetNextItemWidth(input_width >= 5.0f * em ? input_width : -1.0f);
+    const bool enter = ImGui::InputTextWithHint("##dm_input", BbSettings::MenuText("Message", "Сообщение"),
+                                                chat.draft, sizeof chat.draft, ImGuiInputTextFlags_EnterReturnsTrue);
+    if (ImGui::IsItemEdited()) chat.feedback = 0;
+    ImGui::PopID();
+    int len = 0;
+    for (const unsigned char* p = (const unsigned char*)chat.draft; *p; ++p) len += (*p & 192) != 128;
+    const bool valid = len <= 160 && chat.draft[std::strspn(chat.draft, " \t\n\r")];
+    if (input_width >= 5.0f * em) ImGui::SameLine();
+    ImGui::BeginDisabled(!valid);
+    const bool send = ImGui::Button(send_label);
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    if ((send || enter) && can_type && valid)
+        chat.feedback = runtime_dm_send(peer, chat.draft) ? 0 : 403;
+    const char* status = muted ? BbSettings::MenuText("Chat muted", "Чат отключён") :
+        inbox.pending ? BbSettings::MenuText("Sending...", "Отправка...") :
+        !inbox.status ? BbSettings::MenuText("Connecting...", "Подключение...") :
+        !available ? BbSettings::MenuText("Chat unavailable. Retrying...", "Чат недоступен. Повтор...") :
+        chat.feedback == 200 ? BbSettings::MenuText("Sent", "Отправлено") :
+        chat.feedback == 429 ? BbSettings::MenuText("Wait before retrying", "Повторите позже") :
+        chat.feedback == 403 ? BbSettings::MenuText("Check your friendship", "Проверьте список друзей") :
+        chat.feedback == 400 ? BbSettings::MenuText("Check your message", "Проверьте сообщение") :
+        chat.feedback ? BbSettings::MenuText("Send unconfirmed. Check before retrying.", "Отправка не подтверждена.") : "";
+    ImGui::PushStyleColor(ImGuiCol_Text, len > 160 || (chat.feedback && chat.feedback != 200) ? kMenuYellow : kMenuGrey);
+    ImGui::TextWrapped("%d/160    %s", len, status);
+    ImGui::PopStyleColor();
+    ImGui::PopID();
+    ImGui::EndPopup();
+}
+
 void FriendsTab() {
     static RfView view;
     static unsigned seen = ~0u;
@@ -1430,6 +1811,11 @@ void FriendsTab() {
         runtime_friends_view(&view);
         seen = view.serial;
     }
+    static RfDmView inbox{};
+    runtime_dm_view(&inbox);
+    const char* clicked = nullptr;
+    if (view.state != RF_READY && view.state != RF_UNREACHABLE)
+        PrivateConversation(view, inbox, nullptr);
     auto act = [](const char* action, const char* who) {
         last_action = action;
         runtime_friends_action(action, who);
@@ -1559,57 +1945,76 @@ void FriendsTab() {
                                       "Приглашение в вашу комнату всем друзьям в сети."));
         }
         auto friends_table = [&](bool want_online) {
-            if (!ImGui::BeginTable(want_online ? "##friends_on" : "##friends_off", 3,
+            if (!ImGui::BeginTable(want_online ? "##friends_on" : "##friends_off", 1,
                                    ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_PadOuterX)) {
                 return;
             }
             ImGui::TableSetupColumn("##name", ImGuiTableColumnFlags_WidthStretch, 1.0f);
-            ImGui::TableSetupColumn("##state", ImGuiTableColumnFlags_WidthStretch, 0.8f);
-            ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed);
             for (int i = 0; i < view.friend_count; ++i) {
                 const RfFriend& f = view.friends[i];
                 if (bool(f.online) != want_online) continue;
                 ImGui::PushID(f.name);
                 ImGui::TableNextRow();
                 ImGui::TableNextColumn();
+                // Keep the message icon beside the name. Wrap other actions before they hit the row edge.
+                const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+                const auto fit = [right](const char* label) {
+                    const auto& style = ImGui::GetStyle();
+                    const float width = ImGui::CalcTextSize(label, nullptr, true).x + 2.0f * style.FramePadding.x;
+                    if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + width <= right) ImGui::SameLine();
+                };
                 ImGui::AlignTextToFramePadding();
                 Avatar(f.name);
                 StatusDot(f.online);
                 ImGui::SameLine();
+                const float end = right - ImGui::GetWindowPos().x - ImGui::GetStyle().ItemSpacing.x -
+                                  1.35f * ImGui::GetFrameHeight();
+                ImGui::PushTextWrapPos(std::max(ImGui::GetCursorPosX() + 1.0f, end));
                 ImGui::TextUnformatted(f.name);
-                ImGui::TableNextColumn();
+                ImGui::PopTextWrapPos();
+                ImGui::SameLine();
+                if (MessageBubble(f.name, UnreadFrom(inbox, f.name))) clicked = f.name;
+                char state[96];
+                if (f.online && f.players > 1)
+                    std::snprintf(state, sizeof state, BbSettings::MenuText("In a room (%d/%d)", "В комнате (%d/%d)"), f.players, f.max);
+                else
+                    std::snprintf(state, sizeof state, "%s", f.online ? BbSettings::MenuText("Online", "В сети")
+                                                                    : BbSettings::MenuText("Offline", "Не в сети"));
+                fit(state);
                 ImGui::AlignTextToFramePadding();
-                if (!f.online) {
-                    ImGui::TextDisabled("%s", BbSettings::MenuText("Offline", "Не в сети"));
-                } else if (f.players > 1) {
-                    ImGui::TextColored(kFriendGreen, BbSettings::MenuText("In a room (%d/%d)", "В комнате (%d/%d)"), f.players, f.max);
-                } else {
-                    ImGui::TextColored(kFriendGreen, "%s", BbSettings::MenuText("Online", "В сети"));
-                }
-                ImGui::TableNextColumn();
+                ImGui::TextColored(f.online ? kFriendGreen : kMenuGrey, "%s", state);
                 if (f.online) {
                     char label[64];
                     std::snprintf(label, sizeof label, "\xE2\x9C\x89  %s###invite", BbSettings::MenuText("Invite", "Пригласить"));
+                    fit(label);
                     if (ImGui::Button(label)) act("invite", f.name);
-                    if (f.players > 1) {   // en una sala: entrar directo a la de ese amigo
-                        ImGui::SameLine();
+                    if (f.players > 1 && f.closed) {   // sala cerrada: solo con invitacion de ese amigo
+                        fit(BbSettings::MenuText("Closed group", "Закрытая группа"));
+                        ImGui::TextDisabled("%s", BbSettings::MenuText("Closed group", "Закрытая группа"));
+                        if (ImGui::IsItemHovered())
+                            ImGui::SetTooltip("%s", BbSettings::MenuText("Only players this friend invites can join.",
+                                                                         "Войти могут только приглашённые этим другом."));
+                    } else if (f.players > 1) {   // en una sala: entrar directo a la de ese amigo
                         std::snprintf(label, sizeof label, "\xE2\x96\xB6  %s###join", BbSettings::MenuText("Join", "Войти"));
+                        fit(label);
                         if (ImGui::Button(label)) {
                             runtime_friends_join(f.name);
                             SetOpen(false);
                         }
                     }
-                    ImGui::SameLine();
                     // Spectator build: the friend's live race (else their newest shared race), then each next race
                     // of theirs by itself until Stop spectating.
                     char followed[32] = "";
-                    if (runtime_spectate_following(followed, sizeof followed) && !std::strcmp(followed, f.name)) {
-                        if (ImGui::Button(BbSettings::MenuText("Stop spectating", "Не смотреть"))) runtime_spectate_stop();
-                    } else if (ImGui::Button(BbSettings::MenuText("Spectate (beta)", "Смотреть (бета)"))) {
-                        runtime_spectate_watch(f.name);
+                    const bool watching = runtime_spectate_following(followed, sizeof followed) && !std::strcmp(followed, f.name);
+                    const char* watch = watching ? BbSettings::MenuText("Stop spectating", "Не смотреть")
+                                                 : BbSettings::MenuText("Spectate (beta)", "Смотреть (бета)");
+                    fit(watch);
+                    if (ImGui::Button(watch)) {
+                        if (watching) runtime_spectate_stop();
+                        else runtime_spectate_watch(f.name);
                     }
-                    ImGui::SameLine();
                 }
+                fit(confirm_remove == f.name ? BbSettings::MenuText("Sure? Remove", "Точно удалить?") : "\xE2\x9C\x95");
                 if (confirm_remove == f.name) {
                     if (ImGui::Button(BbSettings::MenuText("Sure? Remove", "Точно удалить?"))) {
                         act("remove", f.name);
@@ -1631,6 +2036,12 @@ void FriendsTab() {
                 else friends_table(true);
             }
             if (view.friend_count > online) {
+                bool offline_unread = false;
+                for (int i = 0; i < view.friend_count; ++i)
+                    if (!view.friends[i].online && UnreadFrom(inbox, view.friends[i].name)) offline_unread = true;
+                static bool had_unread = false;
+                if (offline_unread && !had_unread) ImGui::SetNextItemOpen(true);
+                had_unread = offline_unread;
                 std::snprintf(head, sizeof head, BbSettings::MenuText("Offline (%d)###friends_offline", "Не в сети (%d)###friends_offline"),
                               view.friend_count - online);
                 if (ImGui::CollapsingHeader(head)) friends_table(false);
@@ -1767,6 +2178,7 @@ void FriendsTab() {
         ImGui::EndTabItem();
     }
     ImGui::EndTabBar();
+    PrivateConversation(view, inbox, clicked);
 }
 
 void Menu() {
@@ -2092,6 +2504,9 @@ void Menu() {
     g_show_report_tab = false;
     const bool friends_page = SideTab("\xE2\x98\xBA", BbSettings::MenuText("Friends", "Друзья"));       // carita
     const bool room_page = SideTab("\xE2\x9A\x91", BbSettings::MenuText("Room", "Комната"));            // bandera
+    // estrella; the background search is still in development: no page unless BB_RANKED_QUEUE=1
+    const bool ranked_page = runtime_ranked_queue_available() &&
+                             SideTab("\xE2\x98\x85", BbSettings::MenuText("Ranked", "Рейтинг"));
     const bool voice_page = SideTab("\xE2\x99\xAA", BbSettings::MenuText("Voice", "Голос"));             // nota
     const bool replays_page = SideTab("\xE2\x96\xB6", BbSettings::MenuText("Replays", "Повторы"));      // play
     const bool report_page = SideTab("\xE2\x9A\xA0", report_label);                                     // aviso
@@ -2169,12 +2584,14 @@ void Menu() {
     }
     {
         // Always readable, whatever the menu's language.
-        static const char* languages[] = {"English", "Русский", "Español", "Français", "Português", "Deutsch",
+        static const char* languages[] = {"Auto", "English", "Русский", "Español", "Français", "Português", "Deutsch",
                                           "Italiano"};
-        int language = int(s.menu_language.load());
+        int language = s.automatic_menu_language ? 0 : 1 + int(s.menu_language.load());
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
         if (ImGui::Combo("Language / Idioma", &language, languages, int(std::size(languages)))) {
-            s.menu_language = BbSettings::MenuLanguage(std::clamp(language, 0, int(std::size(languages)) - 1));
+            s.automatic_menu_language = language == 0;
+            s.menu_language = language == 0 ? BbSettings::AutomaticMenuLanguage()
+                                            : BbSettings::MenuLanguage(language - 1);
             BbSettings::Save();
         }
     }
@@ -2183,6 +2600,7 @@ void Menu() {
 
     if (friends_page) FriendsTab();
     if (room_page) RoomTab();
+    if (ranked_page) RankedTab();
     if (voice_page) VoiceTab();
     else if (BbVoice::Testing()) BbVoice::SetTest(false); // the test ends with the tab
     if (replays_page) ReplaysTab();
@@ -2509,6 +2927,28 @@ void Menu() {
             "С патчем 60 FPS игра идёт так быстро, как позволяет ПК. 60 — темп, для которого она "
             "сделана; на экране 144 Гц без G-Sync/FreeSync 72 делит частоту ровно (240 — то же "
             "на экране 240 Гц). Сразу."));
+        // Low latency (bbport_low_latency.h): only where the GPU's driver has it.
+        if (const int backend = s.low_latency_backend) {
+            const char* const modes[] = {BbSettings::MenuText("Off", "Выкл."), BbSettings::MenuText("On", "Вкл."),
+                                         BbSettings::MenuText("On + boost", "Вкл. + Boost")};
+            const int current = std::clamp(s.low_latency.load(), 0, 2);
+            const int count = backend == BbLatency::AntiLag ? 2 : 3;
+            if (ImGui::BeginCombo(BbSettings::MenuText("Low latency", "Низкая задержка"),
+                                  modes[std::min(current, count - 1)])) {
+                for (int i = 0; i < count; ++i) {
+                    if (ImGui::Selectable(modes[i], i == current)) {
+                        Store(s.low_latency, i, true);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            Hint(BbSettings::MenuText(
+                "The driver starts each frame just in time, so your controls reach the screen sooner when the GPU is the limit. Boost also keeps the GPU clocks high. NVIDIA Reflex or AMD Anti-Lag 2, as your GPU has it. Applies at once.",
+                "Драйвер начинает каждый кадр точно вовремя, и управление быстрее доходит до экрана, когда игру ограничивает видеокарта. Boost также держит высокие частоты видеокарты. NVIDIA Reflex или AMD Anti-Lag 2 — что есть у видеокарты. Сразу."));
+            if (const float ms = BbLatency::MeasuredMs(); ms > 0.0f) {
+                ImGui::TextDisabled("%s: %.1f ms", backend == BbLatency::AntiLag ? "AMD Anti-Lag 2" : "NVIDIA Reflex", ms);
+            }
+        }
         Checkbox(BbSettings::MenuText("Compile shaders in the background (experimental)",
                                       "Компилировать шейдеры в фоне (экспериментально)"),
                  s.async_pipelines);
@@ -2695,7 +3135,7 @@ void ReplayResults(const RrView& v) {
     ImGui::TextUnformatted(BbSettings::MenuText("RESULTS", "РЕЗУЛЬТАТЫ"));
     ImGui::SetWindowFontScale(1.25f);
     ImGui::Spacing();
-    const float time_x = 520.0f * s - 22.0f * s - ImGui::CalcTextSize("00:00:00").x;
+    const float time_x = 520.0f * s - 22.0f * s - ImGui::CalcTextSize(runtime_time_thousandths ? "00:00:000" : "00:00:00").x;
     for (int k = 0; k < n; ++k) {
         const auto& r = v.racer[order[k]];
         const bool watched = order[k] == v.watch;
@@ -2706,10 +3146,11 @@ void ReplayResults(const RrView& v) {
         ImGui::TextColored(colour, "%s", r.name[0] ? r.name : "-");
         ImGui::SameLine(time_x);
         if (r.finished > 0 && r.time > 0.0f) {
-            const int cs = static_cast<int>(r.time * 100.0f + 0.001f);   // cut, as the game shows it
-            ImGui::TextColored(colour, "%d:%02d:%02d", cs / 6000, cs / 100 % 60, cs % 100);
+            char time[24];
+            race_time_text(time, sizeof time, r.time);
+            ImGui::TextColored(colour, "%s", time);
         } else {
-            ImGui::TextColored(ImVec4(0.75f, 0.82f, 0.95f, 1.0f), "--:--:--");
+            ImGui::TextColored(ImVec4(0.75f, 0.82f, 0.95f, 1.0f), "%s", race_time_none());
         }
     }
     ImGui::SetWindowFontScale(1.0f);
@@ -2803,6 +3244,584 @@ bool AnnouncementActive() {
 // The CTR title font (<BB_ART_DIR>/ctr-title.ttf, CCZoinks) for the members list by team; null without the file.
 ImFont* banner_title_font = nullptr;
 
+// The background Ranked search (src/runtime_ranked_queue.c): a slim bar at the bottom centre, always while it waits
+// (menus, races, the port's menu open: the user, 27/11, "que aparezca siempre... abajo centro"), "Waiting for players
+// 4/6", pulsing dots, and a green one when the match is ready. Above the game's button legend.
+void RankedQueueBanner() {
+    // The texts in the GAME's language (lang/*.json via runtime_text), not the port menu's (the user, 27/11: the game
+    // in English, the banner in Spanish).
+    char title[96], detail[128];
+    const int state = runtime_ranked_queue_banner_text(title, sizeof title, detail, sizeof detail);
+    if (!state) return;
+    const float s = base_scale;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title_font = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* text_font = ImGui::GetFont();
+    const bool ready = state == 2;
+    if (!ready) {
+        const int dots = int(ImGui::GetTime() * 2.0) % 4;
+        const size_t used = std::strlen(detail);
+        std::snprintf(detail + used, sizeof detail - used, "%.*s", dots, "...");
+    }
+    const float title_size = 24.0f * s, text_size = 18.0f * s, pad = 12.0f * s;
+    const ImVec2 t = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, title);
+    const ImVec2 d = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, detail);
+    const float width = std::max(t.x, d.x) + pad * 3.0f, height = t.y + d.y + pad * 1.3f;
+    const float cx = viewport->WorkPos.x + viewport->WorkSize.x * 0.5f;
+    // In a race, near the bottom edge, out of the way (the user, 27/11: "bajaría un poco más para no molestar"); in
+    // the menus above the main menu's news ticker (84-90% of the height) and the button legend under it.
+    const float bottom = runtime_replay_race_active() ? 0.975f : 0.82f;
+    const float top = viewport->WorkPos.y + viewport->WorkSize.y * bottom - height;
+    const ImVec2 a(cx - width * 0.5f, top), b(cx + width * 0.5f, top + height);
+    const float pulse = ready ? 0.75f + 0.25f * std::sin(float(ImGui::GetTime()) * 6.0f) : 1.0f;
+    const ImU32 panel = ready ? IM_COL32(20, 140, 60, int(235 * pulse)) : IM_COL32(18, 70, 150, 215);
+    dl->AddRectFilled(ImVec2(a.x + 3 * s, a.y + 4 * s), ImVec2(b.x + 3 * s, b.y + 4 * s), IM_COL32(0, 0, 0, 90), 10.0f * s);
+    dl->AddRectFilled(a, b, panel, 10.0f * s);
+    dl->AddRect(a, b, ready ? IM_COL32(150, 255, 170, 230) : IM_COL32(110, 180, 255, 200), 10.0f * s, 0, 2.0f * s);
+    dl->AddText(title_font, title_size, ImVec2(cx - t.x * 0.5f + 1.5f * s, a.y + pad * 0.5f + 1.5f * s), IM_COL32(0, 0, 0, 200), title);
+    dl->AddText(title_font, title_size, ImVec2(cx - t.x * 0.5f, a.y + pad * 0.5f), IM_COL32(255, 160, 30, 255), title);
+    dl->AddText(text_font, text_size, ImVec2(cx - d.x * 0.5f, a.y + pad * 0.5f + t.y + 2.0f * s), IM_COL32(255, 255, 255, 240), detail);
+}
+
+/// Elimination mode: "<name> ELIMINADO" / "<name> GANÓ" in the middle near the top, as the game's own result banners
+/// look: a blue panel, an orange title with a dark edge, a white line under it, an icon on the left.
+void EliminationBanner() {
+    char title[96], detail[128];
+    float age = 0.0f;
+    int won = 0;
+    if (!runtime_elimination_banner(title, sizeof title, detail, sizeof detail, &age, &won)) return;
+    const float total = won ? 8.0f : 4.5f;
+    const float in = std::min(age / 0.25f, 1.0f), out = std::clamp((total - age) / 0.5f, 0.0f, 1.0f);
+    const float alpha = std::min(in, out);
+    const float s = base_scale;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title_font = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* text_font = ImGui::GetFont();
+    const float title_size = 46.0f * s, text_size = 24.0f * s, icon = 64.0f * s, pad = 22.0f * s;
+    const ImVec2 t = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, title);
+    const ImVec2 d = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, detail);
+    const float body = std::max(t.x, d.x);
+    const float width = pad + icon + pad + body + pad * 1.5f, height = std::max(icon, t.y + d.y + 6.0f * s) + pad * 1.4f;
+    const float cx = viewport->WorkPos.x + viewport->WorkSize.x * 0.5f;
+    const float top = viewport->WorkPos.y + viewport->WorkSize.y * 0.07f - (1.0f - in) * 30.0f * s;
+    const ImVec2 a(cx - width * 0.5f, top), b(cx + width * 0.5f, top + height);
+    const auto col = [&](int r, int g, int bl, float o) { return IM_COL32(r, g, bl, int(255 * o * alpha)); };
+    // panel: a slanted blue box with a darker band below and a light top edge
+    const float slant = 18.0f * s;
+    const ImVec2 shadow[4] = {{a.x + slant + 6 * s, a.y + 8 * s}, {b.x + 6 * s, a.y + 8 * s}, {b.x - slant + 6 * s, b.y + 8 * s},
+                              {a.x + 6 * s, b.y + 8 * s}};
+    dl->AddConvexPolyFilled(shadow, 4, col(4, 22, 60, 0.45f));
+    const ImVec2 panel[4] = {{a.x + slant, a.y}, {b.x, a.y}, {b.x - slant, b.y}, {a.x, b.y}};
+    dl->AddConvexPolyFilled(panel, 4, col(22, 104, 196, 0.97f));
+    const ImVec2 lower[4] = {{a.x + slant * 0.35f, a.y + height * 0.65f}, {b.x - slant * 0.65f, a.y + height * 0.65f},
+                             {b.x - slant, b.y}, {a.x, b.y}};
+    dl->AddConvexPolyFilled(lower, 4, col(14, 78, 160, 0.97f));
+    dl->AddLine(ImVec2(a.x + slant, a.y + 1.5f * s), ImVec2(b.x, a.y + 1.5f * s), col(120, 200, 255, 0.9f), 3.0f * s);
+    dl->AddPolyline(panel, 4, col(90, 170, 245, 0.8f), ImDrawFlags_Closed, 2.0f * s);
+    // icon: a white racer out (a cross) or the winner's star
+    const ImVec2 c(a.x + pad + icon * 0.5f + slant * 0.4f, (a.y + b.y) * 0.5f);
+    dl->AddCircleFilled(c, icon * 0.5f, col(10, 60, 130, 0.9f));
+    if (won) {
+        ImVec2 star[10];
+        for (int i = 0; i < 10; ++i) {
+            const float r = (i % 2 ? 0.20f : 0.42f) * icon, ang = -1.5708f + i * 0.6283f;
+            star[i] = ImVec2(c.x + std::cos(ang) * r, c.y + std::sin(ang) * r);
+        }
+        for (int i = 0; i < 10; i += 2)   // five triangles from the centre: a filled star
+            dl->AddTriangleFilled(c, star[i], star[(i + 1) % 10], col(255, 205, 60, 1.0f)),
+            dl->AddTriangleFilled(c, star[(i + 9) % 10], star[i], col(255, 205, 60, 1.0f));
+    } else {
+        const float r = icon * 0.24f, w = 7.0f * s;
+        dl->AddLine(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col(255, 255, 255, 1.0f), w);
+        dl->AddLine(ImVec2(c.x + r, c.y - r), ImVec2(c.x - r, c.y + r), col(255, 255, 255, 1.0f), w);
+    }
+    // the texts: the title in orange with a dark edge, the line under it in white
+    const float tx = a.x + pad + icon + pad + slant * 0.4f + (body - t.x) * 0.5f;
+    const float ty = a.y + (height - (t.y + d.y + 6.0f * s)) * 0.5f;
+    for (int ox = -2; ox <= 2; ox += 2)
+        for (int oy = -2; oy <= 3; oy += 2)
+            dl->AddText(title_font, title_size, ImVec2(tx + ox * s, ty + oy * s), col(40, 14, 0, 0.9f), title);
+    dl->AddText(title_font, title_size, ImVec2(tx, ty), col(255, 150, 28, 1.0f), title);
+    const float dx = a.x + pad + icon + pad + slant * 0.4f + (body - d.x) * 0.5f;
+    dl->AddText(text_font, text_size, ImVec2(dx + 1.5f * s, ty + t.y + 6.0f * s + 1.5f * s), col(4, 22, 60, 0.8f), detail);
+    dl->AddText(text_font, text_size, ImVec2(dx, ty + t.y + 6.0f * s), col(255, 255, 255, 1.0f), detail);
+}
+
+/// Elimination mode's spectator: who you are watching (name, place, lap) and the buttons, at the bottom of the screen,
+/// in the notices' style: the d-pad left / right changes racer, L3 the wide view.
+void SpectatorLegend() {
+    char name[48];
+    int place = 0, lap = 0, wide_on = 0;
+    if (runtime_free_camera_on()) return;   // L3 is the free camera's then, and the picture stays clean
+    if (!runtime_elimination_spectator(name, sizeof name, &place, &lap, &wide_on)) return;
+    const char* lang = std::getenv("BB_LANGUAGE");
+    const int id = lang ? std::atoi(lang) : 1;
+    // 0 English, 1 Spanish (3, 20), 2 French (2, 22), 3 German (4), 4 Italian (5), 5 Portuguese (7, 17)
+    const int ln = id == 3 || id == 20 ? 1 : id == 2 || id == 22 ? 2 : id == 4 ? 3 : id == 5 ? 4 : id == 7 || id == 17 ? 5 : 0;
+    static const char* const tops[] = {"WATCHING %s   |   PLACE %d   |   LAP %d", "VIENDO A %s   |   LUGAR %d   |   VUELTA %d",
+                                       "VOUS REGARDEZ %s   |   PLACE %d   |   TOUR %d", "DU SIEHST %s   |   PLATZ %d   |   RUNDE %d",
+                                       "GUARDI %s   |   POSIZIONE %d   |   GIRO %d", "ASSISTINDO %s   |   LUGAR %d   |   VOLTA %d"};
+    static const char* const changes[] = {"Change racer", "Cambiar corredor", "Changer de pilote", "Fahrer wechseln",
+                                          "Cambia pilota", "Trocar piloto"};
+    static const char* const wides[] = {"Wide view", "Vista panor\xc3\xa1mica", "Vue panoramique", "Panoramaansicht",
+                                        "Vista panoramica", "Vista panor\xc3\xa2mica"};
+    static const char* const normals[] = {"Normal view", "Vista normal", "Vue normale", "Normale Ansicht", "Vista normale",
+                                          "Vista normal"};
+    static const char* const frees[] = {"Free camera", "C\xc3\xa1mara libre", "Cam\xc3\xa9ra libre", "Freie Kamera", "Telecamera libera",
+                                        "C\xc3\xa2mera livre"};
+    char top[160], change[48], view[64];
+    std::snprintf(top, sizeof top, tops[ln], name, place, lap);
+    std::snprintf(change, sizeof change, "%s", changes[ln]);
+    std::snprintf(view, sizeof view, "%s", wide_on ? normals[ln] : wides[ln]);
+    const float s = base_scale;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title_font = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* text_font = ImGui::GetFont();
+    const float text_size = 22.0f * s, pad = 16.0f * s, key = 34.0f * s, gap = 28.0f * s;
+    // a long name: the top line gets smaller so the box stays within 62% of the screen's width
+    float title_size = 30.0f * s;
+    ImVec2 t = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, top);
+    const float room = viewport->WorkSize.x * 0.62f - pad * 3.0f;
+    if (t.x > room && t.x > 0.0f) {
+        title_size = std::max(title_size * room / t.x, 16.0f * s);
+        t = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, top);
+    }
+    const ImVec2 c1 = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, change);
+    const ImVec2 c2 = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, view);
+    const ImVec2 c3 = text_font->CalcTextSizeA(text_size, FLT_MAX, 0.0f, frees[ln]);
+    const float keys_w = key * 2 + 6.0f * s + 10.0f * s + c1.x + gap + key * 1.3f + 10.0f * s + c2.x +
+                         gap + key * 1.3f + 10.0f * s + c3.x;
+    const float width = std::max(t.x, keys_w) + pad * 3.0f, height = t.y + key + pad * 2.4f;
+    const float cx = viewport->WorkPos.x + viewport->WorkSize.x * 0.5f;
+    const float bottom = viewport->WorkPos.y + viewport->WorkSize.y * 0.965f;
+    const ImVec2 a(cx - width * 0.5f, bottom - height), b(cx + width * 0.5f, bottom);
+    const auto col = [&](int r, int g, int bl, float o) { return IM_COL32(r, g, bl, int(255 * o)); };
+    const float slant = 14.0f * s;
+    const ImVec2 panel[4] = {{a.x + slant, a.y}, {b.x, a.y}, {b.x - slant, b.y}, {a.x, b.y}};
+    dl->AddConvexPolyFilled(panel, 4, col(22, 104, 196, 0.88f));
+    dl->AddPolyline(panel, 4, col(90, 170, 245, 0.8f), ImDrawFlags_Closed, 2.0f * s);
+    // the line on top: who, place, lap (orange title font with a dark edge)
+    const float tx = cx - t.x * 0.5f, ty = a.y + pad * 0.7f;
+    for (int ox = -2; ox <= 2; ox += 2)
+        for (int oy = -2; oy <= 2; oy += 2) dl->AddText(title_font, title_size, ImVec2(tx + ox * s * 0.6f, ty + oy * s * 0.6f), col(40, 14, 0, 0.9f), top);
+    dl->AddText(title_font, title_size, ImVec2(tx, ty), col(255, 150, 28, 1.0f), top);
+    // the buttons: two d-pad arrows, then the L3 stick
+    float x = cx - keys_w * 0.5f;
+    const float ky = ty + t.y + pad * 0.5f, mid = ky + key * 0.5f;
+    for (int dir = -1; dir <= 1; dir += 2) {
+        const ImVec2 k0(x, ky), k1(x + key, ky + key);
+        dl->AddRectFilled(k0, k1, col(10, 60, 130, 0.95f), 6.0f * s);
+        dl->AddRect(k0, k1, col(255, 255, 255, 0.9f), 6.0f * s, 0, 2.0f * s);
+        const float h = key * 0.22f, ccx = x + key * 0.5f;
+        dl->AddTriangleFilled(ImVec2(ccx + dir * h, mid), ImVec2(ccx - dir * h, mid - h), ImVec2(ccx - dir * h, mid + h), col(255, 255, 255, 1.0f));
+        x += key + 6.0f * s;
+    }
+    x += 4.0f * s;
+    dl->AddText(text_font, text_size, ImVec2(x, mid - c1.y * 0.5f), col(255, 255, 255, 1.0f), change);
+    x += c1.x + gap;
+    const float r = key * 0.62f;
+    const auto stick = [&](const char* name, const char* text, float width) {
+        dl->AddCircleFilled(ImVec2(x + r, mid), r, col(10, 60, 130, 0.95f));
+        dl->AddCircle(ImVec2(x + r, mid), r, col(255, 255, 255, 0.9f), 0, 2.0f * s);
+        const ImVec2 n = text_font->CalcTextSizeA(text_size * 0.9f, FLT_MAX, 0.0f, name);
+        dl->AddText(text_font, text_size * 0.9f, ImVec2(x + r - n.x * 0.5f, mid - n.y * 0.5f), col(255, 255, 255, 1.0f), name);
+        x += r * 2 + 10.0f * s;
+        dl->AddText(text_font, text_size, ImVec2(x, mid - c2.y * 0.5f), col(255, 255, 255, 1.0f), text);
+        x += width + gap;
+    };
+    stick("L3", view, c2.x);
+    stick("R3", frees[ln], c3.x);
+}
+
+/// Tacho: the free camera (src/runtime_free_camera.c): how to turn it on, then its buttons, for a few seconds at the top.
+void FreeCameraLegend() {
+    float take_seconds = 0.0f;
+    if (runtime_free_camera_recording(&take_seconds)) {   // a flyby take: a red REC with its seconds, top left
+        char rec[48];
+        std::snprintf(rec, sizeof rec, "\xe2\x97\x8f REC %.1f s", take_seconds);
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        const float sz = 30.0f * base_scale;
+        ImFont* f = ImGui::GetFont();
+        const ImVec2 at(vp->WorkPos.x + vp->WorkSize.x * 0.02f, vp->WorkPos.y + vp->WorkSize.y * 0.03f);
+        const ImVec2 r = f->CalcTextSizeA(sz, FLT_MAX, 0.0f, rec);
+        ImDrawList* d = ImGui::GetForegroundDrawList();
+        d->AddRectFilled(ImVec2(at.x - 8.0f * base_scale, at.y - 4.0f * base_scale),
+                         ImVec2(at.x + r.x + 8.0f * base_scale, at.y + r.y + 4.0f * base_scale), IM_COL32(0, 0, 0, 160), 6.0f * base_scale);
+        d->AddText(f, sz, at, IM_COL32(255, 60, 50, 255), rec);
+    }
+    int follow = 0;
+    if (!runtime_free_camera_legend(&follow) || runtime_elimination_banner(nullptr, 0, nullptr, 0, nullptr, nullptr)) return;   // its notice is there
+    const char* lang = std::getenv("BB_LANGUAGE");
+    const int id = lang ? std::atoi(lang) : 1;
+    const int ln = id == 3 || id == 20 ? 1 : id == 2 || id == 22 ? 2 : id == 4 ? 3 : id == 5 ? 4 : id == 7 || id == 17 ? 5 : 0;
+    static const char* const titles[] = {"FREE CAMERA", "C\xc3\x81MARA LIBRE", "CAM\xc3\x89RA LIBRE", "FREIE KAMERA", "TELECAMERA LIBERA",
+                                         "C\xc3\x82MERA LIVRE"};
+    static const char* const keys[] = {
+        "Left stick: move    Right stick: look    R2 / L2: up / down\nX: fast    Circle: slow    L3: %s    R3: exit\nTouchpad / Back / Tab: record a flyby take",
+        "Stick izquierdo: mover    Stick derecho: mirar    R2 / L2: subir / bajar\nX: r\xc3\xa1pido    C\xc3\xadrculo: lento    L3: %s    R3: salir\nTouchpad / Back / Tab: grabar toma de flyby",
+        "Stick gauche : bouger    Stick droit : regarder    R2 / L2 : monter / descendre\nX : vite    Rond : lent    L3 : %s    R3 : quitter\nPav\xc3\xa9 tactile / Back / Tab : enregistrer une prise de flyby",
+        "Linker Stick: bewegen    Rechter Stick: umsehen    R2 / L2: hoch / runter\nX: schnell    Kreis: langsam    L3: %s    R3: beenden\nTouchpad / Back / Tab: Flyby-Aufnahme",
+        "Levetta sinistra: muovi    Levetta destra: guarda    R2 / L2: su / gi\xc3\xb9\nX: veloce    Cerchio: lento    L3: %s    R3: esci\nTouchpad / Back / Tab: registra una ripresa flyby",
+        "Anal\xc3\xb3gico esquerdo: mover    Direito: olhar    R2 / L2: subir / descer\nX: r\xc3\xa1pido    C\xc3\xadrculo: lento    L3: %s    R3: sair\nTouchpad / Back / Tab: gravar tomada de flyby"};
+    static const char* const go[] = {"go along with the racer", "seguir al corredor", "suivre le pilote", "Fahrer folgen", "segui il pilota", "seguir o piloto"};
+    static const char* const stay[] = {"stay in place", "quedarse fija", "rester sur place", "stehen bleiben", "resta ferma", "ficar parada"};
+    char text[320];
+    std::snprintf(text, sizeof text, keys[ln], follow ? stay[ln] : go[ln]);
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title_font = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* font = ImGui::GetFont();
+    const float s = base_scale, pad = 12.0f * s, title_size = 26.0f * s;
+    float size = 19.0f * s;
+    ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const float room = viewport->WorkSize.x * 0.94f;
+    if (t.x > room) size *= room / t.x, t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const ImVec2 h = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, titles[ln]);
+    const float cx = viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, y = viewport->WorkPos.y + viewport->WorkSize.y * 0.03f;
+    const float w = std::max(t.x, h.x) * 0.5f + pad;
+    dl->AddRectFilled(ImVec2(cx - w, y), ImVec2(cx + w, y + t.y + h.y + pad * 1.4f), IM_COL32(10, 30, 66, 205), 8.0f * s);
+    dl->AddText(title_font, title_size, ImVec2(cx - h.x * 0.5f, y + pad * 0.5f), IM_COL32(255, 150, 28, 255), titles[ln]);
+    float line_y = y + h.y + pad * 0.7f;
+    for (const char* line = text; line;) {   // each line centred
+        const char* end = std::strchr(line, '\n');
+        const ImVec2 l = font->CalcTextSizeA(size, FLT_MAX, 0.0f, line, end);
+        dl->AddText(font, size, ImVec2(cx - l.x * 0.5f, line_y), IM_COL32_WHITE, line, end);
+        line_y += l.y;
+        line = end ? end + 1 : nullptr;
+    }
+}
+
+/// The Ranked screen's rules notice (contributor's design, 26/11): a purple panel as the Competitive Hub's, next to
+/// the room's members, above the character, with up to 6 rules in cards (not allowed, penalty, allowed). The texts
+/// come from RyuNET in the game's language (admin panel > Avisos > Reglas de Ranked); until the server answers, or
+/// without it, the Polswid notice built in here, in the game's language.
+void RankedRulesNotice() {
+    if (!runtime_online_mode_select_screen()) return;
+    static char server_title[128], server_subtitle[128], server_texts[6][1280];
+    static int server_kinds[6];
+    const int server = runtime_ranked_rules(server_title, sizeof server_title, server_subtitle, sizeof server_subtitle,
+                                            server_kinds, server_texts, 6);
+    if (server == 0) return;   // switched off in the panel
+    const char* lang = std::getenv("BB_LANGUAGE");
+    const int id = lang ? std::atoi(lang) : 1;
+    // 0 English, 1 Spanish (3, 20), 2 French (2, 22), 3 German (4), 4 Italian (5), 5 Portuguese (7, 17)
+    const int ln = id == 3 || id == 20 ? 1 : id == 2 || id == 22 ? 2 : id == 4 ? 3 : id == 5 ? 4 : id == 7 || id == 17 ? 5 : 0;
+    static const char* const titles[6] = {"NOTICE", "AVISO", "ATTENTION", "HINWEIS", "AVVISO", "AVISO"};
+    static const char* const subtitles[6] = {"RANKED RACES", "PARTIDAS CLASIFICATORIAS", "PARTIES CLASSÉES", "RANGLISTE",
+                                             "PARTITE CLASSIFICATE", "PARTIDAS RANQUEADAS"};
+    static const char* const texts[6][3] = {
+        {"The \"Polswid\" technique is not allowed on the track's walls (Electron Avenue, Roo's Tubes, etc.), nor Polswid "
+         "with items downhill (Megamix Mania, Prehistoric Playground, etc.).",
+         "Anyone who uses it will be reported and suspended from ranked races. Repeat offenses can lead to a permanent ban.",
+         "Exception: only the Super Engine Polswid and Polswid on grass are allowed."},
+        {"Está prohibido realizar la técnica \"Polswid\" en los muros de la pista (Avenida Electrón, Tubos de Roo, etc.), "
+         "así como el Polswid con ítems cuesta abajo (Megamix Manía, Parque Prehistórico, etc.).",
+         "Quien la utilice será reportado y suspendido de las partidas clasificatorias. En caso de reincidencia, la sanción "
+         "puede escalar hasta el baneo permanente.",
+         "Excepción: únicamente se permite el Polswid de super motor y en las zonas de césped."},
+        {"La technique \"Polswid\" est interdite sur les murs de la piste (Électrons, Tubes Roo, etc.), ainsi que le Polswid "
+         "avec des objets en descente (Megamix Mania, Parc préhistorique, etc.).",
+         "Quiconque l'utilise sera signalé et suspendu des parties classées. En cas de récidive, la sanction peut aller "
+         "jusqu'au bannissement définitif.",
+         "Exception : seuls le Polswid du Super Moteur et celui sur les zones d'herbe sont autorisés."},
+        {"Die \"Polswid\"-Technik an den Streckenwänden ist verboten (Electron Avenue, Roo's Tubes usw.), ebenso Polswid "
+         "mit Items bergab (Megamix Mania, Prehistoric Playground usw.).",
+         "Wer sie nutzt, wird gemeldet und von Ranglistenspielen gesperrt. Im Wiederholungsfall kann die Strafe bis zur "
+         "dauerhaften Sperre reichen.",
+         "Ausnahme: Erlaubt sind nur das Polswid mit dem Supermotor und auf Grasflächen."},
+        {"È vietato usare la tecnica \"Polswid\" sui muri della pista (Electron Avenue, Roo's Tubes, ecc.), così come il "
+         "Polswid con gli oggetti in discesa (Megamix Mania, Prehistoric Playground, ecc.).",
+         "Chi la utilizza verrà segnalato e sospeso dalle partite classificate. In caso di recidiva, la sanzione può arrivare "
+         "al ban permanente.",
+         "Eccezione: è consentito solo il Polswid del Super Motore e nelle zone d'erba."},
+        {"É proibido usar a técnica \"Polswid\" nas paredes da pista (Avenida Elétron, Dutos do Roo, etc.), assim como o "
+         "Polswid com itens em descidas (Megamix Mania, Parque Pré-Histórico, etc.).",
+         "Quem a utilizar será denunciado e suspenso das partidas ranqueadas. Em caso de reincidência, a punição pode chegar "
+         "ao banimento permanente.",
+         "Exceção: só é permitido o Polswid do Super Motor e nas áreas de grama."}};
+    static const int builtin_kinds[3] = {0, 1, 2};
+    const bool from_server = server > 0;
+    const int count = from_server ? server : 3;
+    const char* paras[6];
+    const int* kinds = from_server ? server_kinds : builtin_kinds;
+    for (int i = 0; i < count; ++i) paras[i] = from_server ? server_texts[i] : texts[ln][i];
+    const char* title = from_server && server_title[0] ? server_title : from_server ? "" : titles[ln];
+    const char* subtitle = from_server ? server_subtitle : subtitles[ln];
+    const float s = base_scale;
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title_font = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* text_font = ImGui::GetFont();
+    // above the character's head, not over it; a little smaller with more rules
+    const float title_size = 42.0f * s, sub_size = 19.0f * s, text_size = (count > 3 ? 14.0f : 15.5f) * s;
+    const float pad = 12.0f * s, icon = 28.0f * s, card_pad = 7.0f * s, card_gap = 5.0f * s, head = 48.0f * s;
+    const float x0 = viewport->WorkPos.x + viewport->WorkSize.x * 0.232f, y0 = viewport->WorkPos.y + viewport->WorkSize.y * 0.022f;
+    const float width = viewport->WorkSize.x * 0.40f;
+    const float text_x = pad + card_pad + icon + 12.0f * s, wrap = width - text_x - pad - card_pad;
+    float card_h[6], height = head + pad - 2.0f * s;
+    for (int i = 0; i < count; ++i) {
+        card_h[i] = std::max(text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, paras[i]).y, icon) + card_pad * 2.0f;
+        height += card_h[i] + card_gap;
+    }
+    const ImVec2 a(x0, y0), b(x0 + width, y0 + height);
+    const float r = 18.0f * s;
+    // a soft violet glow and a shadow
+    for (int k = 6; k >= 1; --k)
+        dl->AddRect(ImVec2(a.x - k * 1.6f * s, a.y - k * 1.6f * s), ImVec2(b.x + k * 1.6f * s, b.y + k * 1.6f * s),
+                    IM_COL32(150, 110, 255, 14 + (6 - k) * 6), r + k * 1.6f * s, 0, 2.0f * s);
+    dl->AddRectFilled(ImVec2(a.x + 8 * s, a.y + 12 * s), ImVec2(b.x + 8 * s, b.y + 12 * s), IM_COL32(8, 2, 30, 120), r);
+    // the body: a vertical gradient (light violet to deep purple) with rounded corners
+    const ImU32 top = IM_COL32(92, 64, 200, 245), bottom = IM_COL32(44, 26, 118, 245);
+    dl->AddRectFilled(a, ImVec2(b.x, a.y + r * 2.0f), top, r, ImDrawFlags_RoundCornersTop);
+    dl->AddRectFilled(ImVec2(a.x, b.y - r * 2.0f), b, bottom, r, ImDrawFlags_RoundCornersBottom);
+    const float t0 = r / height, t1 = 1.0f - r / height;
+    auto mix = [&](float t) {
+        return IM_COL32(int(92 + (44 - 92) * t), int(64 + (26 - 64) * t), int(200 + (118 - 200) * t), 245);
+    };
+    dl->AddRectFilledMultiColor(ImVec2(a.x, a.y + r), ImVec2(b.x, b.y - r), mix(t0), mix(t0), mix(t1), mix(t1));
+    // diagonal stripes in the header, as the Competitive Hub's pattern
+    dl->PushClipRect(ImVec2(a.x + 3 * s, a.y + 3 * s), ImVec2(b.x - 3 * s, a.y + head), true);
+    for (float k = -head; k < width; k += 26.0f * s)
+        dl->AddQuadFilled(ImVec2(a.x + k, a.y + head), ImVec2(a.x + k + 10 * s, a.y + head),
+                          ImVec2(a.x + k + 10 * s + head, a.y), ImVec2(a.x + k + head, a.y), IM_COL32(255, 255, 255, 14));
+    dl->PopClipRect();
+    dl->AddRect(a, b, IM_COL32(190, 170, 255, 255), r, 0, 3.0f * s);
+    dl->AddLine(ImVec2(a.x + 16 * s, a.y + head - 2 * s), ImVec2(b.x - 16 * s, a.y + head - 2 * s), IM_COL32(255, 170, 60, 200), 2.0f * s);
+    // the warning badge
+    const float br = 19.0f * s;
+    const ImVec2 c(a.x + pad + 20.0f * s, a.y + head * 0.5f);
+    dl->AddCircleFilled(c, br + 3 * s, IM_COL32(60, 20, 0, 255), 40);
+    dl->AddCircleFilled(c, br, IM_COL32(255, 190, 40, 255), 40);
+    dl->AddCircleFilled(ImVec2(c.x, c.y - br * 0.35f), br * 0.62f, IM_COL32(255, 225, 120, 120), 32);
+    dl->AddRectFilled(ImVec2(c.x - 2.8f * s, c.y - 11.5f * s), ImVec2(c.x + 2.8f * s, c.y + 3 * s), IM_COL32(70, 25, 0, 255), 3 * s);
+    dl->AddCircleFilled(ImVec2(c.x, c.y + 9.5f * s), 3.1f * s, IM_COL32(70, 25, 0, 255));
+    // the title: orange with a thick dark edge; the subtitle on the right
+    const ImVec2 t = title_font->CalcTextSizeA(title_size, FLT_MAX, 0.0f, title);
+    const float tx = c.x + br + 14.0f * s, ty = c.y - t.y * 0.5f;
+    for (int k = 0; k < 12; ++k) {
+        const float ang = k * 0.5235988f;
+        dl->AddText(title_font, title_size, ImVec2(tx + std::cos(ang) * 4 * s, ty + std::sin(ang) * 4 * s + 2 * s),
+                    IM_COL32(45, 12, 0, 255), title);
+    }
+    dl->AddText(title_font, title_size, ImVec2(tx, ty - 2 * s), IM_COL32(255, 205, 70, 255), title);
+    dl->AddText(title_font, title_size, ImVec2(tx, ty), IM_COL32(255, 160, 30, 255), title);
+    const ImVec2 st = title_font->CalcTextSizeA(sub_size, FLT_MAX, 0.0f, subtitle);
+    dl->AddText(title_font, sub_size, ImVec2(b.x - pad - st.x, c.y - st.y * 0.5f), IM_COL32(215, 200, 255, 230), subtitle);
+    // the rules, each in its card with its icon: not allowed, the penalty, allowed
+    float y = a.y + head + card_gap;
+    for (int i = 0; i < count; ++i) {
+        const float h = card_h[i];
+        dl->AddRectFilled(ImVec2(a.x + pad, y), ImVec2(b.x - pad, y + h), IM_COL32(28, 14, 80, 200), 12 * s);
+        dl->AddRect(ImVec2(a.x + pad, y), ImVec2(b.x - pad, y + h), IM_COL32(120, 95, 210, 160), 12 * s, 0, 2 * s);
+        const float ir = icon * 0.5f;
+        const ImVec2 ic(a.x + pad + card_pad + ir, y + h * 0.5f);
+        if (kinds[i] == 0) {   // a "no" sign
+            dl->AddCircleFilled(ic, ir, IM_COL32(255, 255, 255, 255), 36);
+            dl->AddCircleFilled(ic, ir - 2 * s, IM_COL32(225, 30, 40, 255), 36);
+            dl->AddCircleFilled(ic, ir - 6 * s, IM_COL32(255, 255, 255, 255), 36);
+            dl->AddLine(ImVec2(ic.x - ir * 0.55f, ic.y + ir * 0.55f), ImVec2(ic.x + ir * 0.55f, ic.y - ir * 0.55f),
+                        IM_COL32(225, 30, 40, 255), 4.5f * s);
+        } else if (kinds[i] == 1) {   // the penalty: an orange "!"
+            dl->AddCircleFilled(ic, ir, IM_COL32(255, 140, 20, 255), 36);
+            dl->AddCircleFilled(ImVec2(ic.x, ic.y - ir * 0.35f), ir * 0.6f, IM_COL32(255, 190, 90, 110), 28);
+            dl->AddRectFilled(ImVec2(ic.x - 2.2f * s, ic.y - 8.5f * s), ImVec2(ic.x + 2.2f * s, ic.y + 2.5f * s), IM_COL32(255, 255, 255, 255), 2 * s);
+            dl->AddCircleFilled(ImVec2(ic.x, ic.y + 7.5f * s), 2.6f * s, IM_COL32(255, 255, 255, 255));
+        } else {   // allowed: a green check
+            dl->AddCircleFilled(ic, ir, IM_COL32(40, 190, 80, 255), 36);
+            dl->AddCircleFilled(ImVec2(ic.x, ic.y - ir * 0.35f), ir * 0.6f, IM_COL32(120, 235, 150, 110), 28);
+            const ImVec2 check[3] = {ImVec2(ic.x - 6.5f * s, ic.y), ImVec2(ic.x - 1.5f * s, ic.y + 6 * s), ImVec2(ic.x + 7.5f * s, ic.y - 6 * s)};
+            dl->AddPolyline(check, 3, IM_COL32(255, 255, 255, 255), 0, 4.0f * s);
+        }
+        const float th = text_font->CalcTextSizeA(text_size, FLT_MAX, wrap, paras[i]).y;
+        const ImVec2 at(a.x + text_x, y + (h - th) * 0.5f);
+        dl->AddText(text_font, text_size, ImVec2(at.x + 1.5f * s, at.y + 1.5f * s), IM_COL32(8, 2, 30, 200), paras[i], nullptr, wrap);
+        dl->AddText(text_font, text_size, at, IM_COL32(255, 255, 255, 255), paras[i], nullptr, wrap);
+        // an allowed rule's lead word ("Exception:") in green, over the white one, when it starts with one
+        if (kinds[i] == 2) {
+            const char* colon = std::strchr(paras[i], ':');
+            size_t lead = colon ? size_t(colon - paras[i]) : 0;
+            if (lead && paras[i][lead - 1] == ' ') --lead;   // "Exception :" (French)
+            if (colon && lead && lead < 24 && !std::memchr(paras[i], ' ', lead))
+                dl->AddText(text_font, text_size, at, IM_COL32(120, 240, 140, 255), paras[i], colon + 1);
+        }
+        y += h + card_gap;
+    }
+}
+
+/// Tacho: where the game's 1920x1080 UI canvas is on the screen. The picture is fitted in the window with black bars
+/// (BB_PICTURE=WxH, scripts/aspect_ratio.py and widescreen.py; without it 16:9): 21:9 and 32:9 keep the UI at 16:9 in
+/// its middle, 16:10 stretches it over the whole picture. s: the size of texts.
+struct UiCanvas { ImVec2 origin; float sx, sy, s; };
+float PictureAspect() {
+    static const float aspect = [] {
+        int w = 0, h = 0;
+        const char* picture = std::getenv("BB_PICTURE");
+        return picture && std::sscanf(picture, "%dx%d", &w, &h) == 2 && w > 0 && h > 0 ? (float)w / (float)h : 16.0f / 9.0f;
+    }();
+    return aspect;
+}
+UiCanvas GameCanvas() {
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    const ImVec2 size = viewport->WorkSize;
+    const float aspect = PictureAspect();
+    float w = std::min(size.x, size.y * aspect);
+    const float h = w / aspect;
+    w = std::min(w, h * 16.0f / 9.0f);
+    UiCanvas ui;
+    ui.origin = ImVec2(viewport->WorkPos.x + (size.x - w) * 0.5f, viewport->WorkPos.y + (size.y - h) * 0.5f);
+    ui.sx = w / 1920.0f;
+    ui.sy = h / 1080.0f;
+    ui.s = std::min(ui.sx, ui.sy);
+    return ui;
+}
+
+/// Tacho: the invite list (ui/Octane_Online_FriendList) with each friend's Discord picture in a circle at the left
+/// of the row. The rows' rectangles come from the game (runtime_friend_rows: the game's 1920x1080 UI canvas, y down;
+/// with a negative corner they are taken as from the screen's centre).
+void FriendPictures() {
+    FriendPictureRow rows[16];
+    const int count = runtime_friend_rows(rows, 16);
+    if (count <= 0) return;
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    // only inside the list's area: a row going under the button legend (from y 905) or above the list is cut there
+    dl->PushClipRect(ImVec2(origin.x, origin.y + 150.0f * ui.sy), ImVec2(origin.x + 1920.0f * ui.sx, origin.y + 905.0f * ui.sy), true);
+    for (int i = 0; i < count; ++i) {
+        const FriendPictureRow& r = rows[i];
+        float x0 = std::min(r.x0, r.x1), x1 = std::max(r.x0, r.x1), y0 = std::min(r.y0, r.y1), y1 = std::max(r.y0, r.y1);
+        if (x0 < 0.0f || y0 < 0.0f) { x0 += 960.0f; x1 += 960.0f; y0 += 540.0f; y1 += 540.0f; }
+        const float h = (y1 - y0) * s;
+        const float size = std::min(h * 0.62f, 60.0f * s);
+        if (size < 8.0f) continue;
+        // left of the name: the row is 616 wide in its own units (the name starts at -24, the box at -108);
+        // the picture's centre at -40 of them (lobby_card.py moves the name 50 to the right)
+        const float unit = (x1 - x0) / 616.0f;
+        const ImVec2 mid(origin.x + (x0 - 40.0f * unit) * ui.sx, origin.y + (y0 + y1) * 0.5f * ui.sy);
+        std::string key(r.name);
+        for (char& c : key) c = (char)std::tolower((unsigned char)c);
+        auto it = avatar_pictures.find(key);
+        if (it == avatar_pictures.end()) runtime_avatar_want(r.name);
+        const ImVec2 p(mid.x - size * 0.5f, mid.y - size * 0.5f), q(mid.x + size * 0.5f, mid.y + size * 0.5f);
+        dl->AddCircleFilled(mid, size * 0.5f + 2.5f * s, IM_COL32(90, 205, 255, 255));   // cyan ring, as the rows' border
+        if (it != avatar_pictures.end() && it->second.texture) {
+            dl->AddImageRounded(ImTextureRef(it->second.texture->GetTexRef()), p, q, ImVec2(0, 0), ImVec2(1, 1),
+                                IM_COL32_WHITE, size * 0.5f);
+        } else {
+            unsigned hash = 2166136261u;
+            for (char c : key) hash = (hash ^ (unsigned char)c) * 16777619u;
+            static const ImU32 colors[] = {IM_COL32(88, 101, 242, 255), IM_COL32(117, 126, 138, 255), IM_COL32(59, 165, 93, 255),
+                                           IM_COL32(250, 166, 26, 255), IM_COL32(237, 66, 69, 255), IM_COL32(235, 69, 158, 255)};
+            dl->AddCircleFilled(mid, size * 0.5f, colors[hash % 6]);
+            char initial[2] = {(char)std::toupper((unsigned char)r.name[0]), 0};
+            const ImVec2 t = ImGui::CalcTextSize(initial);
+            dl->AddText(ImVec2(mid.x - t.x * 0.5f, mid.y - t.y * 0.5f), IM_COL32_WHITE, initial);
+        }
+    }
+    dl->PopClipRect();
+}
+
+/// Tacho: pictures for the online menus' panels (scripts/<path>.png, under the launcher's scripts folder), drawn by the
+/// overlay: the Mode Select panel's mode icons (tacho_card/modos) and the player card's rank badge (assets/normal_N).
+std::map<std::string, std::unique_ptr<ImTextureData>> panel_pictures;  // by path; null: could not be read
+
+ImTextureData* PanelPicture(const std::string& name) {
+    auto it = panel_pictures.find(name);
+    if (it != panel_pictures.end()) return it->second.get();
+    std::unique_ptr<ImTextureData> texture;
+    const char* base = SDL_GetBasePath();   // bin/
+    const std::string path = std::string(base ? base : "") + "../scripts/" + name + ".png";
+    std::ifstream file(path, std::ios::binary);
+    std::vector<unsigned char> png((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    std::vector<unsigned char> rgba;
+    constexpr int kSide = 192;
+    if (!png.empty() && DecodePngTo(png.data(), png.size(), rgba, kSide, kSide)) {
+        texture = std::make_unique<ImTextureData>();
+        texture->Create(ImTextureFormat_RGBA32, kSide, kSide);
+        std::memcpy(texture->GetPixels(), rgba.data(), rgba.size());
+        texture->UsedRect = {0, 0, (unsigned short)kSide, (unsigned short)kSide};
+        ImGui::RegisterUserTexture(texture.get());
+    }
+    ImTextureData* out = texture.get();
+    panel_pictures[name] = std::move(texture);
+    return out;
+}
+
+/// Tacho: the main online menu's player card (bottom left): the tier's badge, the nickname, the tier (Normal ranked)
+/// and MMR / leaderboard place, in the game's 1920x1080 UI canvas.
+void PlayerCard() {
+    OnlinePlayerCard c{};
+    if (!runtime_online_player_card(&c)) return;
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * ui.sx, origin.y + y * ui.sy); };
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* body = ImGui::GetFont();
+    const float x = 1190.0f, y = 800.0f, w = 440.0f, h = 140.0f;   // v3: right, under Private Match
+    // v2: no box; the texts outlined in black with a hard shadow (as the Mode Select panel)
+    const auto inked = [&](ImFont* font, float size, ImVec2 p, ImU32 color, const char* str) {
+        const float o = 2.0f * s;
+        dl->AddText(font, size, ImVec2(p.x + 4.0f * s, p.y + 6.0f * s), IM_COL32(0, 0, 0, 230), str);
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (dx || dy) dl->AddText(font, size, ImVec2(p.x + dx * o, p.y + dy * o), IM_COL32(0, 0, 0, 255), str);
+        dl->AddText(font, size, p, color, str);
+    };
+    (void)w;
+    static const ImU32 tiers[] = {IM_COL32(110, 120, 140, 255), IM_COL32(205, 127, 50, 255), IM_COL32(190, 195, 205, 255),
+                                  IM_COL32(255, 200, 60, 255), IM_COL32(150, 70, 200, 255), IM_COL32(40, 200, 180, 255),
+                                  IM_COL32(210, 50, 50, 255), IM_COL32(255, 235, 170, 255)};
+    const int t = c.tier_index >= 0 && c.tier_index <= 7 ? c.tier_index : 0;
+    const std::string badge_name = t ? "assets/normal_" + std::to_string(t) : std::string("assets/unranked");
+    if (ImTextureData* badge = PanelPicture(badge_name)) {
+        dl->AddImage(ImTextureRef(badge->GetTexRef()), at(x + 10.0f, y + 10.0f), at(x + 130.0f, y + 130.0f));
+    } else {
+        const ImVec2 mid = at(x + 70.0f, y + h * 0.5f);
+        dl->AddCircleFilled(mid, 48.0f * s, tiers[t]);
+        dl->AddCircle(mid, 48.0f * s, IM_COL32(255, 200, 60, 255), 0, 4.0f * s);
+    }
+    const float tx = x + 135.0f;
+    inked(title, 36.0f * s, at(tx, y + 12.0f), IM_COL32_WHITE, c.name);
+    inked(title, 28.0f * s, at(tx, y + 56.0f), IM_COL32(255, 140, 30, 255), c.ready ? c.tier : "...");
+    char line[96];
+    if (c.ready && c.position > 0) snprintf(line, sizeof line, "MMR %d   \xC2\xB7   %s %d", c.mmr, c.rank_word, c.position);
+    else snprintf(line, sizeof line, "MMR %d", c.ready ? c.mmr : 0);
+    inked(body, 25.0f * s, at(tx, y + 96.0f), IM_COL32(255, 255, 255, 255), line);
+}
+
+void ModeChoicePanel() {
+    char icon[32], title_text[96], text[256];
+    if (!runtime_online_mode_choice(icon, sizeof icon, title_text, sizeof title_text, text, sizeof text)) return;
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * ui.sx, origin.y + y * ui.sy); };
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    ImFont* title = banner_title_font ? banner_title_font : ImGui::GetFont();
+    ImFont* body = ImGui::GetFont();
+    // v2: no box; the texts outlined in black with a hard shadow, as the game's track / mode names
+    const float x = 1150.0f, y = 150.0f, w = 600.0f;
+    const auto inked = [&](ImFont* font, float size, ImVec2 p, ImU32 color, const char* str, float wrap) {
+        const float o = 2.0f * s;
+        dl->AddText(font, size, ImVec2(p.x + 4.0f * s, p.y + 6.0f * s), IM_COL32(0, 0, 0, 230), str, nullptr, wrap);
+        for (int dx = -1; dx <= 1; ++dx)
+            for (int dy = -1; dy <= 1; ++dy)
+                if (dx || dy) dl->AddText(font, size, ImVec2(p.x + dx * o, p.y + dy * o), IM_COL32(0, 0, 0, 255), str, nullptr, wrap);
+        dl->AddText(font, size, p, color, str, nullptr, wrap);
+    };
+    if (ImTextureData* picture = PanelPicture(std::string("tacho_card/modos/") + icon))
+        dl->AddImage(ImTextureRef(picture->GetTexRef()), at(x, y + 10.0f), at(x + 180.0f, y + 190.0f));
+    const float tx = x + 195.0f, tw = (w - 195.0f) * s;
+    inked(title, 38.0f * s, at(tx, y + 22.0f), IM_COL32(255, 150, 30, 255), title_text, tw);
+    inked(body, 27.0f * s, at(tx, y + 80.0f), IM_COL32(255, 255, 255, 255), text, tw);
+}
+
 /// A private room with teams: the game's "Lobby members" list grouped by team, where the game's flat list was
 /// (ui/Octane_LobbyMembers, 1920x1080 canvas: header at y 112, rows from x 80 / y 160). Each team a slanted bar in
 /// its color with its name, its members under it with the ready tick; the local player in orange, as the game does.
@@ -2811,11 +3830,10 @@ void TeamLobbyList() {
     int teams = 0;
     const int count = runtime_online_team_lobby(rows, 8, &teams);
     if (count < 0 || teams < 2 || teams > 4) return;
-    const ImGuiViewport* viewport = ImGui::GetMainViewport();
-    const float s = std::min(viewport->WorkSize.x / 1920.0f, viewport->WorkSize.y / 1080.0f);
-    const ImVec2 origin(viewport->WorkPos.x + (viewport->WorkSize.x - 1920.0f * s) * 0.5f,
-                        viewport->WorkPos.y + (viewport->WorkSize.y - 1080.0f * s) * 0.5f);
-    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * s, origin.y + y * s); };
+    const UiCanvas ui = GameCanvas();
+    const float s = ui.s;
+    const ImVec2 origin = ui.origin;
+    const auto at = [&](float x, float y) { return ImVec2(origin.x + x * ui.sx, origin.y + y * ui.sy); };
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     ImFont* font = banner_title_font ? banner_title_font : ImGui::GetFont();
     // the teams' colors and names, in the game's language (picked on the team screen; blue, red, green, yellow by default)
@@ -2858,7 +3876,7 @@ void TeamLobbyList() {
             std::snprintf(points, sizeof points, "%d", std::max(runtime_online_team_points(team), 0));
             const float points_size = 28.0f * s;
             const ImVec2 size = font->CalcTextSizeA(points_size, FLT_MAX, 0.0f, points);
-            const ImVec2 pp(origin.x + (x + column_w - 30.0f - slant - 10.0f) * s - size.x, origin.y + (y + 2.0f) * s);
+            const ImVec2 pp(origin.x + (x + column_w - 30.0f - slant - 10.0f) * ui.sx - size.x, origin.y + (y + 2.0f) * ui.sy);
             for (int ox = -1; ox <= 1; ++ox)
                 for (int oy = -1; oy <= 2; ++oy)
                     dl->AddText(font, points_size, ImVec2(pp.x + ox * 1.5f * s, pp.y + oy * 1.5f * s), IM_COL32(40, 14, 0, 230),
@@ -2877,7 +3895,29 @@ void TeamLobbyList() {
                 dl->AddLine(ImVec2(c.x - r * 0.8f, c.y), ImVec2(c.x - r * 0.15f, c.y + r * 0.7f), colors[team], 4.0f * s);
                 dl->AddLine(ImVec2(c.x - r * 0.15f, c.y + r * 0.7f), ImVec2(c.x + r, c.y - r * 0.8f), colors[team], 4.0f * s);
             }
-            const float name_size = 28.0f * s;
+            // its own points (src/room_player_points.h): those made for this team, which add up to the team's, and to their
+            // left the ones made for another team before changing, in that team's color
+            struct { char text[16]; ImU32 color; float size, width; } made[4];
+            int made_count = 0;
+            float made_width = 0.0f;
+            if (int own[4]; runtime_online_player_points(rows[i].name, own)) {
+                for (int k = 0; k < teams; ++k) {
+                    const int t = k == 0 ? team : k <= team ? k - 1 : k;   // this team first
+                    if (t != team && !own[t]) continue;
+                    auto& m = made[made_count++];
+                    std::snprintf(m.text, sizeof m.text, t == team ? "%d" : "+%d", own[t]);
+                    const auto light = [&](int shift) { return int((colors[t] >> shift & 0xff) * 6 + 255 * 4) / 10; };
+                    m.color = t == team ? IM_COL32(255, 225, 140, 255)
+                                        : IM_COL32(light(IM_COL32_R_SHIFT), light(IM_COL32_G_SHIFT), light(IM_COL32_B_SHIFT), 255);
+                    m.size = (t == team ? 24.0f : 21.0f) * s;
+                    m.width = font->CalcTextSizeA(m.size, FLT_MAX, 0.0f, m.text).x;
+                    made_width += m.width + 10.0f * s;
+                }
+            }
+            float name_size = 28.0f * s;
+            const float name_room = (column_w - 30.0f - slant - 10.0f - 40.0f) * ui.sx - made_width;
+            if (const float w = font->CalcTextSizeA(name_size, FLT_MAX, 0.0f, rows[i].name).x; w > name_room)
+                name_size *= std::max(name_room / w, 0.6f);   // a long nickname gives the numbers their place
             const ImVec2 np = at(x + 40.0f, y + 2.0f);
             const ImU32 name_color = rows[i].local ? IM_COL32(255, 150, 28, 255) : IM_COL32(255, 255, 255, 255);
             for (int ox = -1; ox <= 1; ++ox)
@@ -2885,6 +3925,16 @@ void TeamLobbyList() {
                     dl->AddText(font, name_size, ImVec2(np.x + ox * 1.5f * s, np.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230),
                                 rows[i].name);
             dl->AddText(font, name_size, np, name_color, rows[i].name);
+            float right = origin.x + (x + column_w - 30.0f - slant - 10.0f) * ui.sx;
+            for (int k = 0; k < made_count; ++k) {
+                const auto& m = made[k];
+                const ImVec2 pp(right - m.width, origin.y + (y + 5.0f) * ui.sy + (24.0f * s - m.size) * 0.7f);
+                for (int ox = -1; ox <= 1; ++ox)
+                    for (int oy = -1; oy <= 2; ++oy)
+                        dl->AddText(font, m.size, ImVec2(pp.x + ox * 1.5f * s, pp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), m.text);
+                dl->AddText(font, m.size, pp, m.color, m.text);
+                right = pp.x - 10.0f * s;
+            }
             y += row_h;
         }
         column_bottom[column] = y;
@@ -2899,6 +3949,56 @@ void TeamLobbyList() {
         for (int oy = -1; oy <= 2; ++oy)
             dl->AddText(font, hint_size, ImVec2(hp.x + ox * 1.5f * s, hp.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), hint);
     dl->AddText(font, hint_size, hp, IM_COL32(255, 220, 120, 255), hint);
+    // Tacho: the track draw. The host's hint (R2: 3 / 6 / 8 / 10 tracks, off), then the drawn tracks: the one up next
+    // marked, the ones raced dimmed.
+    float y = hint_y + 30.0f;
+    const auto outlined = [&](const ImVec2& p, float size, ImU32 color, const char* text) {
+        for (int ox = -1; ox <= 1; ++ox)
+            for (int oy = -1; oy <= 2; ++oy)
+                dl->AddText(font, size, ImVec2(p.x + ox * 1.5f * s, p.y + oy * 1.5f * s), IM_COL32(10, 20, 45, 230), text);
+        dl->AddText(font, size, p, color, text);
+    };
+    char people[160];
+    runtime_online_team_text(5, 0, people, sizeof people);   // who left with points: they are kept
+    if (people[0]) {
+        outlined(at(84.0f, y), 22.0f * s, IM_COL32(170, 180, 195, 255), people);
+        y += 28.0f;
+    }
+    runtime_online_team_text(4, 0, people, sizeof people);   // the last draw's best player
+    if (people[0]) {
+        outlined(at(84.0f, y), 26.0f * s, IM_COL32(255, 200, 40, 255), people);
+        y += 34.0f;
+    }
+    char draw_hint[64];
+    runtime_online_team_text(3, 0, draw_hint, sizeof draw_hint);
+    if (draw_hint[0]) {
+        outlined(at(84.0f, y), hint_size, IM_COL32(255, 220, 120, 255), draw_hint);
+        y += 30.0f;
+    }
+    char tracks[10][48];   // src/runtime_online_mode.c DRAW_MAX
+    int next = 0;
+    const int drawn = std::min(runtime_online_team_draw(tracks, 10, &next), 10);
+    if (drawn <= 0) return;
+    y += 8.0f;
+    char title[64];
+    runtime_online_team_text(2, 0, title, sizeof title);
+    const float slant = 12.0f, bar_w = 520.0f, bar_h = 34.0f;
+    const ImVec2 bar[4] = {at(80.0f + slant, y), at(80.0f + bar_w, y), at(80.0f + bar_w - slant, y + bar_h), at(80.0f, y + bar_h)};
+    const ImVec2 shadow[4] = {at(84.0f + slant, y + 5), at(84.0f + bar_w, y + 5), at(84.0f + bar_w - slant, y + bar_h + 5),
+                              at(84.0f, y + bar_h + 5)};
+    dl->AddConvexPolyFilled(shadow, 4, IM_COL32(0, 0, 0, 90));
+    dl->AddConvexPolyFilled(bar, 4, IM_COL32(255, 140, 20, 255));
+    outlined(at(80.0f + slant + 10.0f, y + 4.0f), 26.0f * s, IM_COL32(255, 255, 255, 255), title);
+    y += bar_h + 6.0f;
+    const bool tight = drawn > 8;   // ten tracks in about the height of eight
+    for (int i = 0; i < drawn; ++i) {
+        char line[64];
+        std::snprintf(line, sizeof line, "%s %d. %s", i == next ? ">" : " ", i + 1, tracks[i]);
+        const ImU32 color = i == next ? IM_COL32(255, 150, 28, 255) : i < next ? IM_COL32(150, 160, 175, 255)
+                                                                              : IM_COL32(255, 255, 255, 255);
+        outlined(at(96.0f, y), (tight ? 22.0f : 26.0f) * s, color, line);
+        y += tight ? 25.0f : 30.0f;
+    }
 }
 
 // Tacho: the CTR title font (<BB_ART_DIR>/ctr-title.ttf) for the members list by team, DejaVu merged under it for
@@ -3178,6 +4278,43 @@ void SetTextPrompt(bool active, const std::string& prompt, const std::string& te
     prompt_active = active;
 }
 
+/// The system's Chinese, Japanese and Korean fonts, which the CTR font and DejaVu lack (12/12: chat lines in
+/// Japanese or Chinese were boxes), merged after them as the launcher does (launcher.cpp SetupFonts): ImGui 1.92
+/// loads a glyph from them only when a text uses it. Missing files are skipped.
+static std::vector<std::filesystem::path> CjkFonts() {
+    std::vector<std::filesystem::path> files;
+#ifdef _WIN32
+    const char* windir = std::getenv("WINDIR");
+    const std::filesystem::path dir = std::filesystem::path(windir && *windir ? windir : "C:\\Windows") / "Fonts";
+    for (const char* name : {"msyh.ttc", "YuGothM.ttc", "malgun.ttf"}) files.push_back(dir / name);
+#else
+    for (const char* lang : {"zh", "ja", "ko"}) {
+        const std::string command = std::string("fc-match --format=%{file} 'sans:lang=") + lang + "' 2>/dev/null";
+        if (FILE* pipe = popen(command.c_str(), "r")) {
+            char path[1024] = "";
+            const size_t got = std::fread(path, 1, sizeof path - 1, pipe);
+            pclose(pipe);
+            path[got] = 0;
+            const std::filesystem::path file(path);
+            if (got && std::find(files.begin(), files.end(), file) == files.end()) files.push_back(file);
+        }
+    }
+#endif
+    return files;
+}
+
+static void AddCjkFallbacks(float size) {
+    ImGuiIO& io = ImGui::GetIO();
+    std::error_code ec;
+    for (const auto& file : CjkFonts()) {
+        if (!std::filesystem::is_regular_file(file, ec)) continue;
+        ImFontConfig merge;
+        merge.MergeMode = true;
+        const std::u8string utf8 = file.u8string();
+        io.Fonts->AddFontFromFileTTF(reinterpret_cast<const char*>(utf8.c_str()), size, &merge);
+    }
+}
+
 /// The ImGui context, whichever backend draws it (holds imgui_mutex).
 static void MakeContext() {
     IMGUI_CHECKVERSION();
@@ -3208,6 +4345,7 @@ static void MakeContext() {
     font_config.MergeMode = ctr_text;
     io.Fonts->AddFontFromMemoryTTF(const_cast<unsigned char*>(bb_font_ttf),
                                    int(bb_font_ttf_end - bb_font_ttf), 18.0f, &font_config);
+    AddCjkFallbacks(18.0f);
 }
 
 void Init(const Vulkan::Instance& instance, vk::Format format, u32 image_count) {
@@ -3305,7 +4443,7 @@ bool HandleEvent(const SDL_Event& event) {
     case SDL_EVENT_KEY_UP: {
         const bool down = event.type == SDL_EVENT_KEY_DOWN;
         if (down && !event.key.repeat && !quit_dialog_open &&
-            (event.key.key == SDLK_INSERT || (menu_open && event.key.key == SDLK_ESCAPE))) {
+            (event.key.key == SDLK_INSERT || (menu_open && !dm_dialog_open && event.key.key == SDLK_ESCAPE))) {
             SetOpen(event.key.key == SDLK_INSERT ? !is_open : false);
             return true;
         }
@@ -3422,7 +4560,12 @@ bool Visible() {
                            (BbSettings::Get().show_ping && InOnlineRoom()) || AnnouncementActive() || notice ||
                            runtime_spectate_viewers() > 0 || ReplayResultsShowing() || ChatShowing() ||
                            !BbVoice::Speaking().empty() ||
-                           runtime_online_team_lobby(nullptr, 0, nullptr) >= 0);
+                           runtime_online_team_lobby(nullptr, 0, nullptr) >= 0 || runtime_online_mode_select_screen() ||
+                           runtime_elimination_banner(nullptr, 0, nullptr, 0, nullptr, nullptr) ||
+                           runtime_ranked_queue_banner(nullptr, nullptr, nullptr, nullptr, nullptr) ||
+                           runtime_elimination_spectator(nullptr, 0, nullptr, nullptr, nullptr) ||
+                           runtime_free_camera_legend(nullptr) || runtime_friend_rows(nullptr, 0) > 0 || runtime_online_player_card(nullptr) ||
+                           runtime_online_mode_choice(nullptr, 0, nullptr, 0, nullptr, 0));
 }
 
 void Notify(const std::string& title, const std::string& name, const std::string& detail, int kind,
@@ -3563,6 +4706,14 @@ static void BuildFrame(u32 width, u32 height, float ms, void (*backend_new_frame
     }
     AnnouncementBanner();
     if (!menu_open) TeamLobbyList();
+    if (!menu_open) RankedRulesNotice();
+    if (!menu_open) EliminationBanner();
+    RankedQueueBanner();   // always while searching, the port's menu open too (the user, 27/11)
+    if (!menu_open) SpectatorLegend();
+    if (!menu_open) FreeCameraLegend();
+    if (!menu_open) FriendPictures();   // Tacho: the invite list's Discord pictures
+    if (!menu_open) PlayerCard();       // Tacho: the main online menu's player card
+    if (!menu_open) ModeChoicePanel();  // Tacho: the Mode Select screen's mode picture and description
     if (ultrawide_prompt && !menu_open) {
         UltrawidePrompt();
     }
@@ -3575,6 +4726,10 @@ static void BuildFrame(u32 width, u32 height, float ms, void (*backend_new_frame
         saved_at = now;
     }
     ImGui::Render();
+}
+
+void NotePlainPresent() {
+    NotePresent();
 }
 
 void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {

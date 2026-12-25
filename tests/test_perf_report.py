@@ -1,9 +1,11 @@
 """The anonymous performance report (scripts/perf_report.py)."""
 from paths import ROOT  # noqa: F401  (puts scripts/ on the path)
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import perf_report
 
@@ -44,6 +46,16 @@ class PerfReportTests(unittest.TestCase):
         self.assertEqual(report['overall']['seconds'], 10.1)
         self.assertEqual(report['renderer'], 'shadps4')
 
+    def test_the_directx_11_engine_names_its_card(self):
+        c = perf_report.Collector()
+        c.feed('GPU: Intel(R) UHD Graphics 630, 128 MiB VRAM; driver 31.0.101.2130, Direct3D 11, feature level b_1\n')
+        self.assertEqual(c.report({})['gpu'], {'model': 'Intel(R) UHD Graphics 630', 'vram_mib': 128,
+                                               'driver': '31.0.101.2130', 'd3d11': 'b_1'})
+        c = perf_report.Collector()  # up to v0.9.9, or a driver that does not say its version
+        c.feed('GPU: NVIDIA GeForce GTX 1650, 3935 MiB VRAM; Direct3D 11, feature level b_1\n')
+        self.assertEqual(c.report({})['gpu'], {'model': 'NVIDIA GeForce GTX 1650', 'vram_mib': 3935,
+                                               'driver': '', 'd3d11': 'b_1'})
+
     def test_nothing_personal(self):
         text = json.dumps(self.collector().report({}))
         for private in ('SomePlayer', '203.0.113.9', 'nickname'):
@@ -67,7 +79,8 @@ class PerfReportTests(unittest.TestCase):
             self.assertEqual(len(list(Path(d).glob('*.json'))), perf_report.KEEP)
 
     def test_tee_and_finish(self):
-        """run.sh's path: every line passed on unchanged, then the report kept (no consent: not sent)."""
+        """run.sh's path: every line passed on unchanged but the frame times (BB_PERF_LOG=1: those too), then the
+        report kept (no consent: not sent)."""
         import io
         lines = ("GPU: AMD Radeon RX 6600 (RADV NAVI23), 8176 MiB VRAM; radv Mesa 25.1, Vulkan 1.4.311\n"
                  "LOADING LEVEL: 'octane/t111_crash_cove/t111_crash_cove'\n"
@@ -76,8 +89,13 @@ class PerfReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             sink = io.BytesIO()
             state = Path(d) / 'state.json'
-            perf_report.tee(state, io.BytesIO(lines.encode()), sink)
+            with mock.patch.dict(os.environ, {'BB_PERF_LOG': '1'}):
+                perf_report.tee(state, io.BytesIO(lines.encode()), sink)
             self.assertEqual(sink.getvalue().decode(), lines)
+            sink = io.BytesIO()
+            with mock.patch.dict(os.environ, {'BB_PERF_LOG': ''}):
+                perf_report.tee(state, io.BytesIO(lines.encode()), sink)
+            self.assertEqual(sink.getvalue().decode(), lines[:lines.index('Perf: frames ')])
             ini = Path(d) / 'bbport.ini'
             ini.write_text('render_res=1080\n', encoding='utf-8')
             perf_report.finish(state, 0, ini, d, 'v0.7-test', 'CUSA13795', say=lambda _t: None)
@@ -139,6 +157,35 @@ class PerfReportTests(unittest.TestCase):
         quiet = perf_report.Collector()
         quiet.feed('GPU fault info: VK_EXT_device_fault on, a device loss reports its cause\n')
         self.assertNotIn('fault', quiet.report({}))
+
+    def test_the_directx_11_engine_says_why_it_stopped(self):
+        def fault(text):
+            c = perf_report.Collector()
+            c.feed('gfx: Map of the constants ring failed (0x887a0005), device state 0x887a0006\n' + text + '\n')
+            return c.report({})['fault']
+        self.assertEqual(fault('STOP: Direct3D 11: the GPU was lost (0x887a0005, reason 0x887a0006)'),
+                         {'kind': 'gpu device lost', 'where': 'Direct3D 11', 'cause': 'hung (0x887a0006)'})
+        self.assertEqual(fault('STOP: Direct3D 11: the GPU was lost (0x887a0005, reason 0x00000000)')['cause'],
+                         'removed (0x887a0005)')
+        self.assertEqual(fault('STOP: Direct3D 11: creating the device (feature level 11_0 is needed) failed (0x887a0004)'),
+                         {'kind': 'Direct3D 11 stopped', 'where': 'creating the device (feature level 11_0 is needed)',
+                          'cause': '0x887a0004'})
+
+    def test_an_exception_of_ours_that_reached_the_game_says_where(self):
+        c = perf_report.Collector()
+        c.feed('libunwind: \tpc not in table, pc=0x8013C6059\n')
+        self.assertEqual(c.report({})['fault'], {'kind': 'uncaught C++ exception', 'where': 'guest offset 0x13c6059'})
+
+    def test_a_crash_inside_the_graphics_driver_names_its_shaders(self):
+        line = ('D3D11: shaders at the crash: drawing Rt_00aa_vs Rt_00bb_ps; given to the driver last: '
+                'Rt_00cc_ps* Rt_00dd_vs (* not finished)\n')
+        c = perf_report.Collector()
+        c.feed('Fault: read access to 14 at igc64.dll+0x1b052af (thread 7)\n' + line)
+        self.assertEqual(c.report({})['fault'].get('shaders'),
+                         {'drawing': ['Rt_00aa_vs', 'Rt_00bb_ps'], 'last': ['Rt_00cc_ps*', 'Rt_00dd_vs']})
+        c = perf_report.Collector()  # the game's own crash: they say nothing
+        c.feed('Fault: read access to 14 at guest offset 0x19f7e4 (thread 7)\n' + line)
+        self.assertNotIn('shaders', c.report({})['fault'])
 
     def test_a_corrupt_free_the_game_survived_is_reported(self):
         c = perf_report.Collector()

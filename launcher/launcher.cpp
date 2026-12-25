@@ -453,15 +453,23 @@ FolderInfo Analyze(const fs::path& dir) {
 
 fs::path ExeDir();
 
-/// The port folder: the launcher's own (portable package), or the source tree above out\.
+/// The port folder: app\ beside the launcher (1.0.0's package, scripts/data_folder.py), the launcher's own
+/// (0.9.9 and earlier), or the source tree above out\.
 fs::path FindRoot() {
     fs::path dir = ExeDir();
     for (int i = 0; i < 3 && !dir.empty(); ++i) {
         std::error_code ec;
+        if (i == 0 && fs::is_regular_file(dir / L"app" / L"run.py", ec)) return dir / L"app";
         if (fs::is_regular_file(dir / L"run.py", ec)) return dir;
         dir = dir.parent_path();
     }
     return ExeDir();
+}
+
+/// The installation's own folder: the one holding app\ and data\ (1.0.0), else the port folder itself.
+fs::path TopFolder(const fs::path& root) {
+    std::error_code ec;
+    return root.filename() == L"app" && fs::is_regular_file(root / L"run.py", ec) ? root.parent_path() : root;
 }
 
 std::wstring Quote(const std::wstring& s) {
@@ -618,6 +626,8 @@ struct App {
     // lines): percent, -1 when no build is on; its stage (extract, export, translate, compile).
     std::atomic<int> shader_percent{-1};
     std::string shader_stage;
+    std::atomic<int> update_percent{-1};   // an update downloading from the mirror (tracks, components)
+    std::string update_version;          // the version it names ("" = the package's own is unknown)
     unsigned long exit_code = 0;
     bool show_exit = false, stopped = false;
 
@@ -641,6 +651,7 @@ struct App {
     // Patches tab.
     std::vector<PatchInfo> patches;
     std::vector<std::string> patch_enabled, patch_disabled;
+    std::vector<std::string> mod_order;  // patches.json's: the package that wins a shared file first
     // Saves tab.
     std::vector<SaveSlot> saves;
     std::vector<Backup> backups;
@@ -1309,6 +1320,28 @@ bool ListHas(const std::string& csv, const std::string& name) {
 /// run.py's "@progress native-shaders ..." lines: the launcher comes back to show the shader build
 /// (ShaderProgressPopup) and goes away again when the game starts. Not shown in the log.
 bool ShaderProgressLine(const std::string& line) {
+    // "@progress update <percent> <version>" while anything comes from the mirror (the server's tracks,
+    // scripts/track_content.py; DLSS, DXC or the content package, scripts/components.py), "@progress
+    // update done" after: one title and one bar for all of it, never what it is (a new track's name would
+    // give it away before its release).
+    static const std::string update = "@progress update ";
+    if (line.compare(0, update.size(), update) == 0) {
+        App& a = g_app;
+        const std::string rest = line.substr(update.size());
+        if (rest.rfind("done", 0) == 0) {
+            a.update_percent = -1;
+            return true;
+        }
+        const size_t space = rest.find(' ');
+        {
+            std::scoped_lock lock{a.mutex};
+            a.update_version = space == std::string::npos ? "" : Trim(rest.substr(space + 1));
+        }
+        const int percent = std::clamp(std::atoi(rest.substr(0, space).c_str()), 0, 100);
+        // Shown even when Play sent the launcher to the tray: a download can take minutes.
+        if (a.update_percent.exchange(percent) < 0 && a.hwnd) BringLauncherToFront();
+        return true;
+    }
     static const std::string prefix = "@progress native-shaders ";
     if (line.compare(0, prefix.size(), prefix) != 0) return line.rfind("@progress ", 0) == 0;
     App& a = g_app;
@@ -1598,6 +1631,7 @@ int GpuIndex(const std::vector<App::Gpu>& gpus, const std::string& name, int nth
 bool UpdateBusy();
 
 void LaunchGameProcess();
+void FormNote(const char* text);
 void BeginGameEnv();
 void SetPlatformGameEnv();
 void ApplyPlatformCapabilities();
@@ -1647,7 +1681,7 @@ void StartGame() {
     }
     SetEnv(L"BB_PRESENT_MODE", a.launcher.Get("present_mode", "Mailbox"));
     SetEnv(L"BB_GAMEPAD", a.launcher.Get("gamepad"));
-    SetEnv(L"BB_MENU_LANGUAGE", g_spanish ? "es" : "en");  // the in-game menu follows the launcher
+    SetEnv(L"BB_MENU_LANGUAGE", g_language);  // auto uses the desktop UI, including regional variants
     SetEnv(L"BB_SAVE_LOG", a.launcher.Flag("save_log", false) ? "1" : "");
     // Discord presence: the game writes what the player does there (src/runtime_presence.c), and
     // run.py the tracks' own names beside it (scripts/track_names.py).
@@ -1691,7 +1725,7 @@ struct GameFacts {
     bool known = false;
     int game = 0, race = 0;  // EGameMode (Story 1, Arcade 8, OnlinePlay 16), EOctaneRaceModes
     std::string level, room;
-    bool lobby = false, itemless = false, speed = false;
+    bool lobby = false, itemless = false, speed = false, ranked = false;
 };
 
 GameFacts ReadGameFacts() {
@@ -1714,9 +1748,138 @@ GameFacts ReadGameFacts() {
         else if (key == "lobby") f.lobby = value == "1";
         else if (key == "itemless") f.itemless = value == "1";
         else if (key == "speed") f.speed = value == "1";
+        else if (key == "ranked") f.ranked = value == "1";
     }
     facts = f;
     return facts;
+}
+
+/// A level's zone: octane/t111_crash_cove/t111_crash_cove -> t111_crash_cove.
+std::string ZoneKey(const std::string& level) {
+    std::string zone = Lower(level);
+    const size_t slash = zone.find_last_of("/\\");
+    return slash == std::string::npos ? zone : zone.substr(slash + 1);
+}
+
+/// The picture of the track being played, for the presence's large image: an https URL from
+/// presence_images.txt (scripts/track_names.py: the tracks with one in the content bucket's presence/
+/// folder), "" for menus and levels without one.
+std::string PresenceImage(const std::string& level) {
+    static std::map<std::string, std::string> urls;
+    static uint64_t loaded_at = 0;
+    const uint64_t now = Ticks();
+    if (!loaded_at || now - loaded_at > 30000) {  // run.py writes it at each start
+        loaded_at = now;
+        urls.clear();
+        std::istringstream in(ReadText(PresenceFolder() / L"presence_images.txt"));
+        for (std::string line; std::getline(in, line);) {
+            const size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            const std::string url = Trim(line.substr(tab + 1));
+            if (url.rfind("https://", 0) == 0 && url.size() < 256) urls[Lower(line.substr(0, tab))] = url;
+        }
+    }
+    const auto it = urls.find(ZoneKey(level));
+    return it == urls.end() ? std::string() : it->second;
+}
+
+/// The player's Ranked standing from the server (GET /ryunet/ranked-profile?name=&mode=all), asked once
+/// a minute on a worker thread, for the text over the track's picture.
+struct RankState {
+    std::mutex mutex;
+    std::string id;  // server|nick asked
+    uint64_t at = 0;
+    bool in_flight = false;
+    struct Mode { bool ranked = false; std::string tier; int rank = 0; };
+    Mode normal, itemless;
+};
+RankState g_rank;
+
+/// The {...} after "key": in a JSON text ("" when missing).
+std::string JsonObjectText(const std::string& json, const char* key) {
+    const std::string needle = std::string("\"") + key + "\":{";
+    const size_t at = json.find(needle);
+    if (at == std::string::npos) return "";
+    int depth = 0;
+    for (size_t i = at + needle.size() - 1; i < json.size(); ++i) {
+        if (json[i] == '{') ++depth;
+        else if (json[i] == '}' && --depth == 0) return json.substr(at + needle.size() - 1, i - at - needle.size() + 2);
+    }
+    return "";
+}
+
+/// "Rango Ranked: Golden Wumpa (#12)" for the mode being played (Itemless in an Itemless match), else
+/// the other one the player has; "" with none or before the server answered.
+std::string RankText(const std::string& server, const std::string& nick, bool itemless) {
+    const std::string id = server + "|" + nick;
+    std::scoped_lock lock{g_rank.mutex};
+    if ((g_rank.id != id || Ticks() - g_rank.at >= 60000) && !g_rank.in_flight) {
+        g_rank.in_flight = true;
+        std::thread([server, nick, id] {
+            const std::string body = HttpGet(server, L"/ryunet/ranked-profile?mode=all&name=" + Widen(nick));
+            auto mode = [&](const char* key) {
+                RankState::Mode m;
+                const std::string o = JsonObjectText(body, key);
+                m.ranked = JsonBool(o, "ranked");
+                m.tier = JsonField(o, "tier");
+                JsonNumber(o, "rank", m.rank);
+                if (m.tier.empty() || m.tier.size() > 40) m.ranked = false;
+                return m;
+            };
+            const RankState::Mode normal = mode("normal"), items = mode("itemless");
+            std::scoped_lock done{g_rank.mutex};
+            g_rank.id = id;
+            g_rank.normal = normal;
+            g_rank.itemless = items;
+            g_rank.at = Ticks();
+            g_rank.in_flight = false;
+        }).detach();
+    }
+    if (g_rank.id != id) return "";
+    const RankState::Mode* m = itemless ? &g_rank.itemless : &g_rank.normal;
+    bool shown_itemless = itemless;
+    if (!m->ranked) {
+        m = itemless ? &g_rank.normal : &g_rank.itemless;
+        shown_itemless = !itemless;
+    }
+    if (!m->ranked) return "";
+    std::string text = std::string(shown_itemless ? T("Ranked sin objetos: ", "Ranked Itemless: ")
+                                                  : T("Ranked: ", "Ranked: ")) + m->tier;
+    if (m->rank > 0) text += " (#" + std::to_string(m->rank) + ")";
+    return text;
+}
+
+/// The player's clan tag for the presence ("MC"; "" in none or before the server answered): the RyuNET site's
+/// clans (the server's clans.go, /ryunet/clan-tags), asked again every two minutes.
+std::string ClanTagText(const std::string& server, const std::string& nick) {
+    static std::mutex mutex;
+    static std::string id, tag;
+    static uint64_t at = 0;
+    static bool in_flight = false;
+    const std::string key = server + "|" + nick;
+    std::scoped_lock lock{mutex};
+    if ((id != key || Ticks() - at >= 120000) && !in_flight) {
+        in_flight = true;
+        std::thread([server, nick, key] {
+            const std::string body = HttpGet(server, L"/ryunet/clan-tags?names=" + Widen(nick));
+            std::string found;
+            // "ok\n<nick>\t<TAG>\n" when the player is in a clan
+            const size_t tab = body.rfind('\t');
+            if (body.rfind("ok\n", 0) == 0 && tab != std::string::npos) {
+                found = body.substr(tab + 1);
+                while (!found.empty() && (found.back() == '\n' || found.back() == '\r')) found.pop_back();
+                if (found.size() < 2 || found.size() > 3 ||
+                    !std::all_of(found.begin(), found.end(), [](unsigned char c) { return std::isalnum(c); }))
+                    found.clear();
+            }
+            std::scoped_lock done{mutex};
+            id = key;
+            tag = found;
+            at = Ticks();
+            in_flight = false;
+        }).detach();
+    }
+    return id == key ? tag : std::string();
 }
 
 /// A level's own name in the launcher's language (track_names.txt from scripts/track_names.py: the
@@ -1735,9 +1898,7 @@ std::string ZoneName(const std::string& level) {
             names[line.substr(0, a)][line.substr(a + 1, b - a - 1)] = Trim(line.substr(b + 1));
         }
     }
-    std::string zone = Lower(level);
-    const size_t slash = zone.find_last_of("/\\");
-    if (slash != std::string::npos) zone = zone.substr(slash + 1);
+    std::string zone = ZoneKey(level);
     const std::string locale = g_active_locale == "es" || g_active_locale == "fr" || g_active_locale == "pt_BR"
                                    ? g_active_locale : "en";
     // the zone, else its leading parts (h100_hub_chunk_... is the Adventure hub, h100_hub)
@@ -1787,10 +1948,14 @@ bool DescribePlay(std::string& doing, std::string& match) {
     if (f.speed) mode += " (Speed)";
     const bool online = f.game == 16 || !f.room.empty();
     match = f.room == "private" ? T("Sala privada", "Private room")
+            : f.ranked         ? T("Ranked", "Ranked")
             : online           ? T("Partida pública", "Public match")
                                : "";
     if (place.empty()) {  // menus, an online lobby, a level without a name
         if (f.lobby && f.room == "private") doing = T("En una sala privada online", "In a private online room");
+        else if (f.ranked && (f.lobby || f.room == "public"))
+            doing = f.itemless ? T("Buscando partida Ranked sin objetos", "Looking for a Ranked Itemless match")
+                               : T("Buscando partida Ranked", "Looking for a Ranked match");
         else if (f.lobby || f.room == "public") doing = T("Buscando partida online", "Looking for an online match");
         else doing = online ? T("En los menús online", "In the online menus") : T("En los menús", "In the menus");
         if (f.lobby || f.room == "public") match.clear();  // the first line says it
@@ -1827,15 +1992,31 @@ void UpdateDiscord() {
     std::string doing, match;
     const bool described = DescribePlay(doing, match);
     activity.large_text = "Crash Team Racing Nitro-Fueled";
+    // the track's picture when the player is on one (the game's own from the online lobby's vote, in the
+    // content bucket), with the logo in its corner; the logo alone in the menus
+    const GameFacts facts = ReadGameFacts();
+    const std::string picture = described ? PresenceImage(facts.level) : std::string();
+    const std::string track = picture.empty() ? std::string() : ZoneName(facts.level);
+    if (!track.empty()) activity.large_text = track;
     if (a.game.Flag("online", true)) {
         activity.details = described ? doing : T("Jugando online", "Playing online");
         const std::string nick = CurrentNick();
-        if (!nick.empty()) activity.state = std::string(T("Apodo: ", "Nickname: ")) + nick;
+        if (!nick.empty()) {
+            // the clan's tag in front, as in the game: "Apodo: [MC] Ryu7w7"
+            const std::string server_name = Trim(a.game.Get("online_server", "octr.ryu7w7.xyz"));
+            const std::string clan = !NickProblem(nick) && ValidServer(server_name) ? ClanTagText(server_name, nick) : "";
+            activity.state = std::string(T("Apodo: ", "Nickname: ")) + (clan.empty() ? "" : "[" + clan + "] ") + nick;
+        }
         if (described && !match.empty())
             activity.state += activity.state.empty() ? match : std::string(" · ") + match;
         // Joinable: Discord's "Join" and the chat's "+ > Invite" hand our server and nickname to
         // whoever accepts; their launcher adds us as a friend and starts their game.
         const std::string server = Trim(a.game.Get("online_server", "octr.ryu7w7.xyz"));
+        // over the picture: the player's Ranked tier (the track's name stays in the first line)
+        if (!NickProblem(nick) && ValidServer(server)) {
+            const std::string rank = RankText(server, nick, facts.itemless);
+            if (!rank.empty()) activity.large_text = rank;
+        }
         if (!NickProblem(nick) && ValidServer(server)) {
             int players = 0, max = 0;
             if (!PartyInfo(server, nick, players, max)) {
@@ -1855,6 +2036,11 @@ void UpdateDiscord() {
     }
     activity.start = started;
     activity.large_image = "logo";
+    if (!picture.empty()) {
+        activity.large_image = picture;
+        activity.small_image = "logo";
+        activity.small_text = facts.ranked ? std::string(T("Ranked", "Ranked")) : std::string("Crash Team Racing Nitro-Fueled");
+    }
     DiscordPresence::Update(enabled, app_id, &activity);
 }
 
@@ -1969,10 +2155,10 @@ bool RankedLinkRequest(const std::string& link) {
     }
     a.game.Set("online", "1");  // Ranked is online
     SaveGameIni();
-    a.notice = mode ? T("Sala Ranked Sin objetos: el juego se abre y, en Online, Ranked ya estará elegido.",
-                        "Ranked Itemless room: the game starts and, in Online, Ranked is already chosen.")
-                    : T("Sala Ranked Normal: el juego se abre y, en Online, Ranked ya estará elegido.",
-                        "Ranked Normal room: the game starts and, in Online, Ranked is already chosen.");
+    a.notice = mode ? T("Sala Ranked Sin objetos: el juego se abre y, desde el menú principal, entras solo en la sala.",
+                        "Ranked Itemless room: the game starts and takes you into the room from the main menu.")
+                    : T("Sala Ranked Normal: el juego se abre y, desde el menú principal, entras solo en la sala.",
+                        "Ranked Normal room: the game starts and takes you into the room from the main menu.");
     a.pending_play = true;  // PollJobs presses PLAY as soon as the game folder is checked
     return false;
 }
@@ -2152,6 +2338,7 @@ void PollJobs() {
     } else if (finished == Job::Play) {
         ReleaseGameProcess();
         a.game_running = false;
+        a.update_percent = -1;
         // Back from the tray where Play put it: a launcher left hidden there was missed and a second
         // one opened (20/11).
         if (!LauncherVisible()) BringLauncherToFront();
@@ -2611,7 +2798,7 @@ std::vector<PatchInfo> LoadPatches(bool scan = true) {
     return list;
 }
 
-/// patches.json's "enabled" and "disabled" string lists (the file only holds those).
+/// patches.json's "enabled", "disabled" and "mod_order" string lists (the file only holds those).
 void ReadPatchConfig(std::vector<std::string>& enabled, std::vector<std::string>& disabled) {
     enabled.clear();
     disabled.clear();
@@ -2634,6 +2821,8 @@ void ReadPatchConfig(std::vector<std::string>& enabled, std::vector<std::string>
     };
     read_list("enabled", enabled);
     read_list("disabled", disabled);
+    g_app.mod_order.clear();
+    read_list("mod_order", g_app.mod_order);
 }
 
 void WritePatchConfig(const std::vector<std::string>& enabled, const std::vector<std::string>& disabled) {
@@ -2650,7 +2839,8 @@ void WritePatchConfig(const std::vector<std::string>& enabled, const std::vector
         return out + "]";
     };
     WriteTextAtomic(g_app.data / L"patches.json",
-                    "{\n  \"enabled\": " + list(enabled) + ",\n  \"disabled\": " + list(disabled) + "\n}\n");
+                    "{\n  \"enabled\": " + list(enabled) + ",\n  \"disabled\": " + list(disabled) +
+                        ",\n  \"mod_order\": " + list(g_app.mod_order) + "\n}\n");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3030,7 +3220,28 @@ void PlayTab() {
         std::scoped_lock lock{a.mutex};
         status = a.last_status;
     }
-    if (a.game_running) {
+    if (a.game_running && a.update_percent.load() >= 0) {
+        std::string version;
+        {
+            std::scoped_lock lock{a.mutex};
+            version = a.update_version;
+        }
+        const int percent = a.update_percent.load();
+        if (percent >= 100) {   // downloaded: its "done" line takes the line away (scripts/components.py progress)
+            if (version.empty())
+                ImGui::TextColored(kGreen, "%s", T("Actualización de OCTR descargada.", "OCTR update downloaded."));
+            else
+                ImGui::TextColored(kGreen, T("Actualización OCTR v%s descargada.", "OCTR update v%s downloaded."), version.c_str());
+        } else if (version.empty())
+            ImGui::TextColored(kYellow, "%s", T("Descargando actualización de OCTR...", "Downloading an OCTR update..."));
+        else
+            ImGui::TextColored(kYellow, T("Descargando actualización OCTR v%s", "Downloading OCTR update v%s"), version.c_str());
+        if (percent < 100) {
+            char overlay[16];
+            std::snprintf(overlay, sizeof overlay, "%d %%", percent);
+            ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
+        }
+    } else if (a.game_running) {
         ImGui::TextColored(kYellow, "%s", T("El juego está abierto. El primer arranque compila shaders y tarda un poco.",
                                             "The game is running. The first start compiles shaders and takes a while."));
     } else if (a.show_exit) {
@@ -3123,6 +3334,16 @@ std::string GameTemporal() {
         if (value == known) return value;
     if (game.Flag("fsr3", false)) return "fsr3";
     return game.Flag("fsr1", true) ? "fsr1" : "off";
+}
+
+/// The port's DLSS bridge (bin\sacredfire_dlss.dll, in the package); NVIDIA's runtime comes on first use.
+bool DlssBridgePresent() {
+    std::error_code ec;
+#ifdef _WIN32
+    return fs::is_regular_file(g_app.root / "bin/sacredfire_dlss.dll", ec);
+#else
+    return false;
+#endif
 }
 
 /// The separately distributed NGX bridge and NVIDIA runtime must both be installed.
@@ -3353,6 +3574,7 @@ void AspectRatioSettings() {
 /// Player 1's controller, the buttons the game shows, and split screen (Gamepad page).
 void ControllerSettings() {
     App& a = g_app;
+    const char* refresh_label = T("Buscar mandos", "Refresh");
     {
         std::scoped_lock lock{a.mutex};
         const std::string current = a.launcher.Get("gamepad");
@@ -3364,8 +3586,11 @@ void ControllerSettings() {
                 listed = true;
             }
         if (!listed) preview = a.launcher.Get("gamepad_name", current) + T(" (no conectado)", " (not connected)");
-        ImGui::SetNextItemWidth(ImGui::GetFontSize() * 22.0f);
-        if (ImGui::BeginCombo(FormLabel(T("Mando", "Controller")), preview.c_str())) {
+        const char* label = FormLabel(T("Mando", "Controller"));
+        const float available = ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x -
+                                LauncherUI::Table::ButtonWidth(refresh_label);
+        ImGui::SetNextItemWidth(std::max(1.0f, std::min(FormControlWidth(), available)));
+        if (ImGui::BeginCombo(label, preview.c_str())) {
             if (ImGui::Selectable(T("El primero conectado", "First connected"), current.empty())) {
                 a.launcher.Set("gamepad", "");
                 a.launcher.Set("gamepad_name", "");
@@ -3385,7 +3610,7 @@ void ControllerSettings() {
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(!a.probe_done && a.probe.joinable());
-    if (ImGui::Button(T("Buscar mandos", "Refresh"))) {
+    if (ImGui::Button(refresh_label)) {
         if (a.probe.joinable()) a.probe.join();
         StartProbe();
     }
@@ -3459,7 +3684,7 @@ void GraphicsSettings() {
         static constexpr Choice kRenderer[] = {{"Vulkan (shadPS4)", "Vulkan (shadPS4)", "shadps4"},
                                                {"Vulkan nativo", "Native Vulkan", "native"},
                                                #ifdef _WIN32
-                                               {"DirectX 11 (experimental)", "DirectX 11 (experimental)", "d3d11"},
+                                               {"DirectX 11", "DirectX 11", "d3d11"},
 #endif
         };
         if (GameChoiceCombo(T("Motor gráfico", "Graphics engine"), "renderer", kRenderer, "shadps4", 16.0f)) SaveGameIni();
@@ -3572,6 +3797,10 @@ void GraphicsSettings() {
         if (native && (temporal == "fsr3" || temporal == "fsr4")) {
             FormNote(T("FSR 3 y FSR 4 no funcionan con el motor nativo: se usa FSR 1.",
                        "FSR 3 and FSR 4 do not work with the native engine: FSR 1 is used."));
+        } else if (temporal == "dlss" && !DlssFilesPresent() && DlssBridgePresent()) {
+            // since 27/11 nvngx_dlss.dll is downloaded the first time DLSS is used (scripts/components.py)
+            FormNote(T("NVIDIA DLSS (59 MB) se descarga una sola vez al pulsar Jugar con DLSS elegido.",
+                       "NVIDIA DLSS (59 MB) is downloaded once, when you press Play with DLSS chosen."));
         } else if (temporal == "dlss" && !DlssFilesPresent()) {
             FormNote(T("DLSS necesita sacredfire_dlss.dll y nvngx_dlss.dll en la carpeta bin, "
                        "que no están en esta copia. Mientras falten, el juego no usa DLSS.",
@@ -4937,6 +5166,83 @@ void SetModOn(const PatchInfo& p, bool on) {
     WritePatchConfig(a.patch_enabled, a.patch_disabled);
 }
 
+/// The installed packages as the launch ranks them (scripts/mod_packages.py in_order): the player's order first,
+/// then the others by their id. Of two that change the same file, the first has it.
+std::vector<const PatchInfo*> RankedMods() {
+    std::vector<const PatchInfo*> list;
+    for (const auto& p : g_app.patches) if (VisibleMod(p) && !PackagePatchId(p).empty()) list.push_back(&p);
+    const auto& order = g_app.mod_order;
+    const auto place = [&](const PatchInfo* p) { return std::find(order.begin(), order.end(), PackagePatchId(*p)) - order.begin(); };
+    std::stable_sort(list.begin(), list.end(), [&](const PatchInfo* x, const PatchInfo* y) {
+        const auto i = place(x), j = place(y);
+        return i != j ? i < j : Lower(PackagePatchId(*x)) < Lower(PackagePatchId(*y));
+    });
+    return list;
+}
+
+/// Moves a package one place up (-1) or down (1) in that order.
+void MoveMod(const std::string& id, int by) {
+    std::vector<std::string> order;
+    for (const PatchInfo* p : RankedMods()) order.push_back(PackagePatchId(*p));
+    const auto at = std::find(order.begin(), order.end(), id);
+    const auto to = at - order.begin() + by;
+    if (at == order.end() || to < 0 || to >= std::ptrdiff_t(order.size())) return;
+    std::iter_swap(at, order.begin() + to);
+    g_app.mod_order = std::move(order);
+    WritePatchConfig(g_app.patch_enabled, g_app.patch_disabled);
+}
+
+/// What the last launch took from a mod (mod-state/conflicts.txt, scripts/mod_packages.py save_notes).
+struct ModClash { std::string mod, kind, other, files; int count = 0; };
+const std::vector<ModClash>& ModClashes() {
+    static std::vector<ModClash> list;
+    static std::string last;
+    static double next = 0;
+    if (ImGui::GetTime() < next) return list;
+    next = ImGui::GetTime() + 1.0;
+    std::error_code ec;
+    const fs::path path = g_app.data / L"mod-state" / L"conflicts.txt";
+    std::string text = fs::is_regular_file(path, ec) ? ReadText(path) : std::string();
+    if (text == last) return list;
+    last = text;
+    list.clear();
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        std::vector<std::string> f;
+        for (size_t i = at; i <= end;) {
+            const size_t tab = std::min(text.find('\t', i), end);
+            f.push_back(Trim(text.substr(i, tab - i)));
+            i = tab + 1;
+        }
+        if (f.size() >= 5) list.push_back({f[0], f[1], f[2], f[4], std::atoi(f[3].c_str())});
+        at = end + 1;
+    }
+    return list;
+}
+
+void ModClashLines(const std::string& id) {
+    for (const ModClash& c : ModClashes()) {
+        if (c.mod != id) continue;
+        char line[512];
+        if (c.kind == "files")
+            std::snprintf(line, sizeof line, T("Última partida: %d archivo(s) los puso «%s», que está más arriba. El resto de este mod se usó.",
+                          "Last launch: %d file(s) came from \"%s\", which is higher in the list. The rest of this mod was used."), c.count, c.other.c_str());
+        else if (c.kind == "needs")
+            std::snprintf(line, sizeof line, T("Última partida: no se cargó, porque necesita «%s».",
+                          "Last launch: not loaded, as it needs \"%s\"."), c.other.c_str());
+        else if (c.other.empty())
+            std::snprintf(line, sizeof line, "%s", T("Última partida: no se cargó; su código choca con el de otro mod o parche.",
+                          "Last launch: not loaded; its code clashes with another mod or patch."));
+        else
+            std::snprintf(line, sizeof line, T("Última partida: no se cargó; choca con «%s». Súbelo en la lista para darle prioridad.",
+                          "Last launch: not loaded; it clashes with \"%s\". Move it up in the list to give it priority."), c.other.c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, kYellow);
+        ImGui::TextWrapped("%s", line);
+        ImGui::PopStyleColor();
+        if (!c.files.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.files.c_str());
+    }
+}
+
 void ModHeading(const char* title) {
     if (g_font_heading) ImGui::PushFont(g_font_heading, ImGui::GetStyle().FontSizeBase * 1.12f);
     ImGui::TextUnformatted(title);
@@ -5100,7 +5406,8 @@ bool ModConfigureIcon() {
     return clicked;
 }
 
-bool ModCard(const PatchInfo& p) {
+/// rank, ranked: its place among the packages and how many there are (arrows with two or more); move: where it goes
+bool ModCard(const PatchInfo& p, int rank = 0, int ranked = 0, int* move = nullptr) {
     const bool package = !PackagePatchId(p).empty();
     bool on = ModIsOn(p), remove = false;
     ImGui::PushID(p.key.c_str());
@@ -5119,7 +5426,8 @@ bool ModCard(const PatchInfo& p) {
     const float right = ImGui::GetWindowContentRegionMax().x;
     static std::set<std::string> expanded;
     const bool details = expanded.count(p.key) != 0;
-    const float action_width = package ? (p.mod_options.empty()?76.0f:112.0f) : 32.0f;
+    const bool arrows = move && ranked > 1;
+    const float action_width = (package ? (p.mod_options.empty()?76.0f:112.0f) : 32.0f) + (arrows ? 72.0f : 0.0f);
     // A separate text child wraps long names/metadata without colliding with actions.
     ImGui::BeginChild("summary", ImVec2(std::max(80.0f,right-text_x-action_width-12),0), ImGuiChildFlags_AutoResizeY,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -5143,6 +5451,7 @@ bool ModCard(const PatchInfo& p) {
     const bool unlock = p.ini_key && std::strcmp(p.ini_key,"patch_unlock_all")==0;
     if (unlock) description = T("Desbloquea el contenido que el juego concede al cumplir sus condiciones, con el interruptor de las demos E3/PAX.",
                                "Unlocks what the game normally grants for meeting its unlock conditions, using the same switch as the E3/PAX demos.");
+    if (package && on) ModClashLines(PackagePatchId(p));
     if (details && description) ImGui::TextWrapped("%s",description);
     if (unlock && details) {
         ImGui::Spacing();
@@ -5171,6 +5480,19 @@ bool ModCard(const PatchInfo& p) {
     ImGui::SetCursorPos(ImVec2(right-action_width,top));
     if (package) {
         ImGui::BeginDisabled(g_app.game_running || !g_app.python);
+        if (arrows) for (const int by : {-1, 1}) {
+            ImGui::BeginDisabled(by < 0 ? rank == 0 : rank == ranked - 1);
+            if (ImGui::Button(by < 0 ? "##up" : "##down", ImVec2(32,25))) *move = by;
+            const ImVec2 r0=ImGui::GetItemRectMin();
+            const float x=r0.x+16, y=r0.y+12.5f, k=float(by);
+            const ImU32 arrow=ImGui::GetColorU32(ImGuiCol_Text);
+            ImGui::GetWindowDrawList()->AddLine({x-5,y-2.5f*k},{x,y+2.5f*k},arrow,1.6f);
+            ImGui::GetWindowDrawList()->AddLine({x,y+2.5f*k},{x+5,y-2.5f*k},arrow,1.6f);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Orden: si dos mods cambian el mismo archivo, se usa el del que está más arriba.",
+                                                                  "Order: when two mods change the same file, the one higher in the list is used."));
+            ImGui::EndDisabled();
+            ImGui::SameLine(0,4);
+        }
         if (!p.mod_options.empty()) {
             if(ModConfigureIcon()){g_mod_configuration.mod=p;g_mod_configuration.open=true;g_mod_configuration.advanced=false;}
             ImGui::SameLine(0,4);
@@ -5290,9 +5612,15 @@ void ModsTab() {
     ImGui::EndGroup();
     ImGui::Spacing();
     std::string remove_id, remove_hash;
-    for (const auto& p : a.patches) if (VisibleMod(p) && !p.ini_key) {
-        if (ModCard(p)) { remove_id=PackagePatchId(p); remove_hash=p.mod_hash; }
+    const auto ranked=RankedMods();
+    std::string move_id; int move_by=0;
+    for (size_t i=0;i<ranked.size();++i) {
+        int move=0;
+        if (ModCard(*ranked[i],int(i),int(ranked.size()),&move)) { remove_id=PackagePatchId(*ranked[i]); remove_hash=ranked[i]->mod_hash; }
+        if (move) { move_id=PackagePatchId(*ranked[i]); move_by=move; }
     }
+    for (const auto& p : a.patches) if (VisibleMod(p) && !p.ini_key && PackagePatchId(p).empty()) ModCard(p);
+    if (move_by) MoveMod(move_id,move_by);
     ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0.015f,0.13f,0.32f,0.82f));
     ImGui::PushStyleColor(ImGuiCol_Border,ImVec4(.18f,.29f,.44f,1));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,11);
@@ -6373,7 +6701,7 @@ void KeyboardTab() {    App& a = g_app;
         ImGui::TableSetupColumn(T("Acción", "Action"), ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableSetupColumn(T("Teclas", "Keys"), ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, RowButtonsWidth());
-        ImGui::TableHeadersRow();
+        table.Headers();
         for (int i = 0; i < int(std::size(kKeyInputs)); ++i) {
             const KeyInput& in = kKeyInputs[i];
             const std::string key = std::string("key.") + in.id;
@@ -6430,8 +6758,8 @@ void KeyboardTab() {    App& a = g_app;
         SaveGameIni();
     }
     ImGui::EndDisabled();
-    ImGui::TextColored(kGrey, "%s", T("Gris: tecla original. Las teclas van por su posición en el teclado.",
-                                      "Grey: default key. Keys go by their place on the keyboard."));
+    FormNote(T("Gris: tecla original. Las teclas van por su posición en el teclado.",
+               "Grey: default key. Keys go by their place on the keyboard."));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7166,7 +7494,9 @@ void GamepadTab() {
         const PadInput& in = kPadInputs[capturing];
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Border, kYellow);
-        ImGui::BeginChild("pad_assign_box", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+        // Measure the chooser even when it starts below the viewport.
+        ImGui::BeginChild("pad_assign_box", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY |
+                         ImGuiChildFlags_AlwaysAutoResize | ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(kYellow, "%s: %s", T("ASIGNAR BOTÓN PARA", "ASSIGN BUTTON FOR"), T(in.es, in.en));
         ImGui::TextColored(kGrey, "%s", T("Presiona cualquier botón o gatillo en tu mando, o haz clic en uno de abajo:",
@@ -7178,7 +7508,8 @@ void GamepadTab() {
         auto AddBtn = [&](const char* id, const char* label) {
             const float next_right = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x +
                                      ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2;
-            if (have_button && next_right <= ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x)
+            const float right = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x;
+            if (have_button && next_right <= right)
                 ImGui::SameLine();
             have_button = true;
             if (ImGui::Button(label)) {
@@ -7219,7 +7550,7 @@ void GamepadTab() {
         ImGui::TableSetupColumn(T("Acción", "Action"), ImGuiTableColumnFlags_WidthStretch, 1.2f);
         ImGui::TableSetupColumn(T("Botón asignado", "Assigned button"), ImGuiTableColumnFlags_WidthStretch, 1.4f);
         ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, RowButtonsWidth());
-        ImGui::TableHeadersRow();
+        table.Headers();
 
         for (int i = 0; i < int(std::size(kPadInputs)); ++i) {
             const PadInput& in = kPadInputs[i];
@@ -8116,10 +8447,10 @@ void ToolsDataPage() {
     ImGui::BeginDisabled(g_import.state == ImportState::Copying || a.game_running);
     if (ImGui::Button(T("Traer ajustes de otra instalación...", "Bring settings from another installation..."))) {
         if (const auto dir = PickFolder(a.hwnd, L"Otra instalación del port / Another installation of the port",
-                                        a.root.parent_path())) {
+                                        TopFolder(a.root).parent_path())) {
             std::error_code ec;
-            if (SettingsImport::IsUsedInstall(*dir) && !fs::equivalent(*dir, a.root, ec)) {
-                g_import.from = {*dir};
+            if (SettingsImport::IsUsedInstall(*dir) && !fs::equivalent(SettingsImport::DataOf(*dir), a.data, ec)) {
+                g_import.from = {SettingsImport::DataOf(*dir)};
                 g_import.choice = 0;
                 g_import.ask = true;
             } else {
@@ -8233,8 +8564,11 @@ void ToolsAboutPage() {
         const bool dlss = DlssFilesPresent();
         ImGui::TextColored(kGrey, "%s", dlss ? T("DLSS: archivos presentes (necesita una tarjeta NVIDIA RTX)",
                                                  "DLSS: files present (needs an NVIDIA RTX card)")
-                                             : T("DLSS: archivos no incluidos (se usa FSR 3)",
-                                                 "DLSS: files not included (FSR 3 is used)"));
+                                    : DlssBridgePresent()
+                                        ? T("DLSS: se descarga la primera vez que se usa (necesita una tarjeta NVIDIA RTX)",
+                                            "DLSS: downloaded the first time it is used (needs an NVIDIA RTX card)")
+                                        : T("DLSS: archivos no incluidos (se usa FSR 3)",
+                                            "DLSS: files not included (FSR 3 is used)"));
 
         ImGui::TextColored(kGrey, "%s", Fsr4FilesPresent()
                                             ? T("FSR 4: archivos presentes (necesita una gráfica con soporte INT8)",
@@ -8255,9 +8589,179 @@ void ToolsAboutPage() {
     if (a.python) ImGui::TextColored(kGrey, "Python: %s", a.python->description.c_str());
 }
 
+// ---- Tools > Content: the game's new tracks (scripts/content_cli.py, scripts/track_content.py) ----
+// Play downloads them before the game starts; this page scans them against the server's list (every
+// file read again whole) and, when one is missing, damaged or old, downloads it again.
+struct ContentRow {
+    std::string name, version, state;
+};
+struct ContentState {
+    std::mutex mutex;
+    bool busy = false, scanned = false, repairing = false, server = true, rescan = false;
+    std::vector<ContentRow> rows;
+    int problems = 0;
+    std::string message;
+    bool error = false;
+    fs::path progress;          // the percent file content_cli.py rewrites
+    std::string progress_text;  // its last reading
+    double progress_read = 0.0;
+};
+ContentState g_content;
+
+fs::path ContentFolder() {
+    const auto override = Env("BB_CONTENT_DIR");
+    if (!override.empty()) return TextPath(override);
+    // run.py and run.sh: BB_CONTENT_DIR = the data folder's content\ (0.9.9 and earlier on Windows: the port's,
+    // which was its data folder too)
+    return g_app.data / L"content";
+}
+
+void ContentRun(bool repair, bool keep_message = false) {
+    App& a = g_app;
+    if (!a.python) {
+        std::scoped_lock lock{g_content.mutex};
+        g_content.error = true;
+        g_content.message = T("Falta Python 3.", "Python 3 is missing.");
+        return;
+    }
+    const fs::path progress = a.data / L"content-progress.txt";
+    {
+        std::scoped_lock lock{g_content.mutex};
+        if (g_content.busy) return;
+        g_content.busy = true;
+        g_content.repairing = repair;
+        if (!keep_message) {
+            g_content.message.clear();
+            g_content.error = false;
+        }
+        g_content.progress = progress;
+        g_content.progress_text.clear();
+    }
+    std::error_code ec;
+    fs::remove(progress, ec);
+    const std::wstring cmd = Quote(a.python->exe) + L" " + a.python->args + L"-I -X utf8 " +
+                             Quote(WidePath(a.root / L"scripts" / L"content_cli.py")) + (repair ? L" repair" : L" scan") +
+                             L" --settings " + Quote(WidePath(GameIni())) + L" --content " + Quote(WidePath(ContentFolder())) +
+                             L" --progress " + Quote(WidePath(progress));
+    const std::wstring exe = a.python->exe;
+    const fs::path root = a.root;
+    std::thread([cmd, exe, root, repair] {
+        const Captured r = RunCaptured(exe, cmd, root, repair ? 3600000 : 600000);
+        std::string out = r.output;   // one JSON object, last
+        if (const auto line = out.rfind("\n{"); line != std::string::npos) out = out.substr(line + 1);
+        else if (const auto brace = out.find('{'); brace != std::string::npos) out = out.substr(brace);
+        std::vector<ContentRow> rows;
+        int problems = 0;
+        for (size_t at = out.find("{\"id\""); at != std::string::npos; at = out.find("{\"id\"", at + 1)) {
+            const std::string one = out.substr(at, out.find('}', at) - at + 1);
+            rows.push_back({JsonField(one, "name"), JsonField(one, "version"), JsonField(one, "state")});
+        }
+        JsonNumber(out, "problems", problems);
+        const std::string error = r.started ? JsonField(out, "error") : std::string("python");
+        std::scoped_lock lock{g_content.mutex};
+        g_content.busy = false;
+        g_content.error = !error.empty() || (!repair && out.find("\"tracks\"") == std::string::npos);
+        g_content.server = out.find("\"server\":false") == std::string::npos;
+        if (repair) {
+            g_content.message = g_content.error
+                ? T("No se pudo descargar todo el contenido. Revisa tu conexión (y que ningún antivirus o firewall "
+                    "bloquee el launcher) y vuelve a intentarlo.",
+                    "Not all the content could be downloaded. Check your connection (and that no antivirus or "
+                    "firewall blocks the launcher) and try again.")
+                : T("Contenido descargado de nuevo y comprobado.", "Content downloaded again and checked.");
+            if (!g_content.error) g_content.rescan = true;   // scanned again at once (ToolsContentPage)
+        } else if (g_content.error) {
+            g_content.scanned = false;
+            g_content.message = T("No se pudo leer la lista de contenido del servidor ni la copia guardada.",
+                                  "Neither the server's list of content nor the kept copy could be read.");
+        } else {
+            g_content.rows = std::move(rows);
+            g_content.problems = problems;
+            g_content.scanned = true;
+        }
+    }).detach();
+}
+
+void ToolsContentPage() {
+    App& a = g_app;
+    ContentState& c = g_content;
+    std::scoped_lock lock{c.mutex};
+    if (c.rescan && !c.busy) {
+        c.rescan = false;
+        c.mutex.unlock();
+        ContentRun(false, true);
+        c.mutex.lock();
+    }
+    FormSection(T("Contenido del juego", "Game content"));
+    FormNote(T("Las pistas nuevas se descargan del servidor al pulsar Jugar. Aquí puedes comprobar que están completas "
+               "y al día, y descargarlas de nuevo si algo está roto.",
+               "New tracks are downloaded from the server when you press Play. Here you can check that they are whole "
+               "and up to date, and download them again if something is broken."));
+    if (a.game_running) ImGui::TextColored(kYellow, "%s", T("Cierra el juego para comprobar el contenido.",
+                                                            "Close the game to check the content."));
+    ImGui::BeginDisabled(c.busy || a.game_running);
+    if (ImGui::Button(T("Escanear contenido", "Scan content"))) {
+        c.mutex.unlock();
+        ContentRun(false);
+        c.mutex.lock();
+    }
+    if (c.scanned && c.problems > 0) {
+        ImGui::SameLine();
+        if (ImGui::Button(T("Redescargar contenido", "Download content again"))) {
+            c.mutex.unlock();
+            ContentRun(true);
+            c.mutex.lock();
+        }
+    }
+    ImGui::EndDisabled();
+    if (c.busy) {
+        const double now = ImGui::GetTime();
+        if (now - c.progress_read > 0.2) {
+            c.progress_read = now;
+            c.progress_text = ReadText(c.progress);
+        }
+        // "scan 40" or "update 40 <version>" (scripts/content_cli.py --progress)
+        int percent = -1;
+        if (const auto space = c.progress_text.find(' '); space != std::string::npos)
+            percent = std::clamp(std::atoi(c.progress_text.c_str() + space + 1), 0, 100);
+        ImGui::TextColored(kYellow, "%s", c.repairing ? T("Descargando contenido...", "Downloading content...")
+                                                      : T("Comprobando archivos...", "Checking files..."));
+        if (percent >= 0) {
+            char overlay[16];
+            std::snprintf(overlay, sizeof overlay, "%d%%", percent);
+            ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
+        } else {
+            ImGui::ProgressBar(-1.0f * float(ImGui::GetTime()), ImVec2(-FLT_MIN, 0));
+        }
+    }
+    if (!c.message.empty()) ImGui::TextColored(c.error ? kRed : kGreen, "%s", c.message.c_str());
+    if (!c.scanned || c.busy) return;
+    if (!c.server)
+        FormNote(T("El servidor no respondió: se comprobó con la última lista guardada.",
+                   "The server did not answer: checked against the last list kept."));
+    if (c.rows.empty()) {
+        FormNote(T("El servidor no tiene contenido adicional ahora mismo.", "The server has no extra content right now."));
+        return;
+    }
+    // Counted, not named: a track the server added before its release would show up here by name.
+    int counts[4] = {};   // ok, not downloaded, old version, damaged
+    for (const auto& row : c.rows)
+        ++counts[row.state == "ok" ? 0 : row.state == "missing" ? 1 : row.state == "outdated" ? 2 : 3];
+    ImGui::Text(T("Paquetes de contenido adicional: %d", "Extra content packages: %d"), int(c.rows.size()));
+    const char* labels[4] = {T("Correctos", "OK"), T("Sin descargar", "Not downloaded"),
+                             T("Versión antigua", "Old version"), T("Dañados", "Damaged")};
+    for (int k = 0; k < 4; ++k)
+        if (counts[k]) {
+            ImGui::TextColored(k ? kRed : kGreen, "%s: %d", labels[k], counts[k]);
+        }
+    if (c.problems == 0)
+        ImGui::TextColored(kGreen, "%s", T("Todo el contenido está completo y al día.", "All content is whole and up to date."));
+}
+
 void ToolsTab() {
     if (!ImGui::BeginTabBar("tools_pages")) return;
     SettingsPage(T("Actualizaciones", "Updates"), UpdateSection);
+    SettingsPage(T("Contenido", "Content"), ToolsContentPage);
     SettingsPage(T("Datos y carpetas", "Data and folders"), ToolsDataPage);
     SettingsPage(T("Accesos directos", "Shortcuts"), ToolsShortcutsPage);
     SettingsPage(T("Idioma", "Language"), ToolsLanguagePage);
@@ -8534,9 +9038,13 @@ void Frame() {
     ImGui::PushStyleColor(ImGuiCol_TextLink, ImVec4(0.55f, 0.88f, 1.0f, 1.0f));
     if (ImGui::TextLink(T("Web oficial", "Official site"))) OpenInShell(fs::path(Widen(kSiteUrl)));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kSiteUrl);
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::TextColored(ImVec4(0.77f, 0.91f, 1.0f, 0.5f), "•");
-    ImGui::SameLine(0.0f, 6.0f);
+    const float links_right = ImGui::GetItemRectMax().x + 12.0f + ImGui::CalcTextSize("•").x +
+                              ImGui::CalcTextSize("GitHub").x;
+    if (links_right <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) {
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::TextColored(ImVec4(0.77f, 0.91f, 1.0f, 0.5f), "•");
+        ImGui::SameLine(0.0f, 6.0f);
+    }
     if (ImGui::TextLink("GitHub")) OpenInShell(fs::path(Widen(kPortRepoUrl)));
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", kPortRepoUrl);
     ImGui::PopStyleColor();

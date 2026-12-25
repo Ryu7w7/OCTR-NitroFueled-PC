@@ -41,10 +41,15 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         auto& slot = v.ports[size_t(key[5] - '1')];
         std::snprintf(slot.data(), slot.size(), "%s", value.c_str());
     } else if (key == "menu_language") {
+        const bool automatic = value.empty() || value == "auto";
         bool known = false;
-        const MenuLanguage language = MenuLanguageOf(value.c_str(), &known);
-        if (known) v.menu_language = language;
-        else std::printf("Settings: unknown menu_language '%s' (expected en, ru, es, fr, pt, de or it)\n", value.c_str());
+        const MenuLanguage language = automatic ? AutomaticMenuLanguage() : MenuLanguageOf(value.c_str(), &known);
+        if (automatic || known) {
+            v.menu_language = language;
+            v.automatic_menu_language = automatic;
+        } else {
+            std::printf("Settings: unknown menu_language '%s' (expected auto, en, ru, es, fr, pt, de or it)\n", value.c_str());
+        }
     } else if (key == "upscaler") {
         for (int u = 0; u < UpscalerCount; ++u) {
             if (value == UpscalerName(u)) {
@@ -73,8 +78,12 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.debug_view = std::clamp(i, 0, DebugViewCount - 1);
     } else if (key == "show_fps") {
         v.show_fps = i != 0;
+    } else if (key == "low_latency") {
+        v.low_latency = value == "boost" ? 2 : value == "off" ? 0 : value == "on" ? 1 : std::clamp(i, 0, 2);
     } else if (key == "show_ping") {
         v.show_ping = i != 0;
+    } else if (key == "room_closed") {
+        v.room_closed = i != 0;
     } else if (key == "voice_enabled") {
         v.voice_enabled = i != 0;
     } else if (key == "voice_open_mic") {
@@ -292,6 +301,61 @@ MenuLanguage MenuLanguageOf(const char* code, bool* ok) {
     return MenuLanguage::English;
 }
 
+// LANGUAGE can list several preferences, for example "ja:it_IT:en".
+static bool ResolveMenuLocale(const char* locale, MenuLanguage& result) {
+    if (!locale) return false;
+    std::string_view remaining{locale};
+    while (!remaining.empty()) {
+        const auto end = remaining.find(':');
+        const auto entry = remaining.substr(0, end);
+        const auto tag = entry.substr(0, entry.find_first_of("-_.@"));
+        if (tag.size() == 2) {
+            char code[3] = {tag[0], tag[1], 0};
+            for (char& c : code) {
+                if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+            }
+            bool known = false;
+            result = MenuLanguageOf(code, &known);
+            if (known) return true;
+        }
+        if (end == std::string_view::npos) break;
+        remaining.remove_prefix(end + 1);
+    }
+    return false;
+}
+
+// The Insert menu follows a chosen launcher language or the desktop UI.
+// Keep the resolved language separate from the preference written to disk.
+MenuLanguage AutomaticMenuLanguage() {
+    const char* locale = std::getenv("BB_MENU_LANGUAGE");
+    MenuLanguage result;
+    if (!locale || !*locale || !std::strcmp(locale, "auto")) {
+#ifdef _WIN32
+        // Windows regional date/number formatting can differ from its display language.
+        switch (PRIMARYLANGID(GetUserDefaultUILanguage())) {
+        case LANG_RUSSIAN: return MenuLanguage::Russian;
+        case LANG_SPANISH: return MenuLanguage::Spanish;
+        case LANG_FRENCH: return MenuLanguage::French;
+        case LANG_PORTUGUESE: return MenuLanguage::Portuguese;
+        case LANG_GERMAN: return MenuLanguage::German;
+        case LANG_ITALIAN: return MenuLanguage::Italian;
+        default: return MenuLanguage::English;
+        }
+#else
+        // The packaged runtime sets LC_ALL=C.UTF-8 for libc. Preserve the
+        // original desktop selection when that value was supplied by the wrapper.
+        locale = std::getenv("OCTR_ORIGINAL_LC_ALL");
+        if (!locale) locale = std::getenv("LC_ALL");
+        if (ResolveMenuLocale(locale, result)) return result;
+        for (const char* key : {"LC_MESSAGES", "LANG", "LANGUAGE"}) {
+            if (ResolveMenuLocale(std::getenv(key), result)) return result;
+        }
+        return MenuLanguage::English;
+#endif
+    }
+    return ResolveMenuLocale(locale, result) ? result : MenuLanguage::English;
+}
+
 static std::vector<std::pair<std::string, std::string>> Snapshot(const Values& v);
 static SettingsMap CurrentSettings() {
     const auto values = Snapshot(Get());
@@ -315,42 +379,8 @@ void Load() {
     for (int e = 0; e < EffectCount; ++e) {
         v.effects[e] = Effects[e].default_on;
     }
-    // bbport: the menu's language until one is chosen in it (menu_language in bbport.ini): the
-    // launcher's (BB_MENU_LANGUAGE), else the system's, as the launcher picks its own.
-    {
-        const char* lang = std::getenv("BB_MENU_LANGUAGE");
-        if (!lang || !*lang) {
-            for (const char* key : {"LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"}) {
-                if (const char* value = std::getenv(key); value && *value) {
-                    lang = value;
-                    break;
-                }
-            }
-        }
-        auto is = [&](char a, char b) {
-            return lang && (lang[0] == a || lang[0] == a - 32) && (lang[1] == b || lang[1] == b - 32);
-        };
-        v.menu_language = is('r', 'u')   ? MenuLanguage::Russian
-                          : is('e', 's') ? MenuLanguage::Spanish
-                          : is('f', 'r') ? MenuLanguage::French
-                          : is('p', 't') ? MenuLanguage::Portuguese
-                          : is('d', 'e') ? MenuLanguage::German
-                          : is('i', 't') ? MenuLanguage::Italian
-                                         : MenuLanguage::English;
-        // The launcher's own languages are English and Spanish: with English there and the game in
-        // French, Portuguese, German or Italian (BB_LANGUAGE, PS4 language ids), the menu follows the
-        // game until a language is chosen in the menu (menu_language in bbport.ini).
-        if (v.menu_language == MenuLanguage::English) {
-            if (const char* game = std::getenv("BB_LANGUAGE"); game && *game) {
-                const int id = std::atoi(game);
-                v.menu_language = (id == 2 || id == 22) ? MenuLanguage::French
-                                  : (id == 17 || id == 7) ? MenuLanguage::Portuguese
-                                  : id == 4             ? MenuLanguage::German
-                                  : id == 5             ? MenuLanguage::Italian
-                                                        : MenuLanguage::English;
-            }
-        }
-    }
+    v.automatic_menu_language = true;
+    v.menu_language = AutomaticMenuLanguage();
     if (FILE* file = std::fopen(Path(), "r")) {
         char line[256];
         while (std::fgets(line, sizeof(line), file)) {
@@ -380,7 +410,7 @@ void Load() {
     const std::pair<const char*, const char*> env_keys[] = {
         {"BB_FSR_SHARPNESS", "sharpness"},        {"BB_JITTER", "jitter"},
         {"BB_REACTIVE", "reactive"},              {"BB_REACTIVE_SCALE", "reactive_scale"},
-        {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
+        {"BB_LOW_LATENCY", "low_latency"},        {"BB_REACTIVE_THRESHOLD", "reactive_threshold"}, {"BB_REACTIVE_MAX", "reactive_max"},
         {"BB_UPSCALE_PRESET", "preset"},            {"BB_OBJECT_MOTION", "object_motion"},
     };
     for (const auto& [env, key] : env_keys) {
@@ -529,7 +559,7 @@ static std::vector<std::pair<std::string, std::string>> Snapshot(const Values& v
         }
     }
     put("split_auto", flag(v.split_auto));
-    put("menu_language", MenuLanguageCode(v.menu_language));
+    put("menu_language", v.automatic_menu_language ? "auto" : MenuLanguageCode(v.menu_language));
     put("upscaler", UpscalerName(v.upscaler));
     put("preset", std::to_string(v.preset.load()));
     put("sharpen", flag(v.sharpen));
@@ -543,6 +573,8 @@ static std::vector<std::pair<std::string, std::string>> Snapshot(const Values& v
     put("debug_view", std::to_string(v.debug_view.load()));
     put("show_fps", flag(v.show_fps));
     put("show_ping", flag(v.show_ping));
+    put("low_latency", v.low_latency == 2 ? "boost" : v.low_latency == 1 ? "on" : "off");
+    put("room_closed", flag(v.room_closed));
     put("voice_enabled", flag(v.voice_enabled));
     put("voice_open_mic", flag(v.voice_open_mic));
     put("voice_key", std::to_string(v.voice_key.load()));

@@ -103,6 +103,7 @@ private:
         s32 index;
         bool eop;
         u32 snapshot = 0; // bbport: the Direct3D 11 engine's copy of the buffer at the flip
+        u64 present_id = 0; // SacredFire: the flip's number (bbport_low_latency.h)
 
         operator bool() const noexcept {
             return frame != nullptr;

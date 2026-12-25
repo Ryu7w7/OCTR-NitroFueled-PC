@@ -3,6 +3,7 @@
 The runtime keeps Speed disabled in public matchmaking until server queues support it.
 """
 import argparse
+import os
 import hashlib
 import json
 import re
@@ -879,6 +880,10 @@ def ranking_stream_archive(game, dest, package_blob, project, replacements, resi
     sources = [resolve(Path(game) / 'archives' / (name + '.pak')) for name in source_names]
     fingerprint = hashlib.sha256()
     fingerprint.update(Path(__file__).read_bytes())
+    if (Path(__file__).parent / 'lobby_layout.py').is_file():  # Tacho
+        fingerprint.update((Path(__file__).parent / 'lobby_layout.py').read_bytes())
+    for extra in sorted((Path(__file__).parent).glob('lobby_card.py')) + sorted((Path(__file__).parent / 'tacho_card').glob('*.igz')):
+        fingerprint.update(extra.read_bytes())
     fingerprint.update(package_blob)
     fingerprint.update(repr(sorted(resident)).encode())
     for path in sources:
@@ -1036,9 +1041,10 @@ def rebuild(blob):
     g = Igz(blob)
     add_race_type(g)
     # The native selector consumes the same option/availability lists as other selectors.
-    # N.SANE MODE (index 3, private rooms only: src/runtime_nsane.c); BATTLE keeps index 2.
+    # N.SANE MODE (index 3, private rooms only: src/runtime_nsane.c), ELIMINATION (index 4, private rooms only:
+    # src/runtime_elimination.c); BATTLE keeps index 2.
     # In the game's language (scripts/octr_texts.py); the runtime knows them in both.
-    set_options(g, 0x1880, 0x18a8, tuple(map(tr, ('NORMAL', 'ITEMLESS', 'BATTLE', 'N.SANE MODE'))))
+    set_options(g, 0x1880, 0x18a8, tuple(map(tr, ('NORMAL', 'ITEMLESS', 'BATTLE', 'N.SANE MODE', 'ELIMINATION'))))
     return g.build()
 
 
@@ -1367,7 +1373,44 @@ def known_heroes(game):
     return ''
 
 
-def permanent_ui_package(game, out, patches, mapped):
+def screens_hidden(target, archive, guest, entries, screens):
+    """Tacho (lobby_card v5): the archive's copies of these screens (update.pak / update2.pak, which win over the
+    domain archives) made unfindable: their name hash in the table of contents (0x38 + 4 * index) changed, so the
+    game takes each domain's copy (the online menus' with the card buttons, the offline ones native)."""
+    if not screens:
+        return
+    # The table is sorted by hash and searched near hash // divider: the new hash is the old one + 1 (still between
+    # its neighbours, same place), not any other value (that broke the search: the game closed at the start screen).
+    size, patch_guest, ranges = archive_patch.read(target)
+    with open(resolve(archive), 'rb') as f:
+        count = struct.unpack_from('<I', f.read(0x38), 0xc)[0]
+        f.seek(0x38)
+        hashes = list(struct.unpack(f'<{count}I', f.read(4 * count)))
+    for screen in screens:
+        index = next((i for i, e in enumerate(entries) if e[0].lower() == (PACKAGE_PREFIX + screen).lower()), None)
+        if index is None:
+            continue
+        new = hashes[index] + 1
+        if index + 1 < count and new >= hashes[index + 1]:
+            raise ValueError('screens_hidden: no room for ' + screen)
+        ranges.append((0x38 + 4 * index, struct.pack('<I', new)))
+    archive_patch.write(target, archive, patch_guest, ranges)
+
+
+
+def tacho_online_menu_original():
+    """Options > Graphics "Online Menu: Original" (gpu/shim/bbport_graphics_tab.cpp; src/runtime_tacho_options.c keeps
+    it in tacho_options.txt beside the saves): the online menus as the game has them, without Tacho's card buttons
+    and lobby layout. The default: Tacho's are for the players who choose them (online_menu_classic=0)."""
+    progress = os.environ.get('BB_PROGRESS_DIR') or os.environ.get('BB_USER_DIR') or ''
+    path = os.path.join(progress, 'tacho_options.txt') if progress else ''
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return not any(line.strip().replace(' ', '') == 'online_menu_classic=0' for line in f)
+    except OSError:
+        return True
+
+def permanent_ui_package(game, out, patches, mapped, extra_rows=()):
     """Let the native permanent chunk own UI definitions and their dependencies."""
     from contextlib import ExitStack
     from graphics_tab import Archive
@@ -1426,7 +1469,7 @@ def permanent_ui_package(game, out, patches, mapped):
                     dependency = 'materialinstances/' + dependency.removeprefix('<build>materials/')
                 pending.append(dependency)
         permanent = package_with_rows(read(permanent_path),
-                                      [(kinds[path], path) for path in sorted(needed)])
+                                      [(kinds[path], path) for path in sorted(needed)] + list(extra_rows))
         archive, index = files[permanent_path]
         guest = '/app0/archives/' + Path(archive.f.name).name
         target = out / 'permanent-ui.bbpatch'
@@ -1454,6 +1497,14 @@ def prepare(game, out, elf, bases):
     digest.update(str(out.resolve()).encode())
     digest.update(Path(elf).read_bytes())
     digest.update(('language:' + octr_texts.current_column()).encode())
+    # Tacho's menu choices change the output: Options > Graphics "Online Menu" and CNK's track order
+    digest.update(('original-menus:%d' % tacho_online_menu_original()).encode())
+    try:
+        import tacho_cnk
+        progress = os.environ.get('BB_PROGRESS_DIR') or os.environ.get('BB_USER_DIR') or ''
+        digest.update(('cnk-track-order:%s' % (progress and tacho_cnk.read_options(progress).get('track-order'))).encode())
+    except Exception:  # noqa: BLE001
+        pass
     here = Path(__file__).resolve().parent
     for source in sorted([*here.glob('*.py'), *(here / 'assets').rglob('*')]):
         if source.is_file():
@@ -1567,6 +1618,47 @@ def _prepare(game, out, elf, bases):
         main_index = next(i for i, e in enumerate(entries) if e[0].lower() == MAIN_LOBBY_ENTRY)
         main_native = current_entry(pak, entries, main_index, base)
         main_lobby = ranked_main_button(main_native)
+        original_menus = tacho_online_menu_original()
+        try:  # Tacho: botones secundarios arriba, los 3 principales en columna (lobby_layout.py)
+            if original_menus:
+                raise RuntimeError('original online menus chosen in Options > Graphics')
+            from lobby_layout import lobby_layout
+            main_lobby = lobby_layout(main_lobby)
+        except Exception as e:
+            print(f"Lobby layout: kept native layout ({e})")
+        card, card_screens, card_pages = None, {}, {}
+        try:  # Tacho: botones rectos solo en este menu (lobby_card.py)
+            if original_menus:
+                raise RuntimeError('original online menus chosen in Options > Graphics')
+            from lobby_card import card_assets, private_card, sub_card, use_card
+            card_files, card_rows = card_assets(game)
+            card_lobby, card_public, card_modes = private_card(lobby), sub_card(public_lobby), sub_card(payload)
+            main_lobby, card = use_card(main_lobby), (card_files, card_rows)
+            card_settings = sub_card(settings)  # Configurar partida (the pink panel)
+            lobby, public_lobby, payload, settings = card_lobby, card_public, card_modes, card_settings
+            mode_select = payload
+            # v4: the track select and the customization menus (online and offline: the copy's files go in the
+            # permanent package, below), their newest copies (update2)
+            # v5: only online. These files are shared with the offline menus (startscreen / hub domains); the
+            # update.pak / update2.pak copies (which win over the domains') are hidden (screens_online_only below)
+            # and each domain gets update2's version: the online one with the card buttons, the others native.
+            from lobby_card import ONLINE_PAGES, online_page
+            pages = ONLINE_PAGES
+            try:  # Crash Nitro Kart Restored's track order (scripts/tacho_cnk.py) owns the track select: left to it
+                import tacho_cnk
+                progress = os.environ.get('BB_PROGRESS_DIR') or os.environ.get('BB_USER_DIR') or ''
+                if progress and tacho_cnk.read_options(progress).get('track-order'):
+                    pages = tuple(p for p in ONLINE_PAGES if 'levelselect' not in p.lower())
+            except Exception as error:  # noqa: BLE001
+                print(f"Lobby card: CNK options not read ({error})")
+            for screen in pages:
+                screen_index = next(i for i, e in enumerate(entries) if e[0].lower() == (PACKAGE_PREFIX + screen).lower())
+                native_screen = current_entry(pak, entries, screen_index, base)
+                card_pages[screen] = (native_screen, online_page(screen, native_screen))
+            print(f"Lobby card: {len(card_files)} files of Menu_ButtonCard, {len(card_pages)} online-only screens")
+        except Exception as e:
+            print(f"Lobby card: kept native buttons ({e})")
+            card, card_screens, card_pages = None, {}, {}
         hof_index = next(i for i, e in enumerate(entries) if e[0].lower().endswith('/ui/octane_leaderboards.igz'))
         hof_ui = hall_of_fame.leaderboard(current_entry(pak, entries, hof_index, base))
         hof_languages = {}
@@ -1598,10 +1690,18 @@ def _prepare(game, out, elf, bases):
             ('texture', path.lower()) for path in (
                 RANKED_BACKGROUND_TEXTURE, HOF_BACKGROUND_TEXTURE, menu_icon('hof')[2],
                 *(tier_icon(mode, tier)[2] for mode, tier in LOBBY_ICONS))])
+        # Tacho (v4): the copy (Menu_ButtonCard) is owned by the permanent package, as the native button
+        # (Menu_ButtonWithIcon): permanent_ui_package below
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     _, mapped = records()
     mapped = dict(mapped)
+    try:  # Tacho: the Sound page's "Menu music" streams (src/runtime_menu_music.c)
+        import tacho_cnk
+        for relative, source in tacho_cnk.menu_music(out).items():
+            mapped.setdefault(relative, source)
+    except (OSError, ValueError, KeyError, ImportError) as error:
+        print(f"Menu music: only the game's own ({error})")
     race_package = package_with_rows(race_package, [
         ('material_instances', LOBBY_MEMBERS_MATERIALS_ENTRY.removeprefix(PACKAGE_PREFIX)),
         ('gui_project', 'ui/octane_aar_wumpaonly.igz'),
@@ -1671,10 +1771,14 @@ def _prepare(game, out, elf, bases):
     tier_assets[hall_of_fame.PATH] = hof_ui
     mode_archive = out / 'octane_lobby_modeselect.pak'
     ranking_stream_archive(game, mode_archive, package, 'octane_lobby_modeselect',
-                           {MODE_SELECT_ENTRY.removeprefix(PACKAGE_PREFIX): mode_select})
+                           {MODE_SELECT_ENTRY.removeprefix(PACKAGE_PREFIX): mode_select,
+                            **({k.lower(): v for k, v in card[0].items()} if card else {})})  # Tacho: lobby_card
     mapped.setdefault('archives/' + mode_archive.name, mode_archive)
     menu_assets = {k.lower(): v for k, v in menu_asset_replacements().items()}
     menu_assets[QUICK_ICON_TEXTURE.lower()] = quick_icon_texture()
+    if card:
+        menu_assets.update({k.lower(): v for k, v in card[0].items()})
+        tier_assets.update(card[0])
     domain_pak = resolve(Path(game) / 'archives/juicedomain_onlinemenus.pak')
     ranked_texture = lobby_background_texture(domain_pak, 'ranked')
     menu_assets[RANKED_BACKGROUND_TEXTURE.lower()] = ranked_texture
@@ -1724,11 +1828,12 @@ def _prepare(game, out, elf, bases):
                                        race_package_index: race_package,
                                        settings_index: settings, ranking_index: ranking, ranking_ui_index: ranking_ui,
                                        lobby_root_index: lobby_root, music_index: music, public_index: public_lobby, public_root_index: public_root, main_root_index: main_root,
-                                       lobby_members_index: lobby_members}, base,
+                                       lobby_members_index: lobby_members, **card_screens}, base,
                                       override={index, race_ui_index, cup_ui_index, score_graph_index, settings_index, ranking_ui_index, lobby_index, public_index, main_index,
                                                 main_material_index,
-                                                 lobby_members_index})
+                                                 lobby_members_index, *card_screens})
     patches[guest] = target
+    screens_hidden(target, pak, guest, entries, card_pages)
 
     # Patch the native material file before the Ranked button resolves its new export.
     domain_guest = '/app0/archives/juicedomain_onlinemenus.pak'
@@ -1763,9 +1868,34 @@ def _prepare(game, out, elf, bases):
         print("Online: Octane_LobbyMembers domain patch carries native Ranked materials")
     except Exception as e:
         print(f"Online: members panel left fully native ({e})")
+    if card:  # Tacho: la lista de amigos (invitar) con el diseno recto (lobby_card.py)
+        try:
+            from lobby_card import friend_list_card
+            domain_replacements.update(friend_list_card(domain_pak, domain_entries))
+            print("Lobby card: friend list")
+        except Exception as e:
+            print(f"Lobby card: native friend list ({e})")
+    for screen, (_native, carded) in card_pages.items():  # Tacho: the online copies with the card buttons
+        domain_replacements[next(i for i, e in enumerate(domain_entries)
+                                 if e[0].lower() == (PACKAGE_PREFIX + screen).lower())] = carded
     archive_patch.write_entries_patch(stale_domain, domain_pak, domain_guest,
                                       domain_replacements, patches.get(domain_guest))
     patches[domain_guest] = stale_domain
+    for offline in ('juicedomain_startscreen', 'juicedomain_hub'):  # Tacho: the offline copies, native (update2's)
+        offline_pak = resolve(Path(game) / 'archives' / (offline + '.pak'))
+        offline_entries = iga.pak_entries(offline_pak)
+        offline_guest = '/app0/archives/' + offline + '.pak'
+        offline_replacements = {}
+        for screen, (native_screen, _carded) in card_pages.items():
+            at = next((i for i, e in enumerate(offline_entries)
+                       if e[0].lower() == (PACKAGE_PREFIX + screen).lower()), None)
+            if at is not None:
+                offline_replacements[at] = native_screen
+        if offline_replacements:
+            offline_target = out / ('tacho-' + offline + '.bbpatch')
+            archive_patch.write_entries_patch(offline_target, offline_pak, offline_guest, offline_replacements,
+                                              patches.get(offline_guest), override=set(offline_replacements))
+            patches[offline_guest] = offline_target
 
     label_pak = resolve(Path(game) / 'archives/update.pak')
     label_entries = iga.pak_entries(label_pak)
@@ -1800,6 +1930,7 @@ def _prepare(game, out, elf, bases):
     replacements[update_material_index] = clone_lobby_materials(
         current_entry(label_pak, label_entries, update_material_index, label_base))
     replacements[member_material_index] = member_materials
+    label_over = {update_material_index}
     with label_pak.open('rb') as f:
         music_index = next(i for i, e in enumerate(label_entries) if e[0].lower() == RACE_MUSIC_ENTRY)
         replacements[music_index] = team_finish_sounds(iga.read_entry(f, *label_entries[music_index][1:]))
@@ -1811,16 +1942,24 @@ def _prepare(game, out, elf, bases):
         replacements[start_index] = private_start_button(iga.read_entry(f, *label_entries[start_index][1:]))
         root_index = next(i for i, e in enumerate(label_entries) if e[0].lower().endswith('/octane_lobby_privategame_root.igz'))
         replacements[root_index] = team_selector_callback(iga.read_entry(f, *label_entries[root_index][1:]))
+        if card:  # Tacho: update.pak trae la lista de amigos mas nueva (la que usa el juego)
+            try:
+                from lobby_card import FRIENDS, friend_list
+                friends_index = next(i for i, e in enumerate(label_entries) if e[0].lower() == FRIENDS)
+                replacements[friends_index] = friend_list(current_entry(label_pak, label_entries, friends_index, label_base))
+                label_over.add(friends_index)   # over a 21:9 or 32:9 layout's copy
+            except Exception as e:
+                print(f"Lobby card: native friend list in update.pak ({e})")
         timer_index = next(i for i, e in enumerate(label_entries) if e[0].lower() == TIMER_ENTRY)
         replacements[timer_index] = cup_timer(iga.read_entry(f, *label_entries[timer_index][1:]))
         for name, specification in CUP_GRAPHS.items():
             path = 'temporary/octane/data/ps4/output/vsc/ui/' + name + '.igz'
             index = next(i for i, e in enumerate(label_entries) if e[0].lower() == path)
             replacements[index] = cup_route(iga.read_entry(f, *label_entries[index][1:]), specification)
-    archive_patch.write_entries_patch(target, label_pak, guest, replacements, label_base,
-                                      override={update_material_index})
+    archive_patch.write_entries_patch(target, label_pak, guest, replacements, label_base, override=label_over)
     patches[guest] = target
-    permanent_ui_package(game, out, patches, mapped)
+    screens_hidden(target, label_pak, guest, label_entries, card_pages)
+    permanent_ui_package(game, out, patches, mapped, card[1] if card else ())  # Tacho: + Menu_ButtonCard
     file_map(game, out / 'cup-files.map', out / 'cup-file-dirs',
              [(Path(relative), source) for relative, source in mapped.items()])
     return list(patches.values()), f'{site:x}'

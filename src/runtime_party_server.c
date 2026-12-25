@@ -20,6 +20,8 @@
 #include "runtime_http.h"
 #include "runtime_json.h"
 #include "runtime_np_online.h"
+#include "runtime_friends.h"
+#include "runtime_party_room.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -37,7 +39,7 @@ static unsigned long long seen_generation;
 static int pending_promote;       /* a promotion arrived while a race was frozen */
 static int was_racing;            /* last tick saw a race running */
 static char deferred_successor[24]; /* host: successor to promote once the race ends */
-static int matchmaking_mode;           /* this session backs a matchmaking queue, not a private room */
+static enum { PARTY_PRIVATE, PARTY_QUEUE_GROUP, PARTY_QUEUE_SOLO } matchmaking_mode;
 static int matchmaking_host_lost_done; /* requeue once when the queue's host disappears */
 
 /* The members poll runs on a thread of its own. runtime_party_server_tick runs on lobby frames and online race frames;
@@ -48,6 +50,15 @@ static int matchmaking_host_lost_done; /* requeue once when the queue's host dis
 static int poll_busy, poll_ready;
 static uint64_t poll_next;
 static char poll_target[512], poll_reply[2048];
+/* Session names are reusable. A private-room poll may arrive after a
+ * search starts, even when both sessions have the same name. */
+static uint64_t poll_epoch, poll_started_epoch;
+static void invalidate_members_locked(void) {
+    ++poll_epoch;
+    poll_ready=0;
+    poll_next=0;
+    /* The one outstanding worker owns poll_busy until it finishes. */
+}
 
 static void *poll_members(void *unused) {
     (void)unused;
@@ -58,7 +69,7 @@ static void *poll_members(void *unused) {
     body[0] = 0;
     const int status = runtime_ryunet_request("GET", target, body, sizeof body);
     pthread_mutex_lock(&lock);
-    if (status == 200) {
+    if (status == 200 && poll_started_epoch==poll_epoch) {
         memcpy(poll_reply, body, sizeof poll_reply);
         poll_reply[sizeof poll_reply - 1] = 0;
         poll_ready = 1;
@@ -69,6 +80,117 @@ static void *poll_members(void *unused) {
 }
 
 int runtime_party_server_enabled(void) { return enabled; }
+
+/* ---- Closed rooms and kicks (server: party_session.go partyAdmit / partySetClosed / partyKick) ----
+ * want_closed: the player's choice (the menu's Room tab, kept in the settings): their own session takes invited
+ * players only. room_closed: as the server last said. kicked_seen: this player's name is in the "kicked" list of
+ * the session it is in (the host sent it away): handled once per session. */
+static int want_closed, room_closed, kicked_seen;
+static char kicked_by[24];
+static uint64_t kicked_at_ms; /* runtime_wait_clock / 1e6 when the kick was acted on, 0 never */
+
+struct Post {
+    char target[512];
+    const char *what;
+};
+
+static void *post_job(void *arg) {
+    struct Post *job = arg;
+    char body[256];
+    const int status = runtime_ryunet_request("POST", job->target, body, sizeof body);
+    fprintf(stderr, "Party server: %s status=%d\n", job->what, status);
+    free(job);
+    return NULL;
+}
+
+/* A POST on a thread of its own: the callers are the menu's thread and the game's. */
+static void post_async(const char *target, const char *what) {
+    struct Post *job = calloc(1, sizeof *job);
+    pthread_t worker;
+    if (!job) return;
+    snprintf(job->target, sizeof job->target, "%s", target);
+    job->what = what;
+    if (pthread_create(&worker, NULL, post_job, job)) {
+        free(job);
+        return;
+    }
+    pthread_detach(worker);
+}
+
+/* Our own session: the one we created and still own. */
+static int own_session_locked(void) {
+    const char *me = runtime_np_get_online_name();
+    char own[96];
+    if (!me || !*me || !session_id[0]) return 0;
+    snprintf(own, sizeof own, "cusa13795-session-%s", me);
+    return !strcasecmp(session_id, own) && (!owner_name[0] || !strcasecmp(owner_name, me));
+}
+
+static void send_privacy(int closed) {
+    pthread_mutex_lock(&lock);
+    char target[512];
+    const int own = own_session_locked();
+    if (own) snprintf(target, sizeof target, "/v1/sessions/%s/privacy?name=%s&closed=%d", session_id, my_name, !!closed);
+    pthread_mutex_unlock(&lock);
+    if (own) post_async(target, closed ? "room closed (invited players only)" : "room open");
+}
+
+void runtime_party_server_set_closed(int closed) {
+    /* Kept even before the party server is enabled: the menu sends the saved choice once at start, which can
+     * come before runtime_party_server_init, and every session created later must still be closed (2026-12-02). */
+    pthread_mutex_lock(&lock);
+    const int changed = want_closed != !!closed;
+    want_closed = !!closed;
+    pthread_mutex_unlock(&lock);
+    if (changed) send_privacy(closed);
+}
+
+int runtime_party_server_room_host(int *closed) {
+    if (!enabled) return 0;
+    pthread_mutex_lock(&lock);
+    const int own = own_session_locked();
+    if (closed) *closed = room_closed;
+    pthread_mutex_unlock(&lock);
+    return own;
+}
+
+int runtime_party_server_kick(const char *who) {
+    if (!enabled || !who || !*who) return 0;
+    for (const char *c = who; *c; ++c)
+        if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') || *c == '_' || *c == '-'))
+            return 0;
+    pthread_mutex_lock(&lock);
+    char target[512];
+    const int own = own_session_locked() && strcasecmp(who, my_name);
+    if (own) snprintf(target, sizeof target, "/v1/sessions/%s/kick?name=%s&who=%s", session_id, my_name, who);
+    pthread_mutex_unlock(&lock);
+    if (!own) return 0;
+    fprintf(stderr, "Party server: kicking %s from our room\n", who);
+    post_async(target, "kick");
+    return 1;
+}
+
+int runtime_party_server_admit(const char *sid) {
+    if (!enabled || !sid || !*sid) return 0;
+    const char *me = runtime_np_get_online_name();
+    if (!me || !*me) return 0;
+    char target[512], body[256];
+    snprintf(target, sizeof target, "/v1/sessions/%s/admit?name=%s", sid, me);
+    const int status = runtime_ryunet_request("GET", target, body, sizeof body);
+    fprintf(stderr, "Party server: may %s join %s? status=%d %s\n", me, sid, status, status == 200 ? "" : body);
+    if (status != 403) return 0; /* yes, or no answer: the game's own join decides, as before */
+    if (strstr(body, "\"kicked\"")) return PARTY_REFUSED_KICKED;
+    if (strstr(body, "\"closed\"")) return PARTY_REFUSED_CLOSED;
+    if (strstr(body, "\"full\"")) return PARTY_REFUSED_FULL;
+    return 0; /* "signed request needed": an unregistered nickname, as before */
+}
+
+int runtime_party_server_kicked_recently(void) {
+    pthread_mutex_lock(&lock);
+    const uint64_t at = kicked_at_ms;
+    pthread_mutex_unlock(&lock);
+    return at && runtime_wait_clock() / 1000000ull - at < 12000; /* the server's cooldown is 10 s */
+}
 
 void runtime_party_server_init(void) {
     /* Server-backed parties are the default now. BB_PARTY_SERVER=0 remains as an escape hatch
@@ -121,10 +243,14 @@ int runtime_party_server_create(const char *sid) {
     }
     snprintf(my_name, sizeof my_name, "%s", me);
     snprintf(owner_name, sizeof owner_name, "%s", me); /* we just created it */
+    invalidate_members_locked();
     seen_generation = 0;
     pending_promote = 0;
+    kicked_seen = 0;
+    const int closed = want_closed;
     pthread_mutex_unlock(&lock);
     fprintf(stderr, "Party server: created %s\n", session_id);
+    if (closed) send_privacy(1); /* the player's choice, kept in the settings, for every room of theirs */
     return 1;
 }
 
@@ -137,6 +263,16 @@ int runtime_party_server_join(const char *sid) {
     snprintf(target, sizeof target, "/v1/sessions/%s/members?name=%s", sid, me);
     int status = runtime_ryunet_request("POST", target, body, sizeof body);
     fprintf(stderr, "Party server: join %s status=%d\n", me, status);
+    if (status == 403) {
+        /* refused (runtime_party_room.h): this player stays where it was, its own session kept */
+        fprintf(stderr, "Party server: the server refused the join: %s\n", body);
+        /* the game joins the host's party anyway (it ignores the 403): it leaves again as a kicked player does,
+         * and the takeover must not send it back meanwhile */
+        kicked_at_ms = runtime_wait_clock() / 1000000ull;
+        if (strstr(body, "\"kicked\"")) return -PARTY_REFUSED_KICKED;
+        if (strstr(body, "\"closed\"")) return -PARTY_REFUSED_CLOSED;
+        if (strstr(body, "\"full\"")) return -PARTY_REFUSED_FULL;
+    }
     /* The join response carries the session id; read it so guests poll the same id. */
     const char *id = runtime_json_field(body, "sessionId");
     pthread_mutex_lock(&lock);
@@ -149,6 +285,10 @@ int runtime_party_server_join(const char *sid) {
     }
     snprintf(my_name, sizeof my_name, "%s", me);
     owner_name[0] = 0; /* guest: learn the real owner from the first poll */
+    seen_generation = 0;
+    invalidate_members_locked();
+    kicked_seen = 0;
+    room_closed = 0;
     pthread_mutex_unlock(&lock);
     return status == 200;
 }
@@ -160,20 +300,26 @@ int runtime_party_server_join(const char *sid) {
 void runtime_party_server_matchmaking(int i_am_host, const char *host_name) {
     if (!enabled) return;
     pthread_mutex_lock(&lock);
-    matchmaking_mode = 1;
+    /* A guest leaving a private race can have no role and no peer yet.
+     * Never turn the previous private session into a queue by default. */
+    matchmaking_mode = PARTY_PRIVATE;
     matchmaking_host_lost_done = 0;
+    invalidate_members_locked();
     pthread_mutex_unlock(&lock);
+    char sid[96];
     if (i_am_host) {
         const char *me = runtime_np_get_online_name();
         if (!me || !*me) return;
-        char sid[96];
         snprintf(sid, sizeof sid, "cusa13795-session-%s", me);
-        runtime_party_server_create(sid); /* dedupes: keeps the private-room session if already active */
+        if (!runtime_party_server_create(sid)) return;
     } else if (host_name && *host_name) {
-        char sid[96];
         snprintf(sid, sizeof sid, "cusa13795-session-%s", host_name);
-        runtime_party_server_join(sid);
-    }
+        if (runtime_party_server_join(sid)!=1) return;
+    } else return;
+    pthread_mutex_lock(&lock);
+    if (!strcasecmp(sid,session_id))
+        matchmaking_mode = host_name && *host_name ? PARTY_QUEUE_GROUP : PARTY_QUEUE_SOLO;
+    pthread_mutex_unlock(&lock);
 }
 
 struct Leave {
@@ -200,7 +346,8 @@ void runtime_party_server_matchmaking_leave(int keep_party) {
     char sid[96], me[24];
     snprintf(sid, sizeof sid, "%s", session_id);
     snprintf(me, sizeof me, "%s", my_name);
-    matchmaking_mode = 0;
+    matchmaking_mode = PARTY_PRIVATE;
+    if (mm) invalidate_members_locked();
     pthread_mutex_unlock(&lock);
     if (keep_party || !mm || !sid[0] || !me[0]) return;
     struct Leave *job = calloc(1, sizeof *job);
@@ -291,17 +438,21 @@ void runtime_party_server_tick(void) {
     char sid[96], me[24];
     snprintf(sid, sizeof sid, "%s", session_id);
     snprintf(me, sizeof me, "%s", my_name);
+    const uint64_t epoch = poll_epoch;
     pthread_mutex_unlock(&lock);
     if (!sid[0] || !me[0]) return;
 
-    /* Poll is read-only HTTP: safe even during a race. Only the role flip below is gated. */
+    /* Share a start reference without any extra request. Queue parties
+     * receive their race timing through room-alive instead. */
     char target[512], body[sizeof poll_reply];
-    snprintf(target, sizeof target, "/v1/sessions/%s/members?name=%s", sid, me);
+    snprintf(target, sizeof target, "/v1/sessions/%s/members?name=%s&race=%d", sid, me, !!racing);
     const uint64_t now = runtime_wait_clock();
     pthread_mutex_lock(&lock);
+    if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
     const int start = !poll_busy && now >= poll_next;
     if (start) {
         poll_busy = 1;
+        poll_started_epoch = epoch;
         poll_next = now + POLL_INTERVAL_NS;
         snprintf(poll_target, sizeof poll_target, "%s", target);
     }
@@ -324,6 +475,12 @@ void runtime_party_server_tick(void) {
         pthread_attr_destroy(&attr);
     }
     if (!ready) return;
+    /* A reply about another session (a poll sent before we changed session: the host's room just before we
+     * were kicked, then our own) says nothing about this one: on 02/12 an old "kicked" closed our own room. */
+    const char *reply_id = runtime_json_field(body, "sessionId");
+    const size_t sid_len = strlen(sid);
+    if (reply_id && *reply_id == '"' && (strncasecmp(reply_id + 1, sid, sid_len) || reply_id[1 + sid_len] != '"'))
+        return;
 
     const char *owner = runtime_json_field(body, "owner");
     const char *gen = runtime_json_field(body, "generation");
@@ -337,7 +494,58 @@ void runtime_party_server_tick(void) {
     }
     int is_host = ownern[0] && !strcasecmp(ownern, me);   /* the server's owner is lower case */
 
+    /* The room's privacy, and whether its host sent us away: our name (lower case, as the server keeps names)
+     * in "kicked". Acted on once, never during a race (after it ends: the poll still says so). */
+    const char *closed_field = runtime_json_field(body, "closed");
+    const int closed_now = closed_field && !strncmp(closed_field, "true", 4);
+    int kicked_now = 0;
+    const char *list = strstr(body, "\"kicked\":[");
+    if (list && !is_host) {
+        char quoted[32];
+        size_t n = 0;
+        quoted[n++] = '"';
+        for (const char *c = me; *c && n + 2 < sizeof quoted; ++c)
+            quoted[n++] = (*c >= 'A' && *c <= 'Z') ? (char)(*c - 'A' + 'a') : *c;
+        quoted[n++] = '"';
+        quoted[n] = 0;
+        const char *end = strchr(list, ']');
+        const char *hit = strstr(list, quoted);
+        kicked_now = hit && end && hit < end;
+    }
     pthread_mutex_lock(&lock);
+    if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
+    room_closed = closed_now;
+    /* The host's own room says otherwise than its choice (a send lost, or the server restarted and revived it
+     * open): send the choice again, at most every 5 s. */
+    static uint64_t privacy_resent_ms;
+    const uint64_t now_ms = runtime_wait_clock() / 1000000ull;
+    const int resend = is_host && want_closed != closed_now && !strcasecmp(sid, session_id) &&
+                       now_ms - privacy_resent_ms > 5000;
+    if (resend) privacy_resent_ms = now_ms;
+    const int resend_closed = want_closed;
+    const int act_kick = kicked_now && !kicked_seen && !racing && !strcasecmp(sid, session_id);
+    if (act_kick) {
+        kicked_seen = 1;
+        kicked_at_ms = runtime_wait_clock() / 1000000ull;
+        snprintf(kicked_by, sizeof kicked_by, "%s", ownern);
+        session_id[0] = 0; /* out of it: no more polls, promotions or points for that session */
+        owner_name[0] = 0;
+    }
+    pthread_mutex_unlock(&lock);
+    if (resend) {
+        fprintf(stderr, "Party server: our room is %s on the server, sending our choice again\n",
+                closed_now ? "closed" : "open");
+        send_privacy(resend_closed);
+    }
+    if (act_kick) {
+        fprintf(stderr, "Party server: %s kicked us from %s: leaving the room\n", ownern, sid);
+        runtime_friends_notice(RF_EVENT_KICKED_OUT, ownern);
+        runtime_public_itemless_kicked();
+        return;
+    }
+
+    pthread_mutex_lock(&lock);
+    if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
     int changed = g != seen_generation;
     seen_generation = g;
     char prev_owner[24];
@@ -360,10 +568,11 @@ void runtime_party_server_tick(void) {
         /* This records the server owner. Native race transport promotion is handled separately. */
         /* A queue has no ctrRoom to push us: when the session owner changes away from the
          * host we were following, the survivor requeues in the same mode instead of bengong. */
-        if (mm && !mm_done && !racing && !runtime_public_found_room() &&
+        if (mm==PARTY_QUEUE_GROUP && !mm_done && !racing && !runtime_public_found_room() &&
             prev_owner[0] && ownern[0] &&
             strcasecmp(prev_owner, ownern)) {   /* "Ryu7w7" (ours) and "ryu7w7" (the server's) are one */
             pthread_mutex_lock(&lock);
+            if (epoch!=poll_epoch) { pthread_mutex_unlock(&lock); return; }
             matchmaking_host_lost_done = 1;
             pthread_mutex_unlock(&lock);
             fprintf(stderr, "Party server: queue host %s left (owner now %s), aborting queue\n",

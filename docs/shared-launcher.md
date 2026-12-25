@@ -67,7 +67,7 @@ copied to the XDG icon directory so they remain available after an AppImage unmo
 | Updates | Verified portable Windows ZIP | Verified AppImage; source/package-manager installs update externally |
 | EOS bridge | Windows executable | Native POSIX executable; same bridge protocol and UI |
 | NVIDIA DLSS | NGX DLL on supported NVIDIA RTX hardware | Native NGX shared library on supported NVIDIA RTX hardware |
-| D3D11 game renderer | Experimental | Unavailable; use Vulkan |
+| D3D11 game renderer | Yes | Unavailable; use Vulkan |
 | Minimize to tray | Native notification icon | Ayatana GLib tray on desktops with a StatusNotifier/AppIndicator host |
 | MangoHud, Linux validation and environment options | Not shown | Linux settings section |
 

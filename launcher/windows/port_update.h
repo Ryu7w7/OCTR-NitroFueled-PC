@@ -48,6 +48,13 @@ bool IsProtected(const std::filesystem::path& relative);
 /// The files of an unpacked package (relative paths), protected ones left out.
 std::vector<std::filesystem::path> PackageFiles(const std::filesystem::path& package);
 
+/// The absolute path in Windows' extended form (\\?\C:\...), without the 260-character limit. One already in it, or
+/// that has no absolute form, is returned as it is.
+std::filesystem::path LongPath(const std::filesystem::path& path);
+
+/// The last line with text of a program's output: of a Python traceback, the error itself.
+std::string LastLine(const std::string& output);
+
 /// Copies the package's files over the port. Each existing file is moved to rollback\<path>
 /// first (a running launcher can be moved, not overwritten); on any failure everything is put
 /// back and the error is returned. "" when done.
