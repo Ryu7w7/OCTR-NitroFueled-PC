@@ -1502,8 +1502,9 @@ int PrepareMerge(const fs::path& base, const fs::path& update, const fs::path& o
     std::string sources = PathText(fs::absolute(base)) + "\n" + PathText(fs::absolute(update)) + "\n";
     for (const auto& [from, to] : files) {
         std::error_code e2;
-        sources += std::to_string(fs::file_size(from, e2)) + " " +
-                   std::to_string(fs::last_write_time(from, e2).time_since_epoch().count()) + " " + PathText(to) + "\n";
+        // (long long: newer clang headers count file times in 128 bits, which to_string does not take)
+        const long long changed = fs::last_write_time(from, e2).time_since_epoch().count();
+        sources += std::to_string(fs::file_size(from, e2)) + " " + std::to_string(changed) + " " + PathText(to) + "\n";
     }
     if (merged && ReadText(marker) == sources) {
         WriteStdout("progress 1 Already merged");
