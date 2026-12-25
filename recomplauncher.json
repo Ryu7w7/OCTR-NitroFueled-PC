@@ -26,7 +26,8 @@
   },
   "start": {
     "program": ["Crash™ Team Racing Nitro-Fueled.exe", "CTR-NitroFueled-PC.exe", "SacredFire-x86_64.AppImage"],
-    "args": ["--game={install}/CUSA13795-1.21", "--play"]
+    "args": ["--game={install}/CUSA13795-1.21", "--play"],
+    "opens": "game"
   },
   "config": [
     {
@@ -118,5 +119,14 @@
   "actions": [
     { "id": "saves", "label": "Saves", "help": "Your save files.", "open": "saves" },
     { "id": "logs", "label": "Logs", "help": "The log of the last run (last_run.log).", "open": "logs" }
-  ]
+  ],
+  "system": {
+    "windows": {
+      "version": "10.0.18362",
+      "graphics": { "vulkan": "1.3" },
+      "minimum": { "os": "Windows 10 (1903+)/11 64-bit" }
+    },
+    "linux": { "graphics": { "vulkan": "1.3" }, "minimum": { "os": "Linux x86-64" } },
+    "minimum": { "gpu": "A Vulkan 1.3 GPU" }
+  }
 }
