@@ -86,6 +86,7 @@ enum {
 typedef void ABI level_fn(void *level);
 typedef void ABI spawn_fn(void *level, void *piece, int count);
 typedef void ABI statics_fn(void *manager, void *chunk);
+typedef void ABI box_fn(char *box, void *entity, void *chunk);
 typedef void ABI border_fn(char *component);
 typedef void *ABI solids_fn(void *physics, void *data, const float *place, int c);
 typedef void *ABI body_fn(void *out, void *physics, void *info, int mode);
@@ -136,6 +137,7 @@ static struct {
     level_fn *level_loaded;
     spawn_fn *spawn;
     statics_fn *statics;
+    box_fn *box_takes;
     body_fn *body;
     border_fn *border;
     solids_fn *solids;
@@ -199,8 +201,8 @@ static int lab_item = -1;               /* every racer is given this item, over 
 static float lab_deep = 3000;
 static float lab_speed = 1.0f, lab_fall;        /* so many seconds after getting to a track the player falls out of it */
 static int lab_laps;
-static float lab_quit;                   /* and "Quit" to the menu; then another race, on the next track of the list */
-static char lab_list[400];
+static float lab_quit;                   /* and at so many seconds another race, on the next track of the list */
+static char lab_list[1600];
 static int lab_races;
 static float lab_retry;                   /* "Retry" by itself at so many seconds of the first race */
 static float lab_stand, lab_out;          /* the player waits so far from the line, driven by nobody; no items until then */
@@ -405,12 +407,29 @@ static void add(float *v, struct world *w) {
     moved_objects++;
 }
 
+/* A track hides the parts of it that are not seen from where the kart is: boxes (COcclusionBox), which a trigger shows, take
+ * the things whose middle is in them (0xade1c0: the box, the thing, the piece it is in) as either is loaded, whatever track
+ * it is of. A box of another track took the road of the race's own one and it was never shown: karts on the sky
+ * (Hot Air Skyway, Barranco Wumpa; 2026-12-26). Here each box takes what is of its own track only */
+static struct { const char *box; int world; } boxes[4096];
+static int box_count, box_others;
+static void ABI box_takes(char *box, void *entity, void *chunk) {
+    if (count > 1) {
+        int of = 0, thing = 0;
+        for (int i = 0; i < box_count; i++) if (boxes[i].box == box) { of = boxes[i].world; break; }
+        for (int i = 1; i < count; i++) if (worlds[i].piece && RR_AT(worlds[i].piece, 0x58, void *) == chunk) thing = i;
+        if (of != thing) { box_others++; return; }
+    }
+    game.box_takes(box, entity, chunk);
+}
+
 /* what is not an entity and has a place of its own */
 static void move_object(void *object, struct world *w) {
     if (is_a(object, D_WAYPOINT)) add(&RR_AT(object, 0x10, float), w);
     else if (is_a(object, D_CAMERA_BASE)) add(&RR_AT(object, 0xc, float), w);
     else if (is_a(object, D_TRIGGER)) add(&RR_AT(object, 0x1c, float), w);
     else if (is_a(object, D_BOX)) {
+        if (box_count < (int)(sizeof boxes / sizeof *boxes)) boxes[box_count].box = object, boxes[box_count++].world = (int)(w - worlds);
         add(&RR_AT(object, 0x68, float), w);
         RR_AT(object, 0xa8, uint8_t) = 1;       /* _inverseMatrixDirty */
     }
@@ -739,13 +758,42 @@ static void pools_told(const char *when) {
     fflush(stdout);
 }
 
+/* The game's texts, each kept once (igStringPool: +0xc how many, +0x10 the lists, +0x18 how many lists, +0x24 its lock,
+ * +0x38 the memory they are in; a text: +0 the next one, +8 its users, +0x10 the letters). The memory was too small for
+ * several races of seven tracks (runtime_memory_pools.c). BB_CROSSWORLD_TEXTS=folder: all of them in a file (tests) */
+static void texts_told(const char *when) {
+    char *texts = rr_ptr(D_STRINGS), *pool = texts ? RR_AT(texts, 0x38, char *) : 0;
+    if (!pool || !runtime_memory_is_mapped((uintptr_t)pool, 0x80)) return;
+    printf("Crossworld: the game's texts, %s: %u, %.1f of %.1f MiB\n", when, RR_AT(texts, 0xc, uint32_t), (double)RR_AT(pool, 0x70, uint64_t) / 1048576,
+           (double)RR_AT(pool, 0x28, uint64_t) / 1048576);
+    const char *folder = getenv("BB_CROSSWORLD_TEXTS");
+    if (!folder || !*folder || !lab_level[0]) return;
+    static int n;
+    char path[600];
+    snprintf(path, sizeof path, "%s/%02d-%s.txt", folder, n++, when);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    int free_now = 0;
+    while (!__atomic_compare_exchange_n(&RR_AT(texts, 0x24, int32_t), &free_now, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) free_now = 0;
+    char **lists = RR_AT(texts, 0x10, char **);
+    for (uint32_t i = 0; i < RR_AT(texts, 0x18, uint32_t); i++)
+        for (char *t = lists[i]; t; t = RR_AT(t, 0, char *)) fprintf(f, "%d\t%s\n", RR_AT(t, 8, int32_t), t + 0x10);
+    __atomic_fetch_sub(&RR_AT(texts, 0x24, int32_t), 1, __ATOMIC_ACQ_REL);
+    fclose(f);
+}
+
 /* Until the next level is there: the ones of the race that was left */
 int runtime_crossworld_tracks(void) { return count; }
+
+static int seen_races;                  /* levels begun: a number for each race */
 
 static void ABI level_loaded(char *level) {
     game.level_loaded(level);
     printf("Crossworld: a level begins, %p\n", (void *)level);
     pools_told("a level begins");
+    texts_told("a level begins");
+    seen_races++;
+    box_others = 0;
     level_now = level, song_due = 0, shown_ready = 0, left = -1;
     const int last = count;
     count = moving = line_count = 0;
@@ -772,7 +820,7 @@ static void ABI level_loaded(char *level) {
     if (!room_race && mode_race) mode_race = 0;                     /* back in the lobby */
     if (!(drawn_count || at_random || room_race) || !name || strncmp(name, "octane/t", 8) || !zones || !pieces || !main_piece) return;
     const int again = last > 1 && !strcasecmp(before[0].zone, zone) && same_race(pieces);
-    if (!again) added_count = 0;
+    if (!again) added_count = box_count = 0;                   /* "Retry": the boxes are where they were put */
     if (!again && room_race) draw_room(zone);
     else if (!again && at_random) draw(zone, zones, level_memory(1) ? level_memory(1) - 100 : 1372), make_room(level_memory(0));
     snprintf(worlds[0].zone, sizeof worlds[0].zone, "%s", zone);
@@ -894,9 +942,11 @@ static char ABI package(void *loader, char **job) {
     const char done = game.package(loader, job);
     char *item = *job, *list = done && item ? RR_AT(item, 0x68, char *) : 0;
     const char *of = list ? RR_AT(item, 0x38, const char *) : 0;
-    if (of && has(of, "/maps/") && !(portal.piece && has(of, PORTAL_TRACK))) one_of_each_script(of, RR_AT(list, 0x38, file_pair *), RR_AT(list, 0x28, int32_t));
+    /* only the portal's own piece: a race that begins on its track, right after another race, is not cut down */
+    const int portals = list && portal.piece && has(of, PORTAL_TRACK) && RR_AT(portal.piece, 0x58, char *) == item;
+    if (of && has(of, "/maps/") && !portals) one_of_each_script(of, RR_AT(list, 0x38, file_pair *), RR_AT(list, 0x28, int32_t));
     const int pictures = list && portal.pictures && RR_AT(portal.pictures, 0x58, char *) == item;
-    if (!list || !(pictures || (portal.piece && has(RR_AT(item, 0x38, const char *), PORTAL_TRACK)))) return done;
+    if (!list || !(pictures || portals)) return done;
     file_pair *files = RR_AT(list, 0x38, file_pair *);
     const int n = RR_AT(list, 0x28, int32_t);
     if (pictures && portal.asked++ > 2) {                           /* no memory for them, or one is missing: the race goes without */
@@ -1036,6 +1086,32 @@ static void draw_only(int world) {
     printf("Crossworld: drawing %s (models:", worlds[world].zone);
     for (int w = 0; w < count; w++) printf(" %d", n[w]);
     printf(", others %d; %d known)\n", n[WORLDS], models.count);
+}
+
+/* Players had only the sky of a track (2026-12-26, see box_takes): two seconds after a track comes on the screen, how many
+ * of its models are there to be drawn. One that is hidden as another track's is shown again */
+static void track_told(void) {
+    static int of = -1, races;
+    static float since;
+    const float clock = rr_race_clock();
+    if (of != shown || races != seen_races) { of = shown, races = seen_races, since = clock < 0 ? 0 : clock; return; }
+    if (since < 0 || clock < since + 2) return;
+    since = -1;
+    int n = 0, on = 0, ours = 0, others = 0, boxed = 0;
+    char *entry = models.scene ? RR_AT(models.scene, 0x20, char *) : 0;
+    const int all = entry ? RR_AT(models.scene, 0x10, int32_t) : 0;
+    for (int i = 0; i < all; i++, entry += 0x48) {
+        char *model = RR_AT(entry, 0, char *);
+        const unsigned at = model ? slot_of(model) : 0;
+        if (!model || !models.of[at].model || models.of[at].world != shown) continue;
+        const unsigned char byte = RR_AT(model, 0x20, uint8_t);
+        n++, on += !byte, ours += byte == NOT_HERE, others += byte && byte != NOT_HERE;
+        boxed += (RR_AT(model, 0x21, uint8_t) & 0xf) == 0xf;               /* a box that is not seen from here has it */
+        if (byte == NOT_HERE) RR_AT(model, 0x20, uint8_t) = 0;
+    }
+    printf("Crossworld: %.1f on %s: %d of its %d models are drawn, %d were hidden as another track's, %d by the game, %d by its boxes (%d in the scene)\n", clock,
+           worlds[shown].zone, on, n, ours, others, boxed, all);
+    fflush(stdout);
 }
 
 /* The first picture of a track took 0.1 s: all its textures and shapes went to the graphics card at once. Now they go a few
@@ -2547,6 +2623,18 @@ static void *lab_player(void) {
 }
 
 static void *find(size_t usa);
+
+/* The list's next track, round and round */
+static void lab_turn(void) {
+    static int turn;
+    int many = 1;
+    if (!lab_list[0]) return;
+    for (const char *q = lab_list; *q; q++) many += *q == ',';
+    const char *at = lab_list;
+    for (int n = turn++ % many; n > 0; n--) at = strchr(at, ',') + 1;
+    snprintf(lab_level, sizeof lab_level, "octane/%.*s/%.*s", (int)strcspn(at, ","), at, (int)strcspn(at, ","), at);
+}
+
 static void lab_tick(void) {
     static int step, wait, retried;
     char *g = rr_ptr(RR_D_GAME), *settings = rr_ptr(RR_D_RACE_SETTINGS), *frame = rr_ptr(RR_D_FRAME);
@@ -2559,15 +2647,7 @@ static void lab_tick(void) {
         if (!level || !player || strncmp(level, "octane/t", 8) == 0) { seen = 0; return; }
         if (++seen < 120) return;
         seen = 0;
-        for (const char *at = lab_list, *next = 0; lab_list[0]; at = next) {        /* the list's next one, round and round */
-            static int turn;
-            int n = 0, many = 1;
-            for (const char *q = lab_list; *q; q++) many += *q == ',';
-            for (at = lab_list; n < turn % many; n++) at = strchr(at, ',') + 1;
-            snprintf(lab_level, sizeof lab_level, "octane/%.*s/%.*s", (int)strcspn(at, ","), at, (int)strcspn(at, ","), at);
-            turn++, next = 0;
-            break;
-        }
+        lab_turn();
         printf("Crossworld lab: in %s, asking for %s\n", level, lab_level);
         lab_game.set_mode(g, 1);
         RR_AT(settings, 0x10, uint8_t) = 1;         /* _wantAI */
@@ -2606,10 +2686,13 @@ static void lab_tick(void) {
         pools_told("retry");
         if (retry) retry();
     } else if (step == 3 && lab_quit > 0 && clock_was > lab_quit && (retried || lab_retry <= 0)) {
-        extern int runtime_online_mode_quit_race(void);
         pools_told("quit");
-        printf("Crossworld lab: quits: %d\n", runtime_online_mode_quit_race());
-        step = 0, clock_was = 0;
+        lab_turn();
+        printf("Crossworld lab: on to %s, race %d\n", lab_level, ++lab_races);
+        lab_game.set_map(lab_level);
+        lab_game.load_map();
+        step = 2, clock_was = 0, wait = 240;
+        if (frame) RR_AT(frame, 0x2c, float) = 1.0f;                /* three times as fast, the karts of the next race fell through its ground as it loaded */
         return;
     }
     if (step == 2 && clock_was > 1.0f) {
@@ -2692,6 +2775,7 @@ void runtime_crossworld_tick(void) {
         draw_only(shown);
         shown_ready = 1;
         pools_told(models.seen > 1 ? "the race begins" : "loaded");
+        if (models.seen == 1) texts_told("loaded"), printf("Crossworld: %d boxes, %d things kept out of another track's\n", box_count, box_others);
         fflush(stdout);
     }
     {
@@ -2701,7 +2785,7 @@ void runtime_crossworld_tick(void) {
         told = now;
     }
     if (left >= 0 && rr_race_clock() > left_until) left = -1;
-    if (shown_ready) draw_near();
+    if (shown_ready) draw_near(), track_told();
     if (worlds[0].line) stuck(), others_laps();
     void *kart = my_kart();
     char *racer = kart ? rr_racer_of(kart) : 0;
@@ -2879,7 +2963,7 @@ int runtime_crossworld_start(unsigned char *image, size_t size) {
     if (!ok) { puts("Crossworld: the ground's body is not made where expected: off"); return 0; }
     if (!hook(0xad1d10, (void (*)(void))level_loaded, &game.level_loaded) || !hook(0xade980, (void (*)(void))spawn, &game.spawn) ||
         !hook(0xd1aee0, (void (*)(void))border, &game.border) || !hook(0xa85530, (void (*)(void))solids, &game.solids) ||
-        !hook(0xa8db50, (void (*)(void))statics, &game.statics) || !hook(0xe9c820, (void (*)(void))build, &game.build) ||
+        !hook(0xa8db50, (void (*)(void))statics, &game.statics) || !hook(0xade1c0, (void (*)(void))box_takes, &game.box_takes) || !hook(0xe9c820, (void (*)(void))build, &game.build) ||
         !hook(0xe9a060, (void (*)(void))progress, &game.progress) ||
         !hook(0x9d2ec0, (void (*)(void))minimap_event, &game.minimap_event) ||
         !hook(0x22d640, (void (*)(void))package, &game.package) ||
