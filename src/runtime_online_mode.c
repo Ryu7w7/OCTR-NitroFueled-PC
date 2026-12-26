@@ -471,6 +471,15 @@ void runtime_online_mode_adopt(int mode) {
            mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : mode == 3 ? "ELIMINATION" : mode == 4 ? "CROSSWORLD" : "NORMAL");
 }
 
+void runtime_online_mode_private_keep(int mode) {
+    private_speed_selected = mode == 1;
+    private_nsane_selected = mode == 2;
+    private_elimination_selected = mode == 3;
+    private_crossworld_selected = mode == 4;
+    selector_mode_index = mode < 2 ? mode : mode + 1;       /* 2 is BATTLE there */
+    if (single_only(selector_mode_index)) private_cup_selected = 0, remote_cup_selected = -1;
+}
+
 int runtime_online_mode_private_speed(void) { return private_speed_selected; }
 int runtime_online_mode_itemless_collision(void) { return private_collision_selected; }
 int runtime_online_mode_private_nsane(void) { return private_nsane_selected; }
@@ -1126,9 +1135,14 @@ static void ABI load_private_map(const char *map, int reason) {
         !strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby");
     int next_mode = 0;
     if (race_manager && *race_manager) memcpy(&next_mode, (unsigned char *)*race_manager + 0xd40, 4);
-    private_single_race_active = map && !runtime_public_match_active() && is_private() && next_mode == 1 &&
+    /* A race whose mode the host has just confirmed is a private one, though the lobby's own flag may be gone already:
+     * without this a Crossworld race had no portals, and an Itemless one its boxes, for that player */
+    private_single_race_active = map && !runtime_public_match_active() && (is_private() || runtime_room_mode_race_frozen()) && next_mode == 1 &&
         strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby") &&
         strcasecmp(map, "octane/octane_startscreen/octane_startscreen");
+    if (!lobby && map && !runtime_public_match_active() && (is_private() || runtime_room_mode_race_frozen()))
+        printf("Native private race: private %d, confirmed %d, race mode %d, %s\n", is_private(), runtime_room_mode_race_frozen(), next_mode,
+               runtime_room_mode_following() ? "a guest" : runtime_party_hosting() ? "the host" : "neither host nor guest");
     runtime_crossworld_map_loading(private_single_race_active);
     if (private_single_race_active)
         printf("Native private race: loading %s mode=%s teams=%d\n", map,
@@ -1964,6 +1978,25 @@ static void capture_local_split(struct RaceIdentity *s,int lap) {
     s->splits.ticks[lap-1]=tick;
     s->splits.count=lap;
     pending_driver=s;
+}
+
+/* A player finished first with one lap too few on every game (race of 26/12, Hot Air Skyway). The game drops a lap
+ * when the kart goes back over the line: it takes one off +0x50 and clears +0x70, and the next time over the line only
+ * sets that again. Told as it happens, for the player of this PC. */
+static void trace_uncounted_laps(void) {
+    static unsigned char *last;
+    static int mark = 1, passed;
+    unsigned char *racer = NULL;
+    for (int i = 0; ranked_track_active && i < race_identity_count; ++i)
+        if (race_identity[i].report.self) racer = race_identity[i].racer;
+    if (!racer) { last = NULL; return; }
+    int now, lap;
+    memcpy(&now, racer + 0x50, 4);
+    memcpy(&lap, racer + 0x4c, 4);
+    if (racer == last && racer[0x70] != mark)
+        fprintf(stderr, "Ranked laps: %s at %.2f s: lap %d, times over the line %d (it was %d)\n",
+                racer[0x70] ? "over the line again, not counted as a lap," : "went back over the line", rr_race_clock(), lap, now, passed);
+    last = racer, mark = racer[0x70], passed = now;
 }
 
 /* Avoid taking networking locks from a native checkpoint callback. A
@@ -4194,6 +4227,7 @@ void runtime_online_mode_note_frame(void) {
     TIMED("team lobby", team_lobby_frame());
     if (runtime_online_mode_race_running()) {
         TIMED("race identity", snapshot_race_identity());
+        trace_uncounted_laps();
         TIMED("party server", runtime_party_server_tick());
     }
     if (pending_driver) publish_pending_split();

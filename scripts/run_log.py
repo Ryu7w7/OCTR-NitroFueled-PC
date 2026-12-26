@@ -13,6 +13,9 @@ class LogLimit:
     CRITICAL = re.compile(r'(?i)\b(crash|fatal|exception|corrupt|bailing|abort|assert|unhandled)|'
                           r'(?<!\d )\b(error|errors|failed|fails)\b|^---')
 
+    # a few lines per lap, and the only trace of a lap that was not counted: never thinned out
+    WHOLE = ('Ranked laps: ',)
+
     def __init__(self, written=0):
         self.seen = {}
         self.written = written  # an in-game restart appends to the same file
@@ -24,6 +27,8 @@ class LogLimit:
             count = self.seen.get(shape, 0) + 1
             if shape in self.seen or len(self.seen) < 50000:
                 self.seen[shape] = count
+            if line.startswith(self.WHOLE):
+                count = 1
             if count == self.SAME + 1:
                 line = f'(log: the next line keeps coming; from here only one in {self.EVERY} is kept)\n' + line
             elif count > self.SAME:
