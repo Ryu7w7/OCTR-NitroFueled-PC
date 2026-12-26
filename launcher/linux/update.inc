@@ -9,7 +9,7 @@ struct LinuxUpdate {
 bool UpdateBusy() { return g_linux_update.busy; }
 void StartUpdateInstall() {
     auto& u = g_linux_update;
-    if (u.busy || g_app.game_running || Env("APPIMAGE").empty()) return;
+    if (u.busy || g_app.game_running || Env("APPIMAGE").empty() || Env("RECOMPLAUNCHER") == "1") return;
     if (u.worker.joinable()) u.worker.join();
     const std::string release = u.release;
     if (release.empty()) return;
@@ -24,7 +24,7 @@ void StartUpdateInstall() {
 }
 void StartUpdateCheck(bool auto_install) {
     auto& u = g_linux_update;
-    if (u.busy) return;
+    if (u.busy || Env("RECOMPLAUNCHER") == "1") return;  // RecompLauncher installs the releases
     if (u.worker.joinable()) u.worker.join();
     const auto version = g_app.version;
     u.busy = true; u.auto_install = false; u.ready = false;
@@ -66,6 +66,10 @@ void UpdateBanner() {
 }
 void UpdateSection() {
     ImGui::SeparatorText(T("Actualizaciones", "Updates"));
+    if (Env("RECOMPLAUNCHER") == "1") {
+        ImGui::TextDisabled("%s", T("RecompLauncher mantiene el juego al día.", "RecompLauncher keeps this up to date."));
+        return;
+    }
     LauncherFlag("update_check", T("Buscar al abrir", "Check on startup"), true);
     if (!Env("APPIMAGE").empty()) LauncherFlag("update_auto", T("Descargar automáticamente", "Download automatically"), false);
     ImGui::BeginDisabled(UpdateBusy());

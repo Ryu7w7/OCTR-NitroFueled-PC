@@ -373,6 +373,8 @@ def main():
     (compat / 'sacredfire.exe').write_bytes(b'')
     write_text(compat / COMPAT_MARK, 'Only for updating from 0.9.9: the launcher removes this folder when it starts.\n')
     write_text(folder / 'LICENSE', (ROOT / 'LICENSE').read_text(encoding='utf-8'))
+    # RecompLauncher reads it from the top of the package, next to the launcher.
+    shutil.copy2(ROOT / 'recomplauncher.json', top)
     (folder / 'licenses').mkdir(exist_ok=True)
     (folder / 'licenses' / 'THIRD-PARTY.txt').write_bytes(
         third_party(dlls, python, bool(dlss_files)).encode('utf-8'))

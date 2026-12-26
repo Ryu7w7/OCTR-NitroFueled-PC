@@ -69,11 +69,13 @@ class Busy(OSError):
 
 
 def split(app):
-    """(top, data) of a program folder named app (the 1.0.0 layout); None for an older layout or a source tree."""
+    """(top, data) of a program folder named app (the 1.0.0 layout); None for an older layout or a source tree.
+    data is data\\ beside it, or RecompLauncher's data folder for this game when it starts the program."""
     app = Path(app).resolve()
     if app.name.lower() != 'app' or not (app / 'run.py').is_file():
         return None
-    return app.parent, app.parent / 'data'
+    recomplauncher = os.environ.get('RECOMPLAUNCHER_DATA')
+    return app.parent, Path(recomplauncher).resolve() if recomplauncher else app.parent / 'data'
 
 
 def _sha(path):
@@ -107,7 +109,7 @@ def _move(source, target, log, deadline=0.0):
         except OSError:
             log(f'Data folder: {source} kept (not empty)')
         return
-    log(f'Data folder: {source.name} kept at the top (data\\ already has one)')
+    log(f'Data folder: {source.name} kept at the top (the data folder already has one)')
 
 
 def _old_version(top):
@@ -277,7 +279,7 @@ def migrate(top, app, data, log=print, remove=recycle, wait=BUSY_SECONDS):
         if gone:
             log(f'Data folder: the old version\'s program ({gone} items) went to the Recycle Bin')
     if moved:
-        log('Data folder: moved into data\\: ' + ', '.join(moved))
+        log(f'Data folder: moved into {data.name}\\: ' + ', '.join(moved))
     return moved
 
 

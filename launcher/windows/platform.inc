@@ -1078,11 +1078,14 @@ void ReleaseGameProcess() {
     if (g_app.job_object) CloseHandle(g_app.job_object);
     g_app.job_object = nullptr;
 }
-/// The player's folder: BB_DATA_DIR; 1.0.0's data\ beside app\ (scripts/data_folder.py); else the port folder
-/// itself (0.9.9 and earlier, a source tree).
+/// The player's folder: BB_DATA_DIR; RecompLauncher's data folder for this game when it starts it
+/// (RECOMPLAUNCHER_DATA); 1.0.0's data\ beside app\ (scripts/data_folder.py); else the port folder itself (0.9.9 and
+/// earlier, a source tree).
 fs::path DataRoot(const fs::path& root) {
     const auto override = Env("BB_DATA_DIR");
     if (!override.empty()) return fs::absolute(TextPath(override));
+    const auto recomplauncher = Env("RECOMPLAUNCHER_DATA");
+    if (!recomplauncher.empty()) return fs::absolute(TextPath(recomplauncher));
     const fs::path top = TopFolder(root);
     return top == root ? root : top / L"data";
 }
