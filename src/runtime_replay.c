@@ -13,6 +13,7 @@
 #include "runtime_replay.h"
 #include "runtime_replay_internal.h"
 #include "runtime_replay_list.h"
+#include "runtime_item_watch.h"
 #include "runtime.h"
 
 #include <dirent.h>
@@ -66,6 +67,7 @@ enum {
 /* ---- state ---- */
 #define RR_MADE 32
 #define RR_CRATES 12
+#define RR_MASKS 16
 static struct {
     struct rr_header header;
     struct rr_frame *frames;
@@ -84,6 +86,9 @@ static struct {
     uint16_t pulse_bits[RR_RACERS];
     struct { int slot; uint16_t generation; void *component; } crates[RR_CRATES];
     int crate_next;
+    struct { int slot; uint16_t generation; void *component; int racer; } masks[RR_MASKS];     /* masks in the race */
+    int mask_next;
+    struct item_watch watch;
 } rr;
 
 static void copy_text(char *out, const char *in, size_t size) {
@@ -353,6 +358,17 @@ static void identify(int slot, void *kart) {
     }
 }
 
+/* Whether a spawned power-up is still the one in that entity slot: the game gives a freed component's address to
+ * another one, of any kind */
+static int spawned_alive(void **entities, const uint16_t *generation, int slot, uint16_t made, void *component) {
+    if (!component || generation[slot] != made) return 0;
+    void *list = entities[slot] ? AT(entities[slot], 0x18, void *) : 0;
+    int alive = 0;
+    for (int k = 0; k < count(list); k++) alive |= item(list, k) == component;
+    void *meta = alive ? (*(meta_fn ***)component)[0](component) : 0;
+    return meta && AT(meta, 0x40, void *) == PTR(D_SPAWNED_META);
+}
+
 /* Items of karts another PC simulates: each new spawned power-up entity is a use by its owner; TNT on a
  * kart's head and shields as flags (items.c of the mod). */
 static void record_items(struct rr_frame *f) {
@@ -384,18 +400,20 @@ static void record_items(struct rr_frame *f) {
                 if (kart_of(r, 0) == owner) {
                     f[-1].racer[r].item = (int8_t)type;
                     f->racer[r].item_uses = ++rr.uses[r];
+                    if (!(f->racer[r].flags & RS_FINISHED)) item_watch_use(&rr.watch, r, type, f->racer[r].rank, f->race_time);
+                    if (type == ITEM_WATCH_MASK) {
+                        const int m = rr.mask_next;
+                        rr.masks[m].slot = i, rr.masks[m].generation = generation[i];
+                        rr.masks[m].component = c, rr.masks[m].racer = r;
+                        rr.mask_next = (m + 1) % RR_MASKS;
+                    }
                 }
         }
     }
     for (int c = 0; c < RR_CRATES; c++) {
         void *comp = rr.crates[c].component;
         if (!comp || generation[rr.crates[c].slot] != rr.crates[c].generation) continue;
-        void *list = entities[rr.crates[c].slot] ? AT(entities[rr.crates[c].slot], 0x18, void *) : 0;
-        int alive = 0;
-        for (int k = 0; k < count(list); k++) alive |= item(list, k) == comp;
-        /* the game gives a freed component's address to another one, of any kind */
-        void *meta = alive ? (*(meta_fn ***)comp)[0](comp) : 0;
-        if (!meta || AT(meta, 0x40, void *) != spawned_meta) {
+        if (!spawned_alive(entities, generation, rr.crates[c].slot, rr.crates[c].generation, comp)) {
             rr.crates[c].component = 0;
             continue;
         }
@@ -405,6 +423,18 @@ static void record_items(struct rr_frame *f) {
         for (int r = 0; kart && r < RR_RACERS; r++)
             if (kart_of(r, 0) == kart) f->racer[r].flags |= shield ? RS_SHIELD : RS_TNT;
     }
+    uint8_t masked[RR_RACERS] = {0};
+    for (int m = 0; m < RR_MASKS; m++) {
+        if (!rr.masks[m].component) continue;
+        if (spawned_alive(entities, generation, rr.masks[m].slot, rr.masks[m].generation, rr.masks[m].component))
+            masked[rr.masks[m].racer] = 1;
+        else
+            rr.masks[m].component = 0;
+    }
+    if (f->race_time > 0.0f && rr.header.frames > 1)
+        for (int r = 0; r < RR_RACERS; r++)
+            if ((f->racer[r].flags & (RS_PRESENT | RS_FINISHED)) == RS_PRESENT)
+                item_watch_frame(&rr.watch, r, masked[r], f->racer[r].rank, f->race_time, f->time - f[-1].time);
 }
 
 static void date_of(int64_t t, uint8_t *date) {
@@ -454,6 +484,8 @@ static void start(void *race) {
     memset(rr.launch, 0, sizeof rr.launch);
     memset(rr.laps, 0, sizeof rr.laps);
     memset(rr.pressed, 0, sizeof rr.pressed);
+    memset(rr.masks, 0, sizeof rr.masks);
+    memset(&rr.watch, 0, sizeof rr.watch);
     pthread_mutex_lock(&live.lock);
     live.race_id++;
     live.header = rr.header;
@@ -614,6 +646,7 @@ static float trial_time(const struct rr_header *h) {
 }
 
 static void save(void) {
+    if (runtime_crossworld_racing()) return;        /* a recording has one track */
     char dir[700], path[800];
     race_dir(dir, sizeof dir);
     make_dirs(dir);
@@ -735,6 +768,7 @@ void ABI runtime_replay_level_end(void) {
     const int dropped = restarted;              /* a Time Trial given up with the restart button: no recording of it */
     restarted = 0;
     if (dropped || rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
+    item_watch_end(&rr.watch, &rr.header);
     save();
 }
 
@@ -744,6 +778,7 @@ void ABI runtime_replay_race_frame(void *race) {
         runtime_replay_play_frame();
         return;
     }
+    item_watch_codes_tick(runtime_online_mode_race_running());
     char *game = PTR(D_GAME), *frame = PTR(D_FRAME);
     const int mode = game ? AT(game, 0xd4c, int32_t) : -1;
     if ((mode >= 9 && mode <= 13) || mode == 7 || mode <= 0) return;   /* battle modes, the adventure hub */
@@ -790,6 +825,7 @@ void ABI runtime_replay_race_frame(void *race) {
     memset(rr.pulse_buttons, 0, sizeof rr.pulse_buttons);
     memset(rr.pulse_bits, 0, sizeof rr.pulse_bits);
     rr.header.duration = rr.time;
+    item_watch_tick(&rr.watch, &rr.header);
     if (!rr.end_at && racers && finished == racers) rr.end_at = rr.time + 3.0f;
     if (!rr.end_local && local_finished) rr.end_local = rr.time + 60.0f;
     if ((rr.end_at && rr.time >= rr.end_at) || (rr.end_local && rr.time >= rr.end_local)) rr.done = 1;
@@ -1109,6 +1145,7 @@ int runtime_replay_start(unsigned char *base, size_t size) {
     unsigned char *resolve = !memcmp(G(0x149fca0), "\x55\x48\x89\xe5", 4) ? G(0x149fca0) : G(0x149fc90);
     unsigned char *zone = !memcmp(G(0x102e040), "\x55\x48\x89\xe5", 4) ? G(0x102e040) : G(0x102e030);
     game_handle_resolve = (handle_resolve_fn *)resolve;
+    item_watch_codes_start(base, size);
     game_current_zone = (current_zone_fn *)zone;
     unsigned char *factory = function_at(0xe36a00, 1);
     if (!factory) return 0;
