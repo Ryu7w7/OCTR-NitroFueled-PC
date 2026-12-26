@@ -16,6 +16,14 @@ Unsupported modes retain native difficulty choices and tuning. Leaving a
 supported mode restores native tuning, so private difficulty settings do not
 carry into public matchmaking or Battle.
 
+## Cup stars
+
+An offline Arcade cup won on Very Hard, Extreme or Nightmare gets its own star
+in the cup list (orange, deep red, dark violet), beside the game's Easy, Medium
+and Hard stars; a star is only shown once it is won. The game itself records
+these wins as Hard, so the port keeps them in `savedata0/ctr_cup_stars.bin`.
+See [25-cup-stars.md](sacredfire/25-cup-stars.md).
+
 ## Private compatibility
 
 With AI enabled, Hard, Very Hard, Extreme, and Nightmare require compatible

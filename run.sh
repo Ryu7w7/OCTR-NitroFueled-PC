@@ -291,6 +291,14 @@ if [[ -n ${BB_MOD_SESSION:-} ]]; then
         --layout-patches "${layout_patches[1]:-}" --title-id "$title_id" --app-version "$app_version" || exit 1
     strict_overlap=(--strict-overlap)
 fi
+# Cup stars for Very Hard, Extreme and Nightmare (scripts/cup_stars.py, src/runtime_cup_stars.c), as run.py:
+# three hidden stars in the cup list's file, over the layout's and the mods' copy of it.
+if with_stars=$(startup_python scripts/cup_stars.py "$game" --out "$out" \
+        --archive-patches "${BB_ARCHIVE_PATCHES:-}"); then
+    if [[ -n $with_stars ]]; then export BB_ARCHIVE_PATCHES=$with_stars; fi
+else
+    echo "Cup stars: not added; the extra difficulties have none" >&2
+fi
 # Item-box rules (scripts/item_rules.py): the server's, which online_config.py saved, as run.py:
 # last, over every systemData.igz copy the game loads (a mod's included). BB_ITEM_RULES_ID tells
 # the server at login that they are applied (its client_gate.go).

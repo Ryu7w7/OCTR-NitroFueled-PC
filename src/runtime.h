@@ -372,6 +372,10 @@ uintptr_t runtime_rtc_resolve(const char *name);
 const char *runtime_file_user_dir(void);
 /* Tacho: the host file of a save folder of player 1 (0 when the folder is not there) */
 int runtime_savedata_file(const char *dir, const char *name, char *out, size_t size);
+/* Cup stars of the extra AI difficulties (runtime_cup_stars.c) */
+void runtime_cup_stars_start(unsigned char *image, size_t size);
+const void *runtime_cup_stars_record_site(void);  /* return address of the game's cup-win difficulty read */
+void runtime_cup_stars_won(int level);             /* 1 Very Hard .. 3 Nightmare */
 const char *runtime_file_progress_dir(void); /* saves and trophies: BB_PROGRESS_DIR or the user folder */
 /* Pack Tacho's reserves bar starts off (runtime_reserves_bar.c). */
 void runtime_reserves_bar_start(unsigned char *image, size_t size);

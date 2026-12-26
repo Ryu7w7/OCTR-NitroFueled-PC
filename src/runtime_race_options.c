@@ -167,7 +167,7 @@ void runtime_race_options_map_loading(const char *map) {
 
 /* c0a3b0 selects personal +0c or replicated +10 by native ownership. Keep the
  * received base across takeover without overwriting either native field. */
-static int ABI room_difficulty(void *self) {
+static int ABI room_difficulty_value(void *self) {
     const int online = client && *client && integer(*client, 0x144) == 16;
     const int base = followed_ai_base;
     if (online && lobby_personal_difficulty && custom_ai_menu_allowed()) return integer(self, 12);
@@ -189,6 +189,18 @@ static int effective_profile(void) {
     const int online = client && *client && integer(*client, 0x144) == 16;
     const int followed = followed_ai_profile;
     return online && !lobby_personal_difficulty && followed >= 0 ? followed : ai_profile;
+}
+
+/* The game reads the difficulty at 0x119e065 to record an offline Arcade cup win (Hard for the extra
+ * difficulties, which race as Hard): the extra difficulty is recorded beside it (runtime_cup_stars.c). */
+__attribute__((noinline)) static int ABI room_difficulty(void *self) {
+    const int level = room_difficulty_value(self);
+    const void *site = runtime_cup_stars_record_site();
+    if (site && __builtin_return_address(0) == site && level == 2) {
+        const int profile = effective_profile();
+        if (profile >= 1 && profile <= 3) runtime_cup_stars_won(profile);
+    }
+    return level;
 }
 
 typedef void (ABI *RaceTargets)(unsigned char *, unsigned char *);
@@ -3589,6 +3601,7 @@ int runtime_race_options_start(unsigned char *image, size_t size) {
     jump(image + 0xc59b10, get_ai_data);
     jump(image + 0xf4c840 - shift, boost_ready);
     jump(image + 0xe0f9b0, choose_line);
+    runtime_cup_stars_start(image, size);
     jump(image + 0xc0a3b0, room_difficulty);
     jump(image + 0xdcfb10, start_drift);
     jump(image + 0xdcfc10, continue_drift);
