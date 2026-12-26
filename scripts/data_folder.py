@@ -109,7 +109,7 @@ def _move(source, target, log, deadline=0.0):
         except OSError:
             log(f'Data folder: {source} kept (not empty)')
         return
-    log(f'Data folder: {source.name} kept at the top (data\\ already has one)')
+    log(f'Data folder: {source.name} kept at the top (the data folder already has one)')
 
 
 def _old_version(top):
