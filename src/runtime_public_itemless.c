@@ -5957,7 +5957,7 @@ static void enter_lobby_node(const char *when) {
     }
 }
 static uint64_t direct_room, direct_until, direct_next_log, direct_lobby_at, direct_ready_at, direct_search_at,
-                direct_idle_since, online_root_seen_ms;
+                direct_idle_since, direct_menu_since, direct_pressed_at, online_root_seen_ms;
 /* In a private room, for the background search (01/12, the user: not in matchmaking nor private rooms): one entered
  * through Private Match and not left (entry_private until the menus come back), or a session shared with others
  * that is no public match (an invitation's room, a party). The game's own private flag is no use here: the online
@@ -6015,6 +6015,7 @@ void runtime_public_itemless_ranked_direct(int mode, uint64_t room) {
     direct_phase = DIRECT_LEAVE;
     direct_quit_sent = direct_load_sent = 0;
     direct_lobby_at = direct_ready_at = direct_idle_since = 0;
+    direct_menu_since = direct_pressed_at = 0;
     direct_attempts = 0;
     direct_until = check_clock() + 60000;
     direct_next_log = 0;
@@ -6022,6 +6023,17 @@ void runtime_public_itemless_ranked_direct(int mode, uint64_t room) {
     printf("Ranked direct: into Ranked %s, room %llu (load %s, start %s)" "\n", direct_mode ? "Itemless" : "Normal",
            (unsigned long long)room, native_load_level ? "found" : "missing", native_start_matchmaking ? "found" : "missing");
 }
+
+/* 25/12 (a player: "Join from the Ranked channel, then Circle back to the main menu, and the game closes; the same if
+ * the connection drops for a second"): going back to the main menu left the entry two ways to act on a level that was
+ * going or had just come. It loaded the online lobby in the very frame the main menu's level said it was loaded, its
+ * scripts still starting; and "Go to lobby" or the room's screen could be run on an online lobby being closed. So:
+ *   - a level is loaded from a main menu that has been up for DIRECT_SETTLE_MS, the server answering, and nothing is started within
+ *     DIRECT_PRESS_MS of the player's own Cross or Circle (the game may be about to load what they chose);
+ *   - once the search has started, leaving the online lobby ends the entry. */
+#define DIRECT_SETTLE_MS 3000u
+#define DIRECT_PRESS_MS 1500u
+uint32_t runtime_pad_host_buttons(void);   /* runtime_pad.c */
 
 static void ranked_direct_stop(const char *why) {
     printf("Ranked direct: %s" "\n", why);
@@ -6040,6 +6052,16 @@ static void ranked_direct_failed(const char *why) {
 static void ranked_direct_watch(void) {
     if (direct_phase == DIRECT_OFF) return;
     const uint64_t now = check_clock();
+    if (runtime_pad_host_buttons() & 0x6000u) direct_pressed_at = now;   /* Circle, Cross */
+    const int pressed = direct_pressed_at && now - direct_pressed_at < DIRECT_PRESS_MS;
+    if (direct_phase == DIRECT_SEARCH || direct_phase == DIRECT_ROOM) {
+        const char *here = rr_current_level();
+        if (runtime_level_loading() || !here || !strstr(here, "octane_onlinelobby")) {
+            ranked_direct_stop("the online lobby was left");
+            if (!runtime_public_match_active()) runtime_ranked_queue_leave("the player left the online lobby");
+            return;
+        }
+    }
     if (direct_phase == DIRECT_ROOM) {
         /* After the search the online menu can stay on screen: always for the room's host (01/12 tests 9-14; the
          * guests get the room's screen from the game). The menus' enter-the-lobby node (0xeb81c0, lobby type 1,
@@ -6127,14 +6149,21 @@ static void ranked_direct_watch(void) {
             direct_lobby_at = now;
             return;
         }
-        if (runtime_level_loading()) return;
+        if (runtime_level_loading()) { direct_menu_since = 0; return; }
         if (runtime_replay_race_active()) {   /* a race loaded meanwhile: out of it first */
             direct_phase = DIRECT_LEAVE;
             direct_quit_sent = 0;
             puts("Ranked direct: a race loaded meanwhile: leaving it first");
             return;
         }
-        if (menu && !direct_load_sent && native_load_level) {
+        if (!menu) { direct_menu_since = 0; return; }
+        if (!direct_menu_since) direct_menu_since = now;
+        {
+            /* the server answers (a connection that dropped for a moment brings the player back here) */
+            const int answers = runtime_ranked_status(0) == 1;
+            if (now - direct_menu_since < DIRECT_SETTLE_MS || pressed || !answers) return;
+        }
+        if (!direct_load_sent && native_load_level) {
             direct_load_sent = 1;
             puts("Ranked direct: loading the online lobby");
             native_load_level("Octane/Octane_OnlineLobby/Octane_OnlineLobby", NULL);
@@ -6145,9 +6174,10 @@ static void ranked_direct_watch(void) {
         if (!lobby) {   /* left the online lobby meanwhile (01/12 test 7: Go to lobby was pressed on the main menu) */
             direct_phase = DIRECT_LOBBY;
             direct_load_sent = 0;
-            direct_lobby_at = direct_ready_at = direct_idle_since = 0;
+            direct_lobby_at = direct_ready_at = direct_idle_since = direct_menu_since = 0;
             return;
         }
+        if (pressed) return;
         /* The online menu on screen: the lobby level finished loading (runtime_level_loading), then 2 s for its menu
          * (01/12 test: loaded by name, the game's own "online flag" reads private (its party of one) and the main
          * root never reports its focus: both waited forever). The root's focus, when it comes, is enough. */
