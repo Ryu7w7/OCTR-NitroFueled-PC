@@ -10,12 +10,18 @@
  * port's content; production had the same stop before, 0xa95757). So by default the block, the level's pool and
  * GlobalChunk grow 512 MiB (runtime_memory_extra). BB_MEMORY_EXTRA_MB=1 grows every pool in GROWN as well (2048 MiB,
  * for tests), BB_MEMORY_EXTRA_MB=0 keeps the console's sizes.
+ *
+ * "String" holds the texts of everything loaded (names of objects, files, models), each once: 25000 KiB. The seven tracks
+ * of a Crossworld race fill most of it, and some texts stay after each race: the sixth or seventh race in a row stopped
+ * with "OOM [1]{3,String}" (2026-12-26). It is larger here; the block has room for it. BB_TEXT_POOL_MB: another size
+ * (tests), 0 keeps the console's.
  * USA and EU 1.21: 0xa952c0 and 0xad3de0 are the same, the block's function is 0x10 lower in EU.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -29,6 +35,7 @@
 #define OPEN_POOL 0xa952c0
 #define LEVEL_SIZE 0xad3de0
 #define LEVEL_POOL MIB(940)
+#define TEXT_POOL_HERE 128 /* MiB */
 
 /* With BB_MEMORY_EXTRA_MB=1: size in memoryconfiguration.igz -> size here. With the level's 596 MiB their sum (the
  * racers' pools 8 times) grows 1343 MiB, the rest of the 2048 is for what is in no pool. */
@@ -85,6 +92,27 @@ static void jump(unsigned char *at, const void *target) {
     memcpy(at + 6, &target, 8);
 }
 
+/* The game makes "String" itself, before it reads memoryconfiguration.igz, with a size that is in its code (0x1bbbb1b):
+ * mov ecx,25000 KiB; lea rsi,[r14+0x28]; mov edx,3 (the pool's number) */
+static void larger_texts(unsigned char *image, size_t size) {
+    static const unsigned char code[] = {0xb9,0x00,0xa0,0x86,0x01,0x49,0x8d,0x76,0x28,0xba,0x03,0x00,0x00,0x00};
+    const char *asked = getenv("BB_TEXT_POOL_MB");
+    const uint32_t here = asked && *asked ? (uint32_t)strtoul(asked, NULL, 10) & 1023 : TEXT_POOL_HERE, bytes = here << 20;
+    if (here <= 24) return;
+    unsigned char *found = NULL;
+    for (size_t at = 0x1b00000; at + sizeof code <= size && at < 0x1d00000; ++at)
+        if (image[at] == code[0] && !memcmp(image + at, code, sizeof code)) {
+            if (found) return;
+            found = image + at;
+        }
+    if (!found || !writable(found, sizeof code)) {
+        puts("Memory: the game's texts keep the console's size");
+        return;
+    }
+    memcpy(found + 1, &bytes, sizeof bytes);
+    printf("Memory: %u MiB for the game's texts, not 24\n", (unsigned)here);
+}
+
 /* Before the game's modules start: the first of them takes the block. */
 void runtime_memory_pools_start(unsigned char *image, size_t size, int pro) {
     static const unsigned char prologue[14] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x50};
@@ -132,6 +160,7 @@ void runtime_memory_pools_start(unsigned char *image, size_t size, int pro) {
     jump(stub + sizeof prologue, image + OPEN_POOL + sizeof prologue);
     native_open_pool = (OpenPool)stub;
     jump(image + OPEN_POOL, (void *)open_pool);
+    larger_texts(image, size);
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif
