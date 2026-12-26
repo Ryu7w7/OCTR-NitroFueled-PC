@@ -161,8 +161,8 @@ yours is too old. From the game's own menus you can:
 - race in public matches with other players, alone or with your group;
 - play Ranked, Normal or Itemless, with MMR, ranks, seasons and a Hall of Fame (it needs a linked
   Discord or Steam account);
-- create private rooms and invite your friends, with modes such as Cup, teams, Itemless, N. Sane and
-  Elimination;
+- create private rooms and invite your friends, with modes such as Cup, teams, Itemless, N. Sane,
+  Elimination and Crossworld, where every lap is on another track;
 - keep racing when the host leaves: another player becomes the host, in the room or in the middle of
   the race;
 - use the text and voice chat in rooms and races, and send messages to your friends;
@@ -446,6 +446,11 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.11](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.11): Crossworld, a private-room
+  mode with every lap on another track; online results: the laps of a race reach every player, so
+  whoever finished no longer shows as not finished, and the end countdown is the same for the whole
+  room; Hatsune Miku 7.0 (GreenBlueBoost); the sounds of the new content at the game's own level; missing
+  game files are named before the start.
 - [v0.9.10](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.10): online rooms go on
   with a new host when theirs leaves; new track Wumpa Ravine (Tacho), Baku Christmas updated and Neo
   City in place of Neo Bowser City; six shop karts with their own engine sounds; friend messages; watch a

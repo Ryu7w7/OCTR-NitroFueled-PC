@@ -45,6 +45,24 @@ class ArchiveTests(unittest.TestCase):
 
 
 class UpdateTests(unittest.TestCase):
+    def test_the_archives_of_her_package(self):
+        where = miku_update.archive_of
+        for name in ('drivermiku.pak', 'cutscenedrivermiku.pak', 'drivermiku_outfit_diva_materials.pak',
+                     'drivermiku_outfit_christmas_cutscene_skins.pak', 'update4.pak'):
+            self.assertEqual(where(name), 'archives/' + name)
+        self.assertEqual(where('update2.pak'), 'update2.pak')           # the game's own, changed file by file
+        for name in ('update.pak', 'drivercoco.pak', 'drivermiku_outfit_../x.pak', 'docs', ''):
+            self.assertIsNone(where(name), name)
+
+    def test_a_file_of_ours_gives_way_only_when_it_is_named(self):
+        sha = miku_kumi.sha
+        files, have = {'a/Run.hka': (b'seven', sha(b'one'))}, {'a/run.hka': sha(b'six')}
+        with self.assertRaises(ValueError):
+            miku_update.wanted(files, have)
+        with self.assertRaises(ValueError):
+            miku_update.wanted(files, have, [sha(b'five')])
+        self.assertEqual(miku_update.wanted(files, have, [sha(b'six')]), {'a/Run.hka': b'seven'})
+
     def test_a_file_goes_only_in_the_place_of_the_one_it_was_made_from(self):
         sha = miku_kumi.sha
         files = {'a/New.igz': (b'new', None), 'a/There.igz': (b'there', sha(b'old')), 'a/Old.igz': (b'fixed', sha(b'old'))}
