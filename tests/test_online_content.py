@@ -49,8 +49,9 @@ class OnlineContentTests(unittest.TestCase):
         env = {'BB_GP_END': '1801353600', 'BB_END_RACE_TIMEOUT': '45', 'BB_THEME': 'halloween'}
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict('os.environ', env):
             applied = [key for made in (patches.theme_patches({}), patches.end_race_patches(), patches.gp_end_patches(),
-                                        patches.fill_up_patches()) for key, _, _ in made]
-            self.assertGreaterEqual(len(applied), 4)
+                                        patches.fill_up_patches(), patches.nitro_bar_patches(),
+                                        patches.lap_event_patches()) for key, _, _ in made]
+            self.assertGreaterEqual(len(applied), 6)
             self.assertEqual(oc.patch_reasons(applied, [d], None, '01.21', 'CUSA13795'), [])
 
     def test_another_servers_online_key_passes(self):

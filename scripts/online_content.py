@@ -98,6 +98,8 @@ APPROVED_MOD_PATCHES = {
 OWN_MANIFESTS = {
     '11ede93b261617263ee70a486e4546ffaa5f5c803a0a0c4fc4ecc7140aea68fe',     # cnk-restored-tacho.zip
     'f53bb553d19f7c47c852503cf43222e1b82c375e04386c8ad495f3bd131e9b0e',     # cnk-restored-tacho-eu.zip
+    'cb329853e12710a601ad2a06e1ae4a7ff146c59ed162484458c7c403eff9da7d',     # the same two, their sounds at the game's level
+    '3d92bb1c0e8c23fab362d36faba020146759e1c3a7701f8cfe7f0e62caee88a1',     # (the packages carry these)
     '70091b32546fbacd56f3eb59812a96a672108f1b8dd62a145973b1b2871d9d5a',     # loadouts-tacho.zip
     '127d566500b55d5ee5717da85e95f27e6b6644d5bb3a7f40eddc57ee5c3273ac',     # loadouts-tacho-eu.zip
 }
@@ -131,7 +133,8 @@ def approved_track_file(relative, path):
 
 # The patches scripts/patches.py writes itself (render_plan_patches, theme_patches, end_race_patches,
 # gp_end_patches)
-PORT_PATCHES = ('render/', 'theme/', 'end_race/', 'gp_end/', 'mask/')
+PORT_PATCHES = ('render/', 'theme/', 'end_race/', 'gp_end/', 'nitro_bar/', 'lap_event/',
+                'mask/')
 
 
 def patch_digest(meta, value=True):

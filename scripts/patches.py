@@ -287,6 +287,36 @@ def fill_up_patches():
     return [('gp_end/fill_up',None,meta)]
 
 
+# The Grand Prix's nitro gauge with every reward won: the game takes 0 points for "the next reward's" (0x12729c0), so what
+# the bar shows of the way there is less than nothing, and it went down with each point more. The most there is instead:
+# the bar stays full.
+NITRO_BAR_SIGNATURE='41 c7 84 24 94 00 00 00 00 00 00 00 41 c7 84 24 9c 00 00 00 00 00 00 00 eb b8'
+
+
+def nitro_bar_patches():
+    """The built-in patch element for the nitro gauge once every reward is won."""
+    meta=ET.Element('Metadata',Name='Nitro gauge full with every reward won',AppVer=APP_VERSION,AppElf='eboot.bin')
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x016729c8',Value='ffffff7f',
+                  Signature=NITRO_BAR_SIGNATURE,SignatureOffset='0x14')
+    return [('nitro_bar/full',None,meta)]
+
+
+# A racer's lap reaches the others in one message the game sends once, with no delivery guarantee (0xa90530's fourth
+# argument, 0 at 0xff1f0e): one packet lost on its way to the host, which passes it on, and nobody else counts that lap,
+# so they all see that racer not finish while the racer's own game says they did. With the guarantee, which 40 of the
+# game's 49 events ask for, it is sent again until it arrives; the host passes it on the same way.
+LAP_EVENT_SIGNATURE='be 05 00 00 00 ba 03 00 00 00 31 c9 45 31 c0 45 31 c9 48 89 df 89 43 30'
+
+
+def lap_event_patches():
+    """The built-in patch element for the lap message, which gets the game's delivery guarantee."""
+    meta=ET.Element('Metadata',Name='Laps reach every game',AppVer=APP_VERSION,AppElf='eboot.bin')
+    # xor ecx,ecx -> mov cl,1: the callee takes the low byte only
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x013f1f0e',Value='b101',
+                  Signature=LAP_EVENT_SIGNATURE,SignatureOffset='0xa')
+    return [('lap_event/guaranteed',None,meta)]
+
+
 def read_settings(path):
     """bbport.ini as a dict (key=value lines; # comments)."""
     settings={}
@@ -752,7 +782,8 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches()+gp_end_patches()+fill_up_patches(),
+                            +theme_patches(settings)+end_race_patches()+gp_end_patches()+fill_up_patches()
+                            +nitro_bar_patches()+lap_event_patches(),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

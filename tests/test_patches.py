@@ -311,6 +311,35 @@ class GrandPrixEndTests(unittest.TestCase):
         self.assertEqual(nops, bytes.fromhex('0f1f40000f1f40006690'))
 
 
+class NitroBarTests(unittest.TestCase):
+    """With every reward won the gauge stays full: the next reward's points are the most there is, not 0."""
+
+    def test_the_next_rewards_points(self):
+        (_, _, meta), = patches.nitro_bar_patches()
+        line, = meta.iter('Line')
+        code, at = bytes.fromhex(line.get('Signature')), int(line.get('Address'), 0) - 0x400000
+        shift = int(line.get('SignatureOffset'), 0)
+        self.assertEqual(code[12:shift], bytes.fromhex('41c784249c000000'))    # mov dword [r12+0x9c], ...
+        elf = tiny_elf(b'\0' + code + b'\0' * 16, vaddr=at - shift - 1)
+        self.assertEqual(patches.locate(line, at, elf), at)
+        self.assertEqual(int.from_bytes(patches.encode(line), 'little', signed=True), 2 ** 31 - 1)
+
+
+class LapEventTests(unittest.TestCase):
+    """The lap message goes with the game's delivery guarantee: a lost packet left racers without finishing."""
+
+    def test_the_guarantee_argument(self):
+        (_, _, meta), = patches.lap_event_patches()
+        line, = meta.iter('Line')
+        code, at = bytes.fromhex(line.get('Signature')), int(line.get('Address'), 0) - 0x400000
+        shift = int(line.get('SignatureOffset'), 0)
+        self.assertEqual(code[shift:shift + 2], bytes.fromhex('31c9'))              # xor ecx,ecx: no guarantee
+        self.assertEqual(patches.encode(line), bytes.fromhex('b101'))               # mov cl,1
+        elf = tiny_elf(b'\0' + code + b'\0' * 16, vaddr=at - shift - 1)
+        self.assertEqual(patches.locate(line, at, elf), at)
+        self.assertEqual(compile_external(patches.lap_event_patches(), eboot_segments(elf), elf), [(at, b'\xb1\x01')])
+
+
 class FillUpTests(unittest.TestCase):
     """Nitro Fill Up without a network config: allowed once the server announces the Grand Prix's end."""
 
@@ -341,7 +370,7 @@ class FillUpTests(unittest.TestCase):
         folder = Path(patches.__file__).resolve().parent / 'tacho_card' / 'modos'
         if not folder.is_dir():
             self.skipTest('the mode pictures are not in this checkout')
-        for name in ('normal', 'itemless', 'battle', 'nsane', 'elimination'):
+        for name in ('normal', 'itemless', 'battle', 'nsane', 'elimination', 'crossworld'):
             self.assertEqual((folder / f'{name}.png').read_bytes()[:4], b'\x89PNG', name)
 
 
