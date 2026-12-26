@@ -446,6 +446,10 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.12](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.12): Crossworld (beta) fixes: tracks
+  no longer load without their road, the karts no longer fall under the map at the start, and the game no
+  longer closes after six or seven races in a row; in private rooms every guest keeps the host's mode, also
+  when the host changes; Wumpa Ravine and Neo Cortex City have music with the original soundtrack selected.
 - [v0.9.11](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.11): Crossworld (beta), a private-room
   mode with every lap on another track; online results: the laps of a race reach every player, so
   whoever finished no longer shows as not finished, and the end countdown is the same for the whole
