@@ -55,6 +55,22 @@ class LayoutTests(unittest.TestCase):
             program(top / 'other')
             self.assertIsNone(df.split(top / 'other'))  # a source tree or an old folder is its own data folder
 
+    def test_recomplaunchers_folder_takes_the_place_of_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            top = Path(d).resolve()
+            old_install(top)
+            program(top / 'app')
+            own = top / 'recompdata'
+            with unittest.mock.patch.dict(df.os.environ, {'RECOMPLAUNCHER_DATA': str(own)}), \
+                    unittest.mock.patch.object(df, 'recycle', lambda paths, log: 0):
+                self.assertEqual(df.split(top / 'app'), (top, own))
+                df.prepare(top / 'app', own, log=lambda m: None)
+            self.assertEqual((own / 'bbport.ini').read_text(), 'fps=144')
+            self.assertEqual((own / 'user' / 'inner' / 'file').read_text(), 'user')
+            self.assertTrue((own / 'patches' / 'BarraReservas.xml').is_file())
+            self.assertFalse((top / 'user').exists())
+            self.assertFalse((top / 'data').exists())
+
 
 class DroppedFilesTests(unittest.TestCase):
     def test_files_a_new_version_no_longer_has_are_deleted(self):
@@ -297,6 +313,8 @@ class ContentPlaceTests(unittest.TestCase):
                 self.assertEqual(builtin_content.root(top / 'data'), top / 'data')
                 self.assertEqual(builtin_content.root(None), top / 'data')
                 self.assertEqual(builtin_content.root(top / 'session'), top / 'data')   # a tool's own data folder
+                with unittest.mock.patch.dict(os.environ, {'RECOMPLAUNCHER_DATA': str(top / 'recompdata')}):
+                    self.assertEqual(builtin_content.root(top / 'recompdata'), top / 'recompdata')
                 components.ROOT = top
                 self.assertEqual(builtin_content.root(top), top)   # 0.9.9: the port is its own data folder
         finally:
