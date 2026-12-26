@@ -288,7 +288,7 @@ if (WIN32)
     # in a COFF object and is never needed on disk at runtime.
     set(OCTR_SOUND_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src")
     # The sounds (bank.pcm) are not in the repository: without them bank.S is silence.
-    file(GLOB OCTR_SOUND_PCM "${OCTR_SOUND_DIR}/bank.pcm")
+    file(GLOB OCTR_SOUND_PCM "${OCTR_SOUND_DIR}/bank.pcm" "${OCTR_SOUND_DIR}/portal.pcm")
     add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/octr-bank.obj"
         COMMAND "${CMAKE_C_COMPILER}" -c bank.S -o "${CMAKE_CURRENT_BINARY_DIR}/octr-bank.obj"
         WORKING_DIRECTORY "${OCTR_SOUND_DIR}"

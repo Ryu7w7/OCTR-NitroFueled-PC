@@ -73,3 +73,5 @@ gpu/shim/bbport_gnm_table.inc
 /eosbridge/eosbridge.ini
 # The shop karts' engine sounds (src/bank.S builds without them)
 src/bank.pcm
+# Crossworld's portal (the same)
+src/portal.pcm

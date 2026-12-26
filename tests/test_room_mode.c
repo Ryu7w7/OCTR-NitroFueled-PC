@@ -12,11 +12,24 @@ static int active_nsane;
 void runtime_nsane_mode_set(int enabled) { active_nsane = enabled; }
 int runtime_nsane_mode_enabled(void) { return active_nsane; }
 int runtime_online_mode_private_nsane(void) { return 0; }
-int runtime_online_mode_in_private(void) { return 0; }
+static int in_private;
+int runtime_online_mode_in_private(void) { return in_private; }
+static int active_elimination;
+void runtime_elimination_mode_set(int enabled) { active_elimination = enabled; }
+int runtime_elimination_mode_enabled(void) { return active_elimination; }
+int runtime_online_mode_private_elimination(void) { return 0; }
+/* Crossworld (4): the mode and the order of its tracks */
+static int active_crossworld, draws;
+static char room_deck[80];
+void runtime_crossworld_mode_set(int enabled) { active_crossworld = enabled; }
+int runtime_crossworld_mode_enabled(void) { return active_crossworld; }
+int runtime_online_mode_private_crossworld(void) { return 0; }
+void runtime_crossworld_draw(char *deck, size_t size) { snprintf(deck, size, "xAB%d", ++draws); }
+int runtime_crossworld_deck_set(const char *deck) { snprintf(room_deck, sizeof room_deck, "%s", deck); return 1; }
 void runtime_race_options_leave_room(void) {}
 static int requested_leave, requested_fresh;
 void runtime_online_mode_request_leave(int fresh) { ++requested_leave; requested_fresh += fresh; }
-void runtime_online_mode_adopt(int speed) { active_speed = speed; }
+void runtime_online_mode_adopt(int speed) { active_speed = speed == 1; active_crossworld = speed == 4; }
 int runtime_public_itemless_announce(void) { return 1; }
 void runtime_public_itemless_party_ready(void) {}
 const char *runtime_np_get_online_name(void) { return "TestHost"; }
@@ -24,6 +37,7 @@ const char *runtime_np_get_online_name(void) { return "TestHost"; }
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t condition = PTHREAD_COND_INITIALIZER;
 static int requests, release_first, last_speed;
+static char last_target[256];
 static int get_status = 200;
 static const char *get_body = "mode speed\n";
 static int leave_during_get, block_get, entered_get;
@@ -46,6 +60,7 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
     pthread_cond_broadcast(&condition);
     while (requests == 1 && !release_first) pthread_cond_wait(&condition, &lock);
     last_speed = strstr(target, "mode=speed") != NULL;
+    snprintf(last_target, sizeof last_target, "%s", target);
     pthread_mutex_unlock(&lock);
     snprintf(body, size, "status ok\n");
     return 200;
@@ -77,6 +92,16 @@ static void test_publish_order(void) {
     assert(!"publisher did not finish");
 }
 
+static void await_publish(void) {
+    for (int i=0;i<2000;++i) {
+        pthread_mutex_lock(&publish_lock);
+        const int running=publish_running;
+        pthread_mutex_unlock(&publish_lock);
+        if (!running) return;
+        const struct timespec delay={0,1000000}; nanosleep(&delay,NULL);
+    }
+    assert(!"publisher did not finish");
+}
 static int await_mode(void) {
     int result=runtime_room_mode_begin_race();
     for (int i=0;result<0 && i<2000;++i) {
@@ -144,5 +169,30 @@ int main(void) {
     const int leaves = requested_leave;
     runtime_room_mode_takeover();
     assert(!runtime_room_mode_following() && requested_leave == leaves);
+    /* Crossworld, the host: the order goes with the mode, the race begins only with its own, and the next one has another */
+    runtime_room_mode_left();
+    in_private = 1; active_speed = 0; active_crossworld = 1;
+    publish_mode(4);
+    await_publish();
+    assert(strstr(last_target, "mode=crossworld&deck=xAB1&format=text") && !strcmp(room_deck, "xAB1"));
+    get_body = "mode crossworld xAB9\n";
+    assert(!await_mode());                    /* another race's */
+    get_body = "mode crossworld\n";
+    assert(!await_mode());
+    get_body = "mode crossworld xAB1\n";
+    assert(await_mode());
+    runtime_room_mode_end_race();
+    await_publish();
+    assert(strstr(last_target, "deck=xAB2") && !strcmp(room_deck, "xAB2"));
+    /* and a guest: the host's order */
+    strcpy(followed_host, "TestGuestRoom");
+    get_body = "mode crossworld yCDE\n";
+    assert(await_mode() && active_crossworld && !strcmp(room_deck, "yCDE"));
+    runtime_room_mode_end_race();
+    await_publish();
+    assert(draws == 2);
+    get_body = "mode speed\n";
+    assert(await_mode() && active_speed && !active_crossworld);
+    puts("Room mode: Crossworld's order is the host's, and a new one each race");
     puts("Room mode: verified loading, frozen CUP rules, stale responses and room leave passed");
 }

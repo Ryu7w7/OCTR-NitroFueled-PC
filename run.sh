@@ -567,6 +567,7 @@ if [[ -z ${BB_NATIVE_VK:-} && -f $BB_CONFIG ]] && grep -qx 'renderer=native' "$B
         --app-version "$app_version" --temporal "$temporal" --env-file "$native_env" || true
     while IFS= read -r -d '' setting; do export "$setting"; done < "$native_env"
     rm -f "$native_env"
+    [[ -z ${BB_NATIVE_VK:-} ]] || startup_python scripts/portal_lens.py "$BB_VK_SHADERS" || true
 fi
 # The user directory (saves, shader cache) must exist and be named to the GPU library before the
 # game starts: its path table is built when the library loads (before the port hands it the

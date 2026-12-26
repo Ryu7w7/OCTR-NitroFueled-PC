@@ -30,9 +30,16 @@
 /* Added to both, for the game's larger pools (runtime_memory_pools.c): 512 MiB for a level's memory by default (Twilight
  * Tour ran out of it), 2048 for every pool's tests with BB_MEMORY_EXTRA_MB=1, none with BB_MEMORY_EXTRA_MB=0.
  * Windows charges it all against RAM plus the page file when the game maps it, used or not. */
+/* Crossworld loads a track per lap. None with BB_CROSSWORLD=0 or with the pools' sizes chosen by hand.
+ * BB_CROSSWORLD_MB: how much for the tracks (tests) */
+uint64_t runtime_crossworld_memory(int tracks) {
+    const char *on = getenv("BB_CROSSWORLD"), *mb = getenv("BB_CROSSWORLD_MB"), *extra = getenv("BB_MEMORY_EXTRA_MB");
+    if ((on && !strcmp(on, "0")) || (extra && *extra)) return 0;
+    return (tracks ? mb && *mb ? strtoull(mb, NULL, 10) : UINT64_C(2304) : UINT64_C(192)) << 20;
+}
 uint64_t runtime_memory_extra(void) {
     const char *env = getenv("BB_MEMORY_EXTRA_MB");
-    if (!env || !*env) return RUNTIME_MEMORY_LEVEL_EXTRA;
+    if (!env || !*env) return RUNTIME_MEMORY_LEVEL_EXTRA + RUNTIME_MEMORY_CROSSWORLD + RUNTIME_MEMORY_TRACKS;
     return strtoull(env, NULL, 10) ? RUNTIME_MEMORY_ALL_EXTRA : 0;   /* the pools' sizes go with these */
 }
 static uint64_t pool_size_bytes(void) {
@@ -309,19 +316,84 @@ static int host_commit(uint64_t phys, uint64_t size) {
             size>>20,GetLastError());
     return -1;
 }
+/* Seven tracks at once need a much larger block, and most of it only while that mode is played: the game's one block of
+ * memory (its "System Pool") is committed as it is used, 16 MiB when something first touches them (probe.c, the fault
+ * handler). It is mapped once, at start, and stays. Once the level's pool is made in it, all of it is committed but the
+ * end of that pool (runtime_memory_lazy_only), so that only the tracks' memory is made so: what is read by the GPU in
+ * place (gpu/shim/bbport_native_vk_buffer.cpp, windows of the same 16 MiB) has to be there whole. */
+#define LAZY_BITS 24
+static uintptr_t lazy_base; static uint64_t lazy_phys, lazy_size;
+static volatile LONG lazy_done[1024/32+1];
+static uint64_t lazy_chunk(uintptr_t address) { return (address>>LAZY_BITS)-(lazy_base>>LAZY_BITS); }
+static int lazy_bit(uint64_t chunk) { return (int)((unsigned)lazy_done[chunk/32]>>(chunk%32) & 1); }
+static int lazy_commit(uint64_t chunk) {
+    uintptr_t a=((lazy_base>>LAZY_BITS)+chunk)<<LAZY_BITS, b=a+(UINT64_C(1)<<LAZY_BITS);
+    if (a<lazy_base) a=lazy_base;
+    if (b>lazy_base+lazy_size) b=lazy_base+lazy_size;
+    if (host_commit(lazy_phys+(a-lazy_base),b-a)) return -1;
+    InterlockedOr(&lazy_done[chunk/32],(LONG)(UINT32_C(1)<<(chunk%32)));
+    return 0;
+}
+/* 1: the page is there now, the thread can go on */
+int runtime_memory_commit_fault(uintptr_t address, int write) {
+    if (!lazy_size) return 0;
+    uintptr_t guest=address;
+    if (guest-lazy_base>=lazy_size) guest=address-(uintptr_t)backing_base-lazy_phys+lazy_base;
+    if (guest-lazy_base>=lazy_size) return 0;
+    if (!lazy_bit(lazy_chunk(guest))) return !lazy_commit(lazy_chunk(guest));
+    MEMORY_BASIC_INFORMATION m;                /* another thread was first? */
+    if (!VirtualQuery((void *)address,&m,sizeof(m)) || m.State!=MEM_COMMIT) return 0;
+    const DWORD can=PAGE_READWRITE|PAGE_EXECUTE_READWRITE|(write ? 0 : PAGE_READONLY|PAGE_EXECUTE_READ);
+    return (m.Protect & can)!=0 && !(m.Protect & PAGE_GUARD);
+}
+static int lazy_whole(uintptr_t address, uint64_t size) {
+    if (!lazy_size || address<lazy_base || address-lazy_base>=lazy_size || !size) return 0;
+    uintptr_t last=address+size-1;
+    if (last-lazy_base>=lazy_size) last=lazy_base+lazy_size-1;
+    for (uint64_t c=lazy_chunk(address);c<=lazy_chunk(last);++c) if (!lazy_bit(c) && lazy_commit(c)) return -1;
+    return 0;
+}
+static uintptr_t spare_base; static uint64_t spare_size;
+/* The first `size` bytes of what is only committed as it is used, now. How many there are: fewer when Windows has no more */
+uint64_t runtime_memory_spare(uint64_t size) {
+    if (size>spare_size) size=spare_size;
+    const char *most=getenv("BB_CROSSWORLD_SPARE");      /* a computer with only so many MiB more (tests) */
+    if (most && *most && size>strtoull(most,NULL,10)<<20) return strtoull(most,NULL,10)<<20;
+    for (uint64_t done=0;done<size;done+=UINT64_C(1)<<LAZY_BITS)
+        if (lazy_whole(spare_base+done,size-done<(UINT64_C(1)<<LAZY_BITS) ? size-done : UINT64_C(1)<<LAZY_BITS)) return done;
+    return size;
+}
+/* From here on only [address, address+size) is committed as it is used */
+void runtime_memory_lazy_only(uintptr_t address, uint64_t size) {
+    if (!lazy_size) return;
+    if (address<lazy_base || address-lazy_base+size>lazy_size || lazy_whole(lazy_base,address-lazy_base) ||
+        lazy_whole(address+size,lazy_base+lazy_size-address-size)) return;
+    spare_base=address, spare_size=size;
+    printf("Memory: %u of the block's %u MiB only when they are used\n",(unsigned)(size>>20),(unsigned)(lazy_size>>20));
+}
+uint64_t runtime_memory_committed(void) {      /* how much of the block, for the log */
+    uint64_t n=0;
+    for (size_t i=0;i<sizeof(lazy_done)/sizeof(*lazy_done);++i) n+=(uint64_t)__builtin_popcount((unsigned)lazy_done[i]);
+    return n<<LAZY_BITS;
+}
 static int host_map(uintptr_t address, uint64_t size, int prot, int reserved, uint64_t phys) {
     MEMORY_CHANGED();
-    if (!reserved && host_commit(phys,size)) return -1; /* before carving: the old mapping stays */
+    const int lazy=!reserved && !lazy_size && size>=(UINT64_C(3)<<30) && size<=(UINT64_C(15)<<30) && RUNTIME_MEMORY_TRACKS;
+    if (!reserved && !lazy && host_commit(phys,size)) return -1; /* before carving: the old mapping stays */
     size_t i=carve_host(address,address+size);
     if (reserved) return 0;
     regions[i].phys=phys; regions[i].mapped=1;
     view_map(&regions[i],win_prot(prot));
+    if (lazy) {
+        lazy_base=address; lazy_phys=phys; MemoryBarrier(); lazy_size=size;
+    }
     return 0;
 }
 static int host_unmap(uintptr_t address, uint64_t size) { MEMORY_CHANGED(); carve_host(address,address+size); return 0; }
 static int host_protect(uintptr_t address, uint64_t size, int prot) {
     DWORD protect=win_prot(prot), old;
     if (protect==PAGE_NOACCESS || protect==PAGE_EXECUTE) MEMORY_CHANGED();   /* the GPU's write tracking keeps pages readable */
+    if (lazy_whole(address,size)) return -1;
     uintptr_t end=address+size;
     for (size_t i=region_index(address); i<region_count && regions[i].start<end; ++i) {
         if (!regions[i].mapped) continue;

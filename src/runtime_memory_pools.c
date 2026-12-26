@@ -48,11 +48,17 @@ static int all_pools;
 
 static void ABI open_pool(uint64_t bytes, void *pool) {
     const uint64_t asked = bytes;
-    if (asked == LEVEL_POOL) bytes += level_extra;
+    if (asked == LEVEL_POOL) bytes += level_extra + RUNTIME_MEMORY_CROSSWORLD; /* beside GlobalChunk, not in it */
     else if (all_pools)
         for (size_t i = 0; i < sizeof GROWN / sizeof *GROWN; ++i)
             if (asked == GROWN[i].from) bytes = GROWN[i].to;
     native_open_pool(bytes, pool);
+#ifdef _WIN32
+    /* Pool object: +0x20 its memory, +0x28 its size. A normal level never gets past the first part of its pool */
+    const uint64_t *at = pool, usual = LEVEL_POOL + RUNTIME_MEMORY_LEVEL_EXTRA;
+    if (asked == LEVEL_POOL && RUNTIME_MEMORY_TRACKS && at[5] == bytes && bytes > usual)
+        runtime_memory_lazy_only((uintptr_t)(at[4] + usual), bytes - usual);
+#endif
 }
 
 typedef uint64_t (ABI *LevelSize)(void *level);
@@ -108,8 +114,8 @@ void runtime_memory_pools_start(unsigned char *image, size_t size, int pro) {
     if (stub == MAP_FAILED) stub = NULL;
 #endif
     if (!stub || !writable(image + OPEN_POOL, sizeof prologue) || !writable(image + LEVEL_SIZE, 15)) return;
-    all_pools = extra >= RUNTIME_MEMORY_ALL_EXTRA;
-    level_extra = all_pools ? MIB(1536) - LEVEL_POOL : extra;
+    all_pools = extra >= RUNTIME_MEMORY_ALL_EXTRA && !RUNTIME_MEMORY_TRACKS;
+    level_extra = all_pools ? MIB(1536) - LEVEL_POOL : extra - RUNTIME_MEMORY_CROSSWORLD;
     /* push rbp; mov rbp,rsp; mov rcx,[rdi+0x30] are copied; mov rax,[rip+d] becomes mov rax,imm64; mov rax,[rax] */
     int32_t data;
     memcpy(&data, image + LEVEL_SIZE + 11, sizeof data);

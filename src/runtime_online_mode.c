@@ -44,6 +44,10 @@ static int private_collision_selected;
 static int collision_refreshing;
 static int private_nsane_selected;
 static int private_elimination_selected;   /* ELIMINATION (index 4): runtime_elimination.c */
+static int private_crossworld_selected;    /* CROSSWORLD (index 5): runtime_crossworld.c */
+/* Single races without teams: Elimination and Crossworld */
+static int alone_mode(void) { return runtime_elimination_mode_enabled() || runtime_crossworld_mode_enabled(); }
+static int single_only(int index) { return index == 2 || index == 4 || index == 5; }   /* BATTLE, ELIMINATION, CROSSWORLD: no CUP */
 static int selector_mode_index;
 static int matchmaking_return_mode = -1;
 static uint64_t mode_select_updated_ms;
@@ -389,7 +393,7 @@ static void normalize_race_teams(void) {
     int teams, mode = 0;
     memcpy(&teams, *race_settings + 0x28, 4);
     if (race_manager && *race_manager) memcpy(&mode, (unsigned char *)*race_manager + 0xd40, 4);
-    if (runtime_public_match_active() || runtime_online_mode_private_cup() || runtime_elimination_mode_enabled() ||
+    if (runtime_public_match_active() || runtime_online_mode_private_cup() || alone_mode() ||
         (mode == 1 && !is_private() && !private_team_selector_active)) teams = 1;
     else if (mode == 1 && is_private() && !battle_selected() && teams == 3) teams = 2;
     memcpy(*race_settings + 0x28, &teams, 4);
@@ -401,8 +405,8 @@ static void ABI team_count_event(unsigned char *self, void *event, void *owner) 
         collision_selector_event(self, event, owner);
         return;
     }
-    /* Elimination: no teams, as a CUP (and its row hidden, team_row_visibility) */
-    const int cup = runtime_online_mode_private_cup() || runtime_elimination_mode_enabled();
+    /* Elimination, Crossworld: no teams, as a CUP (and their row hidden, team_row_visibility) */
+    const int cup = runtime_online_mode_private_cup() || alone_mode();
     const int single = is_private() && !battle_selected() && !cup;
     normalize_race_teams();
     GetType type = (GetType)pointer_at(pointer_at(event, 0), 0);
@@ -454,7 +458,7 @@ static void ABI menu_project(void *context, void *pin, void **result, unsigned c
 /* Every pick in the selector (set by runtime_room_mode.c; NULL in the unit test, which links this
  * file alone): in a private match the host's choice goes to RyuNET for the players who join, and
  * a player picking a mode stops following another host's room. */
-void (*runtime_online_mode_chosen)(int mode, int private_room); /* 0 normal, 1 itemless, 2 n.sane, 3 elimination */
+void (*runtime_online_mode_chosen)(int mode, int private_room); /* 0 normal, 1 itemless, 2 n.sane, 3 elimination, 4 crossworld */
 
 /* A joining player takes the room's mode from its host (runtime_room_mode.c): 0 Normal, 1 Itemless,
  * 2 N.Sane, whatever this player picked in the selector. Their own choice stays for their own room. */
@@ -462,14 +466,16 @@ void runtime_online_mode_adopt(int mode) {
     runtime_speed_mode_set(mode == 1);
     runtime_nsane_mode_set(mode == 2);
     runtime_elimination_mode_set(mode == 3);
+    runtime_crossworld_mode_set(mode == 4);
     printf("Native Online mode: %s (the host's private room)\n",
-           mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : mode == 3 ? "ELIMINATION" : "NORMAL");
+           mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : mode == 3 ? "ELIMINATION" : mode == 4 ? "CROSSWORLD" : "NORMAL");
 }
 
 int runtime_online_mode_private_speed(void) { return private_speed_selected; }
 int runtime_online_mode_itemless_collision(void) { return private_collision_selected; }
 int runtime_online_mode_private_nsane(void) { return private_nsane_selected; }
 int runtime_online_mode_private_elimination(void) { return private_elimination_selected; }
+int runtime_online_mode_private_crossworld(void) { return private_crossworld_selected; }
 
 static void *pointer_at(const void *object, size_t offset) {
     void *pointer;
@@ -1057,6 +1063,14 @@ static void ABI private_settings_sending(unsigned char *event) {
 
 /* The map loader runs after settings synchronization, on host and peers. Keep
  * the lobby's racing UI mode until this boundary, then use native CUP scoring. */
+/* How many play on this PC */
+int runtime_online_mode_local_players(void) {
+    void *list = player_manager && *player_manager ? pointer_at(*player_manager, 0x10) : NULL;
+    int n = 0;
+    for (int c = 0; list && c < 4; ++c) n += find_player(list, controller_player(c + 1)) != NULL;
+    return n;
+}
+
 static void ABI load_private_map(const char *map, int reason) {
     apply_pending_online_reset();
     runtime_private_party_cancel();
@@ -1081,12 +1095,15 @@ static void ABI load_private_map(const char *map, int reason) {
             return;
         }
         pending_private_map[0]=0;
-        if (!verified) {
-        puts("Native private race: mode verification failed; cancelling before track loading");
-        return_to_lobby();
-        native_notice(runtime_text("Cannot synchronize the host's race mode. Return to the lobby and retry."), NULL);
-        return;
-    }
+        /* Crossworld: every track of the draw is here, and room for them */
+        const char *trouble = verified ? runtime_crossworld_race_trouble(map) :
+            "Cannot synchronize the host's race mode. Return to the lobby and retry.";
+        if (trouble) {
+            printf("Native private race: %s; cancelling before track loading\n", trouble);
+            return_to_lobby();
+            native_notice(runtime_text(trouble), NULL);
+            return;
+        }
     }
     if (!lobby) runtime_ranked_race_begin();
     assign_handle((unsigned char *)&ranked_score_project, NULL);
@@ -1112,10 +1129,11 @@ static void ABI load_private_map(const char *map, int reason) {
     private_single_race_active = map && !runtime_public_match_active() && is_private() && next_mode == 1 &&
         strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby") &&
         strcasecmp(map, "octane/octane_startscreen/octane_startscreen");
+    runtime_crossworld_map_loading(private_single_race_active);
     if (private_single_race_active)
         printf("Native private race: loading %s mode=%s teams=%d\n", map,
                runtime_speed_race_active() ? "ITEMLESS" : runtime_nsane_race_active() ? "N.SANE" :
-               runtime_elimination_mode_enabled() ? "ELIMINATION" : "NORMAL",
+               runtime_elimination_mode_enabled() ? "ELIMINATION" : runtime_crossworld_mode_enabled() ? "CROSSWORLD" : "NORMAL",
                race_settings && *race_settings ? *(int *)(*race_settings + 0x28) : 1);
     const int incomplete_cup_return = private_cup_race_active && !cup_final_results_ready &&
         map && !strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby");
@@ -5732,17 +5750,19 @@ int runtime_online_player_card(OnlinePlayerCard *out) {
 
 /* Any thread: 1 while the Mode Select screen ("go to lobby", Game Mode, Race Type) is on screen, not for Ranked
  * (its own notice and badge are there): the mode its selector shows (icon file name, title, description) and
- * the race type when Cup is picked. Selector: 0 Normal, 1 Itemless, 2 Battle, 3 N.Sane, 4 Elimination. */
+ * the race type when Cup is picked. Selector: 0 Normal, 1 Itemless, 2 Battle, 3 N.Sane, 4 Elimination,
+ * 5 Crossworld. */
 int runtime_online_mode_choice(char *icon, size_t icon_size, char *title, size_t title_size, char *text, size_t text_size) {
     const uint64_t at = __atomic_load_n(&mode_select_updated_ms, __ATOMIC_RELAXED);
     if (!mode_select_active || !at || monotonic_ms() - at > 300 || runtime_ranked_selected()) return 0;
-    static const char *const icons[] = {"normal", "itemless", "battle", "nsane", "elimination"};
-    static const char *const names[] = {"NORMAL", "ITEMLESS", "BATTLE", "N.SANE MODE", "ELIMINATION"};
+    static const char *const icons[] = {"normal", "itemless", "battle", "nsane", "elimination", "crossworld"};
+    static const char *const names[] = {"NORMAL", "ITEMLESS", "BATTLE", "N.SANE MODE", "ELIMINATION", "CROSSWORLD"};
     static const char *const texts[] = {
         "Classic race with items: the first to cross the finish line wins.", "No items: pure driving and boosts.",
         "Battle arenas: knock out your rivals with items.", "Two items at once: chaos from start to finish.",
-        "Every so often the last place is out. The last one standing wins."};
-    const int m = selector_mode_index >= 0 && selector_mode_index <= 4 ? selector_mode_index : 0;
+        "Every so often the last place is out. The last one standing wins.",
+        "Every lap is on another track, drawn at random. The portal shows which one."};
+    const int m = selector_mode_index >= 0 && selector_mode_index <= 5 ? selector_mode_index : 0;
     const int cup = m != 2 && is_private() && private_cup_selected;
     if (icon) snprintf(icon, icon_size, "%s", icons[m]);
     if (title) {
@@ -6057,7 +6077,7 @@ static void refresh_lobby_card(unsigned char *owner) {
     /* Show the chosen/adopted mode even before another player sends game traffic. */
     snprintf(mode, sizeof mode, "%s RACE - %s", cup_mode ? "CUP" : "SINGLE",
              runtime_speed_mode_enabled() ? "ITEMLESS" : runtime_nsane_mode_enabled() ? "N.SANE MODE" :
-             runtime_elimination_mode_enabled() ? "ELIMINATION" : "NORMAL");
+             runtime_elimination_mode_enabled() ? "ELIMINATION" : runtime_crossworld_mode_enabled() ? "CROSSWORLD" : "NORMAL");
     update_card(owner, name, mode, preview, 0);
 }
 
@@ -6236,12 +6256,12 @@ static void collision_selector_event(unsigned char *self, void *event, unsigned 
     collision_selector_visibility(self, owner);
 }
 
-/* The TEAMS row: hidden in an Elimination room (one racer wins, teams mean nothing there), its neighbours' up/down
+/* The TEAMS row: hidden in an Elimination or Crossworld room (one racer wins, teams mean nothing there), its neighbours' up/down
  * navigation going round it; shown again for another mode. */
 static void team_row_visibility(unsigned char *self, unsigned char *owner) {
     static unsigned char *hidden_owner;
     if (!owner) return;
-    const int hide = is_private() && !battle_selected() && runtime_elimination_mode_enabled();
+    const int hide = is_private() && !battle_selected() && alone_mode();
     if (!hide && hidden_owner != owner) return;   /* never hidden by us: as the game has it */
     unsigned flags;
     memcpy(&flags, owner + 12, 4);
@@ -6249,7 +6269,7 @@ static void team_row_visibility(unsigned char *self, unsigned char *owner) {
     if (wanted != flags) {
         memcpy(owner + 12, &wanted, 4);
         static int told = -1;   /* the game sets the row's flags again and again: told once per change */
-        if (told != hide) printf("Native private TEAM: the teams row %s (Elimination room)\n", hide ? "hidden" : "shown again");
+        if (told != hide) printf("Native private TEAM: the teams row %s (a room without teams)\n", hide ? "hidden" : "shown again");
         told = hide;
     }
     hidden_owner = hide ? owner : NULL;
@@ -6263,7 +6283,7 @@ static void team_row_visibility(unsigned char *self, unsigned char *owner) {
 static void ABI team_count_update(unsigned char *self, unsigned char *owner, float dt) {
     original_selector_update(self, owner, dt);
     if (!collision_selector(self)) {
-        if (runtime_elimination_mode_enabled() && is_private() && race_settings && *race_settings) {
+        if (alone_mode() && is_private() && race_settings && *race_settings) {
             int teams;
             memcpy(&teams, *race_settings + 0x28, 4);
             if (teams != 1) {
@@ -6391,7 +6411,8 @@ static void refresh_mode_options(unsigned char *self) {
         (unsigned char)(private || runtime_public_itemless_available()),
         (unsigned char)(private || !runtime_ranked_selected()),
         (unsigned char)(private && runtime_nsane_available()),
-        (unsigned char)(private && runtime_elimination_available())};   /* ELIMINATION: private rooms only */
+        (unsigned char)(private && runtime_elimination_available()),   /* ELIMINATION, CROSSWORLD: private rooms only */
+        (unsigned char)(private && runtime_crossworld_available())};
     const int changed = memcmp(items, enabled, (size_t)count);
     memcpy(items, enabled, (size_t)count);
     self[0x194] = 1;
@@ -6414,7 +6435,7 @@ static void ABI selector_update(unsigned char *self, unsigned char *owner, float
     if (count == 3 || (count >= 4 && mode_selector(self, count))) {
         if (mode_select_active)
             __atomic_store_n(&mode_select_updated_ms, monotonic_ms(), __ATOMIC_RELAXED);
-        race_type_visibility(self, owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
+        race_type_visibility(self, owner, is_private() && !single_only(selector_mode_index));
         unsigned char *root = ranked_mode_select_root(owner);
         if (root) {
             const int ranked = runtime_ranked_selected() && !is_private();
@@ -6426,7 +6447,7 @@ static void ABI selector_update(unsigned char *self, unsigned char *owner, float
     } else if (count == 2 && race_type_selector(self)) {
         unsigned char *mode_owner = pointer_at(self, 0x110);
         unsigned char *mode = row_behavior(mode_owner);
-        if (mode) race_type_visibility(mode, mode_owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
+        if (mode) race_type_visibility(mode, mode_owner, is_private() && !single_only(selector_mode_index));
     }
 }
 
@@ -6513,10 +6534,10 @@ int runtime_online_mode_in_private(void) {
  * flag does not hold during these races (runtime_speed_race_active, Itemless). */
 int runtime_online_mode_private_cup_race(void) { return private_cup_race_active; }
 
-/* The Game Mode selector: NORMAL / ITEMLESS / BATTLE (/ N.SANE MODE / ELIMINATION), recognized by its labels so
+/* The Game Mode selector: NORMAL / ITEMLESS / BATTLE (/ N.SANE MODE / ELIMINATION / CROSSWORLD), recognized by its labels so
  * that another selector with as many options (team count) is never taken for it. */
 static int mode_selector(const unsigned char *self, int count) {
-    if (count < 3 || count > 5) return 0;
+    if (count < 3 || count > 6) return 0;
     unsigned char *options = pointer_at(self, 0x1a8);
     const char **labels = options ? pointer_at(options, 0x20) : NULL;
     return labels && runtime_text_is(labels[1], "ITEMLESS");
@@ -6545,6 +6566,7 @@ static void ABI select_mode(void *sender, int index) {
     if (!private && index == 1 && !runtime_public_itemless_available()) return;
     if (index == 3 && (!private || !runtime_nsane_available())) return; /* N.Sane: private rooms only */
     if (index == 4 && (!private || !runtime_elimination_available())) return; /* Elimination: private rooms only */
+    if (index == 5 && (!private || !runtime_crossworld_available())) return; /* Crossworld: private rooms only */
     selector_mode_index = index;
     clear_team_selector();
     cup_timer_pending = 0;
@@ -6553,22 +6575,25 @@ static void ABI select_mode(void *sender, int index) {
     const int speed = index == 1 && private;
     const int nsane = index == 3 && private;
     const int elimination = index == 4 && private;
+    const int crossworld = index == 5 && private;
     if (private) {
         private_speed_selected = speed;
         private_nsane_selected = nsane;
         private_elimination_selected = elimination;
-        if (index == 2 || index == 4) {   /* BATTLE, ELIMINATION: no CUP */
+        private_crossworld_selected = crossworld;
+        if (single_only(index)) {
             private_cup_selected = 0;
             remote_cup_selected = -1;
         }
     }
-    /* Room mode for RyuNET: 0 normal, 1 itemless (speed), 2 n.sane, 3 elimination. */
-    if (runtime_online_mode_chosen) runtime_online_mode_chosen(speed ? 1 : nsane ? 2 : elimination ? 3 : 0, private);
+    /* Room mode for RyuNET: 0 normal, 1 itemless (speed), 2 n.sane, 3 elimination, 4 crossworld. */
+    if (runtime_online_mode_chosen) runtime_online_mode_chosen(speed ? 1 : nsane ? 2 : elimination ? 3 : crossworld ? 4 : 0, private);
     runtime_speed_mode_set(speed);
     runtime_nsane_mode_set(nsane);
     runtime_elimination_mode_set(elimination);
+    runtime_crossworld_mode_set(crossworld);
     printf("Native Online mode: %s (%s)\n", index == 1 ? "ITEMLESS" : index == 2 ? "BATTLE" :
-           index == 3 ? "N.SANE" : index == 4 ? "ELIMINATION" : "NORMAL", private ? "private" : "public");
+           index == 3 ? "N.SANE" : index == 4 ? "ELIMINATION" : index == 5 ? "CROSSWORLD" : "NORMAL", private ? "private" : "public");
     original_choice(sender, index == 2 ? 1 : 0);
 }
 
@@ -6608,6 +6633,7 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         /* N.Sane (the fourth option): private rooms only, when its hooks are in. */
         if (count >= 4) items[3] = (unsigned char)(private && runtime_nsane_available());
         if (count >= 5) items[4] = (unsigned char)(private && runtime_elimination_available());   /* ELIMINATION */
+        if (count >= 6) items[5] = (unsigned char)(private && runtime_crossworld_available());    /* CROSSWORLD */
         int type;
         memcpy(&type, *network + 0x13c, sizeof type);
         const int following = runtime_room_mode_following();
@@ -6616,7 +6642,10 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
             (following ? runtime_nsane_mode_enabled() : private_nsane_selected);
         const int private_elimination = count >= 5 && items[4] &&
             (following ? runtime_elimination_mode_enabled() : private_elimination_selected);
+        const int private_crossworld = count >= 6 && items[5] &&
+            (following ? runtime_crossworld_mode_enabled() : private_crossworld_selected);
         int index = type == 2 && items[2] ? 2 : private && private_nsane ? 3 : private && private_elimination ? 4 :
+                    private && private_crossworld ? 5 :
                     (items[1] && (private ? private_speed : runtime_public_itemless_selected()) ? 1 : 0);
         if (!private && matchmaking_return_mode>=0) {
             if (matchmaking_return_mode<3 && items[matchmaking_return_mode]) index=matchmaking_return_mode;
@@ -6636,9 +6665,10 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         runtime_speed_mode_set(private && index == 1);
         runtime_nsane_mode_set(private && index == 3);
         runtime_elimination_mode_set(private && index == 4);
+        runtime_crossworld_mode_set(private && index == 5);
         /* The asset already supplies all options. Keep the base selector initialization. */
         base_event(self, event, owner);
-        race_type_visibility(self, owner, private && index != 2 && index != 4);   /* BATTLE, ELIMINATION: single races */
+        race_type_visibility(self, owner, private && !single_only(index));
     } else {
         const int previous = customized_selector;
         const int mode = mode_selector(self, count);
@@ -6648,7 +6678,7 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         customized_selector = previous;
         if (mode && generation == lobby_project_generation && !runtime_public_vote_guest_holding()) {
             /* The emitted choice precedes both native UI and network updates. */
-            race_type_visibility(self, owner, is_private() && selector_mode_index != 2 && selector_mode_index != 4);
+            race_type_visibility(self, owner, is_private() && !single_only(selector_mode_index));
         }
     }
 }

@@ -3151,6 +3151,7 @@ void ABI runtime_replay_tick(void) {
     STUTTER_TIMED("online menus and rooms", runtime_online_mode_note_frame());
     STUTTER_TIMED("Discord presence", runtime_presence_tick());
     STUTTER_TIMED("elimination", runtime_elimination_tick());
+    STUTTER_TIMED("crossworld", runtime_crossworld_tick());
     STUTTER_TIMED("floor items", runtime_floor_items_tick());
     STUTTER_TIMED("save items", runtime_save_inventory_tick());
     STUTTER_TIMED("kart looks", (invisible_look(racing), departed_look(racing,rr_race_clock()), out_look(racing, rr_race_clock())));

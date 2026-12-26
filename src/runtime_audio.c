@@ -199,6 +199,7 @@ static int32_t output_port(int32_t handle, const void *data, int pace) {
         static float extra[2048*2];
         int add=(p==ports && p->channels>=2);
         if(add)blower_render(extra,(unsigned)p->frames);
+        if(add)runtime_crossworld_sound(extra,(unsigned)p->frames);
         float gain[8];
         for (int c=0;c<p->channels;++c) gain[c]=(float)p->volume[c]/VOLUME_0DB*player;
         for (size_t f=0;f<(size_t)p->frames;++f) {

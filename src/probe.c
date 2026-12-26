@@ -421,6 +421,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         }
     }
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
+        if (runtime_memory_commit_fault((uintptr_t)record->ExceptionInformation[1],record->ExceptionInformation[0]==1)) return EXCEPTION_CONTINUE_EXECUTION;
         /* GPU page tracking (write-protected guest pages) is resolved first. */
         if (gpu_enabled && bbgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
         if (runtime_fault_recover) {
@@ -1508,8 +1509,14 @@ int main(int argc, char **argv) {
     runtime_party_server_init(); /* opt-in BB_PARTY_SERVER=1: server-backed private parties */
     /* After the replays: N.Sane chains through their item-box hook (runtime_nsane.c). */
     if (!runtime_nsane_start(image, size)) fail("native N.Sane item callbacks could not be installed");
+    runtime_crossworld_start(image, size); /* a track per lap (test: BB_CROSSWORLD), with the replays' helpers */
     if (!runtime_hero_guard_start(image, size)) fail("start screen racer guard could not be installed");
     runtime_time_digits_start(image, size); /* race times with thousandths (BB_TIME_MS=0 off) */
+    if (getenv("BB_START_ONLY")) { /* a check without the game (with --cpu-only, without a window): what was hooked is in the log */
+        puts("Start only: the game's code is not entered");
+        fflush(NULL);
+        _exit(0);
+    }
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};

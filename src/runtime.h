@@ -262,6 +262,7 @@ int runtime_elimination_ghost_kart(void *entity);   /* a kart out of the race: n
 int runtime_elimination_mode_enabled(void);
 int runtime_elimination_available(void);    /* its hooks are in: the selector offers it */
 int runtime_online_mode_private_elimination(void);   /* runtime_online_mode.c: this player's own pick */
+int runtime_online_mode_private_crossworld(void);
 int runtime_online_racer_id(void *racer);            /* the host's id of a racer, -1 unknown */
 int runtime_online_private_single_race(void);        /* a private room's single race is on */
 /* runtime_net.c: the host's list of racers out, in a RYUPN1 packet (kind 6) next to the game's packets */
@@ -270,6 +271,18 @@ int runtime_elimination_net_receive(const char *peer, const uint8_t *in, size_t 
 int runtime_floor_items_start(unsigned char *image, size_t size); /* runtime_floor_items.c: items on a moving floor */
 void runtime_floor_items_tick(void);                             /* the game's thread, every frame */
 void runtime_elimination_tick(void);                             /* the game's thread, every frame */
+int runtime_crossworld_start(unsigned char *image, size_t size); /* runtime_crossworld.c (private rooms' CROSSWORLD mode) */
+void runtime_crossworld_mode_set(int enabled);
+int runtime_online_mode_local_players(void);                     /* how many play on this PC (runtime_online_mode.c) */
+int runtime_crossworld_mode_enabled(void);
+int runtime_crossworld_available(void);                          /* its hooks and its memory are there: the selector offers it */
+int runtime_crossworld_racing(void);                             /* this race goes through several tracks */
+void runtime_crossworld_draw(char *deck, size_t size);           /* the host: the order of the next race's tracks, a letter each */
+int runtime_crossworld_deck_set(const char *deck);               /* everybody: the host's; 0: not one of this version's */
+const char *runtime_crossworld_race_trouble(const char *map);    /* why this PC cannot load that race (a text), 0 it can */
+void runtime_crossworld_map_loading(int private_race);
+void runtime_crossworld_tick(void);                              /* the game's thread, every frame */
+void runtime_crossworld_sound(float *stereo, unsigned frames);   /* adds the portal's sound (the sound's thread) */
 void runtime_elimination_map_loading(const char *map);
 int runtime_elimination_holds_race(void *rules); /* 0xf34430 (runtime_online_mode.c): 1 = the race goes on */
 void runtime_elimination_hud_lap(unsigned char *hud); /* 0xe63f20 (runtime_replay_play.c) */
@@ -293,6 +306,15 @@ void runtime_time_digits_start(unsigned char *image, size_t size);   /* race tim
 /* Larger memory pools than the console's (runtime_memory.c, runtime_memory_pools.c). */
 #define RUNTIME_MEMORY_LEVEL_EXTRA (UINT64_C(512) << 20)
 #define RUNTIME_MEMORY_ALL_EXTRA (UINT64_C(2048) << 20)
+#define RUNTIME_MEMORY_CROSSWORLD runtime_crossworld_memory(0)      /* the ways to the line of each track (5 lanes, 8 stretches: 5^8) */
+#define RUNTIME_MEMORY_TRACKS runtime_crossworld_memory(1)          /* and the tracks themselves */
+uint64_t runtime_crossworld_memory(int tracks);
+#ifdef _WIN32
+int runtime_memory_commit_fault(uintptr_t address, int write);      /* runtime_memory.c: memory committed as it is used */
+void runtime_memory_lazy_only(uintptr_t address, uint64_t size);
+uint64_t runtime_memory_committed(void);
+uint64_t runtime_memory_spare(uint64_t size);
+#endif
 uint64_t runtime_memory_extra(void);
 void runtime_memory_pools_start(unsigned char *image, size_t size, int pro);
 int runtime_nsane_available(void);

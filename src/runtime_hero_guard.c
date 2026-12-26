@@ -334,12 +334,14 @@ static int port_track_level(const char *level) {
     return 0;
 }
 
+int runtime_crossworld_tracks(void);       /* runtime_crossworld.c: in the race that was left */
 /* At "LOADING LEVEL" after a level was left: its script types still registered, unregistered. 1 when any. */
 static int release_left_types(const TypeSeen *now, int n, const char *left_level) {
     static int off = -1;
     if (off < 0) { const char *e = getenv("BB_TYPE_RELEASE"); off = e && e[0] == '0'; }
     if (!types_leaving || !types_loading) return 0;
-    const TypeSeen *left[64];
+    enum { MOST = 256 };
+    const TypeSeen *left[MOST];
     int count = 0;
     for (int i = 0; i < n; ++i) {
         const TypeSeen *was = find_type(types_leaving, types_leaving_count, &now[i]);
@@ -348,14 +350,15 @@ static int release_left_types(const TypeSeen *now, int n, const char *left_level
             continue;
         const unsigned char *type = now[i].type;
         if (!host_readable(type) || !host_readable(type + 0x80)) continue;
-        if (count == 64) {
-            printf("Type guard: more than 64 script types left by the level that was left; none unregistered\n");
+        if (count == MOST) {
+            printf("Type guard: more than 256 script types left by the level that was left; none unregistered\n");
             return 0;
         }
         left[count++] = &now[i];
     }
     if (!count) return 0;
-    const int release = !off && type_unregister && port_track_level(left_level);
+    const int mixed = runtime_crossworld_tracks() > 1;      /* a game level with the port's tracks added to it */
+    const int release = !off && type_unregister && (mixed || port_track_level(left_level));
     int done = 0;
     for (int i = 0; i < count; ++i) {
         unsigned char *type = (unsigned char *)left[i]->type;

@@ -74,6 +74,7 @@ static void read_fx(void) {
         printf("Kart audio: FX %.1f%%\n",100.f*v);
     }
 }
+float blower_fx(void){ read_fx(); return atomic_load_explicit(&fx_q16,memory_order_relaxed)/65536.f; }
 void blower_exhaust(void *entity,int state){
     if(entity && (uintptr_t)entity==atomic_load_explicit(&selected,memory_order_relaxed))
         atomic_store(&nozzle,state);

@@ -46,7 +46,13 @@ static void start(void *(*run)(void *), void *arg) {
 
 static pthread_mutex_t publish_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned publish_generation;
-static int publish_running, publish_speed; /* the room mode: 0 normal, 1 speed (Itemless), 2 nsane, 3 elimination */
+static int publish_running, publish_speed; /* the room mode: 0 normal, 1 speed (Itemless), 2 nsane, 3 elimination, 4 crossworld */
+static const char *const MODES[] = {"normal", "speed", "nsane", "elimination", "crossworld"};
+static const char *const MODE_NAMES[] = {"NORMAL", "ITEMLESS", "N.SANE", "ELIMINATION", "CROSSWORLD"};
+#define MODE_COUNT ((int)(sizeof MODES / sizeof *MODES))
+#define CROSSWORLD 4
+#define DECK_SIZE 72                 /* the order of a Crossworld race's tracks, a letter each (runtime_crossworld.c) */
+static char publish_deck[DECK_SIZE];
 static int publish_ok;
 
 static void *publish(void *arg) {
@@ -55,18 +61,20 @@ static void *publish(void *arg) {
         pthread_mutex_lock(&publish_lock);
         const unsigned generation = publish_generation;
         const int speed = publish_speed;
+        char deck[DECK_SIZE];
+        memcpy(deck, publish_deck, sizeof deck);
         pthread_mutex_unlock(&publish_lock);
         int accepted = 0;
         const char *me = runtime_np_get_online_name();
         if (me && nickname_ok(me)) {
             runtime_public_itemless_announce();
-            char target[128], body[128];
-            snprintf(target, sizeof target, "/ryunet/room-mode?name=%s&mode=%s&format=text", me,
-                     speed == 1 ? "speed" : speed == 2 ? "nsane" : speed == 3 ? "elimination" : "normal");
+            char target[256], body[128];
+            snprintf(target, sizeof target, "/ryunet/room-mode?name=%s&mode=%s%s%s&format=text", me, MODES[speed],
+                     speed == CROSSWORLD ? "&deck=" : "", speed == CROSSWORLD ? deck : "");
             const int status = runtime_ryunet_request("POST", target, body, sizeof body);
             accepted = status == 200 && !strcmp(body, "status ok\n");
             printf("Native Online mode: this private room is %s for the players who join (RyuNET %d)\n",
-                   speed == 1 ? "ITEMLESS" : speed == 2 ? "N.SANE" : speed == 3 ? "ELIMINATION" : "NORMAL", status);
+                   MODE_NAMES[speed], status);
             fflush(stdout);
         }
         pthread_mutex_lock(&publish_lock);
@@ -81,8 +89,15 @@ static void *publish(void *arg) {
 }
 
 static void publish_mode(int speed) {
+    char deck[DECK_SIZE] = "";
+    if (speed < 0 || speed >= MODE_COUNT) speed = 0;
+    if (speed == CROSSWORLD) {      /* this room's next race: a new draw */
+        runtime_crossworld_draw(deck, sizeof deck);
+        runtime_crossworld_deck_set(deck);
+    }
     pthread_mutex_lock(&publish_lock);
     publish_speed = speed;
+    memcpy(publish_deck, deck, sizeof publish_deck);
     publish_ok = 0;
     ++publish_generation;
     /* One writer preserves selection order even when HTTP requests finish late. */
@@ -111,7 +126,8 @@ void runtime_room_mode_hosting(void) {
     runtime_room_mode_left();
     publish_mode(!runtime_online_mode_in_private() ? 0 : runtime_online_mode_private_speed() ? 1 :
                  runtime_online_mode_private_nsane() ? 2 :
-                 runtime_online_mode_private_elimination() ? 3 : 0);
+                 runtime_online_mode_private_elimination() ? 3 :
+                 runtime_online_mode_private_crossworld() ? CROSSWORLD : 0);
 }
 
 /* The joining player follows the host's room while in it: the host can pick Normal or Speed again
@@ -140,30 +156,38 @@ int runtime_room_mode_ready(void) {
     return ready;
 }
 
-/* This player's room mode as RyuNET names it: 0 normal, 1 speed (Itemless), 2 nsane, 3 elimination. */
+/* This player's room mode as RyuNET names it (MODES). */
 static int current_mode(void) {
-    return runtime_speed_mode_enabled() ? 1 : runtime_nsane_mode_enabled() ? 2 : runtime_elimination_mode_enabled() ? 3 : 0;
+    return runtime_speed_mode_enabled() ? 1 : runtime_nsane_mode_enabled() ? 2 : runtime_elimination_mode_enabled() ? 3 :
+           runtime_crossworld_mode_enabled() ? CROSSWORLD : 0;
 }
 
-static int read_mode(const char *host) {
-    char target[128], body[128] = "", word[16], extra;
+/* `deck`: with Crossworld, the order of the next race's tracks */
+static int read_mode(const char *host, char deck[DECK_SIZE]) {
+    char target[128], body[160] = "", word[16], extra;
+    _Static_assert(DECK_SIZE == 72, "the scan below");
     snprintf(target, sizeof target, "/ryunet/room-mode?host=%s&format=text", host);
     const int status = runtime_ryunet_request("GET", target, body, sizeof body);
-    if (status != 200 || sscanf(body, "mode %15s %c", word, &extra) != 1) return -1;
-    return !strcmp(word, "speed") ? 1 : !strcmp(word, "nsane") ? 2 : !strcmp(word, "elimination") ? 3 :
-           !strcmp(word, "normal") ? 0 : -1;
+    deck[0] = 0;
+    if (status != 200) return -1;
+    const int words = sscanf(body, "mode %15s %71s %c", word, deck, &extra);
+    for (int mode = 0; words > 0 && mode < MODE_COUNT; ++mode)
+        if (!strcmp(word, MODES[mode])) return words == (mode == CROSSWORLD ? 2 : 1) ? mode : -1;
+    return -1;
 }
 
 typedef struct { char host[24]; unsigned generation, publication, epoch; int guest; } VerifyMode;
 static int verify_running, verify_done, verify_speed;
 static unsigned verify_epoch;
 static VerifyMode verification;
+static char verify_deck[DECK_SIZE];
 static void *verify_mode(void *arg) {
     VerifyMode *job=arg;
-    int speed=read_mode(job->host);
+    char deck[DECK_SIZE];
+    int speed=read_mode(job->host,deck);
     pthread_mutex_lock(&follow_lock);
     if (job->epoch == verify_epoch) {
-        verification=*job; verify_speed=speed; verify_done=1;
+        verification=*job; verify_speed=speed; memcpy(verify_deck,deck,sizeof verify_deck); verify_done=1;
     }
     verify_running=0;
     pthread_mutex_unlock(&follow_lock);
@@ -180,11 +204,13 @@ int runtime_room_mode_begin_race(void) {
         pthread_mutex_lock(&publish_lock);
         int valid=verification.generation==follow_generation && verify_speed>=0 &&
             (verification.guest || (verification.publication==publish_generation && publish_ok &&
-                                    verify_speed==current_mode()));
+                                    verify_speed==current_mode() &&
+                                    (verify_speed!=CROSSWORLD || !strcmp(verify_deck,publish_deck))));
         pthread_mutex_unlock(&publish_lock);
         if (valid) {
             race_frozen=1;
             if (verification.guest) runtime_online_mode_adopt(verify_speed);
+            if (verify_speed==CROSSWORLD) runtime_crossworld_deck_set(verify_deck);
         }
         pthread_mutex_unlock(&follow_lock);
         return valid;
@@ -213,8 +239,11 @@ int runtime_room_mode_race_frozen(void) {
 
 void runtime_room_mode_end_race(void) {
     pthread_mutex_lock(&follow_lock);
+    const int raced = race_frozen, ours = !followed_host[0];
     race_frozen = 0; verify_done=0; ++verify_epoch;
     pthread_mutex_unlock(&follow_lock);
+    /* The host draws the next race's tracks. */
+    if (raced && ours && runtime_online_mode_in_private() && runtime_crossworld_mode_enabled()) publish_mode(CROSSWORLD);
 }
 
 typedef struct {
@@ -237,7 +266,8 @@ static void *follow(void *arg) {
     Follow *f = arg;
     runtime_public_itemless_announce();
     for (unsigned asked = 0; following(f) && asked < 12u * 3600u / 2u; ++asked) {
-        const int speed = read_mode(f->host);
+        char deck[DECK_SIZE];     /* taken when a race begins (runtime_room_mode_begin_race) */
+        const int speed = read_mode(f->host, deck);
         follow_update(f, speed);
         const struct timespec pause = {2, 0};
         nanosleep(&pause, NULL);
@@ -278,6 +308,7 @@ void runtime_room_mode_left(void) {
     runtime_speed_mode_set(runtime_online_mode_private_speed());
     runtime_nsane_mode_set(runtime_online_mode_private_nsane());
     runtime_elimination_mode_set(runtime_online_mode_private_elimination());
+    runtime_crossworld_mode_set(runtime_online_mode_private_crossworld());
     pthread_mutex_unlock(&follow_lock);
     runtime_race_options_leave_room();
     runtime_online_mode_request_leave(0);
@@ -292,11 +323,13 @@ void runtime_room_mode_takeover(void) {
     runtime_speed_mode_set(runtime_online_mode_private_speed());
     runtime_nsane_mode_set(runtime_online_mode_private_nsane());
     runtime_elimination_mode_set(runtime_online_mode_private_elimination());
+    runtime_crossworld_mode_set(runtime_online_mode_private_crossworld());
     pthread_mutex_unlock(&follow_lock);
     runtime_race_options_leave_room();
     publish_mode(!runtime_online_mode_in_private() ? 0 : runtime_online_mode_private_speed() ? 1 :
                  runtime_online_mode_private_nsane() ? 2 :
-                 runtime_online_mode_private_elimination() ? 3 : 0);
+                 runtime_online_mode_private_elimination() ? 3 :
+                 runtime_online_mode_private_crossworld() ? CROSSWORLD : 0);
 }
 
 void runtime_room_mode_host_name(char out[24]) {
