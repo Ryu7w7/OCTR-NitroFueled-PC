@@ -284,6 +284,7 @@ void runtime_crossworld_draw(char *deck, size_t size);           /* the host: th
 int runtime_crossworld_deck_set(const char *deck);               /* everybody: the host's; 0: not one of this version's */
 const char *runtime_crossworld_race_trouble(const char *map);    /* why this PC cannot load that race (a text), 0 it can */
 void runtime_crossworld_map_loading(int private_race);
+int runtime_crossworld_starting(void);                           /* the karts have just been let go, on the grid */
 void runtime_crossworld_tick(void);                              /* the game's thread, every frame */
 void runtime_crossworld_sound(float *stereo, unsigned frames);   /* adds the portal's sound (the sound's thread) */
 void runtime_elimination_map_loading(const char *map);

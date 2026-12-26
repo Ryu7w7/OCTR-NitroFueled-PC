@@ -2424,6 +2424,15 @@ static void ABI scaled_clock_timestep(TimestepRegisters *r) {
     if (!timestep_clock || clock!=*timestep_clock) return;
     const float ticks=real(clock,0x18)*8192, scale=real(clock,0x2c);
     const float largest=(274.f/8192*scale)*8192;
+    if (ticks*scale>=274 && runtime_crossworld_starting()) {
+        /* As the karts of a Crossworld race come down on the grid no frame is longer than the PS4's: the game lets them
+         * last 0.1 s, and after loading seven tracks some do. */
+        const float dt=274.f/8192;
+        memcpy((char *)clock+0x24,&dt,sizeof dt);
+        scaled_clock_step.valid=0;
+        r->rax=(uint32_t)(dt*8192); r->resume+=4;
+        return;
+    }
     if (fabsf(real(clock,0x34))>5e-7f || !(ticks>=9 && ticks<273) || ticks!=floorf(ticks) ||
         !(scale>=0) || !(largest<2147483648.f)) {
         scaled_clock_step.valid=0; return;

@@ -527,6 +527,16 @@ static int track_number(const char *name) {
     return -1;
 }
 
+/* Tracks made from another one whose map files kept their names (t506_luminous_art.igz and six more are in Baku's package
+ * too): the game takes the two for the same file, and one of the tracks had no road nor houses. Never both in a race */
+static const char *const SAME_FILES[][2] = {{"t506_luminous", "t927_bakuxmas"}};
+static int twin_of(int track) {
+    for (size_t i = 0; track >= 0 && i < sizeof SAME_FILES / sizeof *SAME_FILES; i++)
+        for (int k = 0; k < 2; k++)
+            if (!strcmp(TRACKS[track].name, SAME_FILES[i][k])) return track_number(SAME_FILES[i][!k]);
+    return -1;
+}
+
 static int level_memory(int of_all);
 static char *effects_of;
 static void let_grow(char *manager);
@@ -563,7 +573,7 @@ static void draw(const char *zone, void *zones, int room) {
     for (int i = 0; i < TRACK_COUNT; i++) {
         char path[200];
         snprintf(path, sizeof path, "octane/%s/%s", TRACKS[i].name, TRACKS[i].name);
-        if (i == own || !game.zone_by_name(zones, path)) continue;
+        if (i == own || (own >= 0 && i == twin_of(own)) || !game.zone_by_name(zones, path)) continue;
         const int at = (int)random_below((unsigned)++some);
         have[some - 1] = have[at], have[at] = i;
     }
@@ -579,7 +589,7 @@ static void draw(const char *zone, void *zones, int room) {
         const int pick = can[random_below((unsigned)(n + 1) / 2)];
         raced[pick] = races, room -= TRACKS[pick].size;
         for (int i = 0; i < some; i++)
-            if (have[i] == pick) { have[i] = have[--some]; break; }
+            if (have[i] == pick || have[i] == twin_of(pick)) have[i--] = have[--some];
         snprintf(drawn[drawn_count++], sizeof *drawn, "%s", TRACKS[pick].name);
         printf("Crossworld: drawn: %s (one of %d, %d MiB left)\n", TRACKS[pick].name, n, room);
     }
@@ -630,13 +640,14 @@ int runtime_crossworld_deck_set(const char *deck) {
 
 static int last_raced[TRACK_COUNT], raced_races;
 
-/* The host's: its tracks shuffled, those of the last races at the end */
+/* The host's: its tracks shuffled, those of the last races at the end. The race's own track is not known yet: of two that
+ * cannot be together neither is in, and each can still be the race's own */
 void runtime_crossworld_draw(char *deck, size_t size) {
     int order[TRACK_COUNT], n = 0;
     if (size) deck[0] = 0;
     if (!installed || size < TRACK_COUNT + 2) return;
     for (int i = 0; i < TRACK_COUNT; i++) {
-        if (!has_track(i)) continue;
+        if (twin_of(i) >= 0 || !has_track(i)) continue;
         const int at = (int)random_below((unsigned)++n);
         order[n - 1] = order[at], order[at] = i;
     }
@@ -2692,7 +2703,6 @@ static void lab_tick(void) {
         lab_game.set_map(lab_level);
         lab_game.load_map();
         step = 2, clock_was = 0, wait = 240;
-        if (frame) RR_AT(frame, 0x2c, float) = 1.0f;                /* three times as fast, the karts of the next race fell through its ground as it loaded */
         return;
     }
     if (step == 2 && clock_was > 1.0f) {
@@ -2750,10 +2760,41 @@ static void lab_falls(void *kart, const float *p, int here) {
     }
 }
 
+/* The karts are on the grid while the rest loads, with the game's time stopped (the frame's +0x28). As it goes on the game
+ * takes from two to seven steps of the physics in that one frame, each as long as the last frame before the time stopped
+ * (+0x24, which nobody writes meanwhile), and the karts are not held by the ground in them: seven of a slow frame and they
+ * were under it, all of them, before the lights (Neo Cortex City, 2026-12-26). So that time is next to nothing until then. */
+static int let_go, lab_nofix;
+int runtime_crossworld_starting(void) { return count > 1 && let_go > 0 && !lab_nofix; }     /* and a second and a half more */
+static void letting_go(void) {
+    char *frame = rr_ptr(RR_D_FRAME);
+    if (count < 2 || !frame || rr_race_clock() > 0) let_go = 0;
+    else if (RR_AT(frame, 0x28, uint8_t)) {
+        let_go = 90;
+        if (!lab_nofix && rr_kart_of(0, 0)) RR_AT(frame, 0x24, float) = 9.0f / 8192;
+    }
+    else if (let_go > 0) let_go--;
+}
+
+/* The lab: BB_CROSSWORLD_SLOW, a letter per race: a, six frames of 0.25 s as the karts are let go; b, the same without the above */
+static void lab_slow(void) {
+    static int live;
+    const char *how = getenv("BB_CROSSWORLD_SLOW"), *frame = rr_ptr(RR_D_FRAME);
+    if (!how || !*how || !lab_races || !frame || count < 2) return;
+    const char c = how[(lab_races - 1) % (int)strlen(how)];
+    lab_nofix = c == 'b';
+    live = RR_AT(frame, 0x28, uint8_t) || rr_race_clock() > 0 ? 0 : live + 1;
+    if (!live || live > 6 || (c != 'a' && c != 'b')) return;
+    struct timespec t = {0, 250000000};
+    nanosleep(&t, 0);
+}
+
 /* The game's thread, every frame */
 void runtime_crossworld_tick(void) {
     if (!installed) return;
     frame_number++;
+    letting_go();
+    if (lab_level[0]) lab_slow();
     lab_tick();
     if (!count && lab_level[0] && rr_race_clock() > 0 && rr_kart_of(0, 0)) {
         float p[3];
