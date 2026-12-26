@@ -8,6 +8,7 @@ void *rr_ptr(size_t offset) { return offset == RR_D_ZONE_SYSTEM ? &zones_there :
 static void *ABI zone_there(void *zones, const char *name) { return missing[0] && strstr(name, missing) ? 0 : zones; }
 static int players = 1;
 int runtime_online_mode_local_players(void) { return players; }
+void runtime_own_songs_mix(char *settings_of, const char *track) { (void)settings_of, (void)track; }
 #ifdef _WIN32
 static uint64_t spare = UINT64_C(4096) << 20;
 uint64_t runtime_memory_spare(uint64_t size) { return size < spare ? size : spare; }
@@ -67,13 +68,16 @@ int main(void) {
     game.zone_by_name = zone_there;
     installed = 1;
     char deck[72], copy[72];
-    int worst = 0, fewest = WORLDS, used[TRACK_COUNT] = {0};
+    int worst = 0, fewest = WORLDS, used[TRACK_COUNT] = {0}, twins = 0;
+    for (int i = 0; i < TRACK_COUNT; i++)
+        if (twin_of(i) >= 0) twins++, assert(twin_of(i) != i && twin_of(twin_of(i)) == i);
+    assert(twins == 2 * (int)(sizeof SAME_FILES / sizeof *SAME_FILES));         /* each name is in the table */
     for (int race = 0; race < 20000; race++) {
         const int own = race % (TRACK_COUNT + 1), laps = 2 + race % 6;
         const char *zone = own < TRACK_COUNT ? TRACKS[own].name : "t999_a_player_s_own";
         RR_AT(settings, 0xc, int32_t) = laps;
         runtime_crossworld_draw(deck, sizeof deck);
-        assert(strlen(deck) == TRACK_COUNT + 1 && runtime_crossworld_deck_set(deck));
+        assert(strlen(deck) == (size_t)(TRACK_COUNT - twins + 1) && runtime_crossworld_deck_set(deck));
         int a[WORLDS], b[WORLDS], took;
         const int n = from_deck(zone, tracks_wanted(), a, &took);
         memcpy(copy, deck, sizeof copy);
@@ -83,8 +87,10 @@ int main(void) {
         if (own < TRACK_COUNT) assert(n == laps - 1);
         if (n < fewest && laps == 7) fewest = n;
         if (took > worst) worst = took;
+        const int cove = track_number("t111_crash_cove"), ravine = track_number("t906_custom_map");
+        for (int i = 0, songs = 0; i < n; i++) if (a[i] == cove || a[i] == ravine) assert(!songs++);       /* the same song's name */
         for (int i = 0; i < n; i++) {
-            assert(a[i] != own);
+            assert(a[i] != own && twin_of(a[i]) < 0);
             used[a[i]]++;
             for (int k = 0; k < i; k++) assert(a[i] != a[k]);
         }
@@ -92,9 +98,21 @@ int main(void) {
         assert(drawn_count == n);
     }
     int least = 1 << 30, most = 0;
-    for (int i = 0; i < TRACK_COUNT; i++) least = used[i] < least ? used[i] : least, most = used[i] > most ? used[i] : most;
+    for (int i = 0; i < TRACK_COUNT; i++) if (twin_of(i) < 0) least = used[i] < least ? used[i] : least, most = used[i] > most ? used[i] : most;
     fprintf(stderr, "Crossworld: %d tracks, at most %d MiB, 7 laps had at least %d more tracks; drawn %d to %d times\n", TRACK_COUNT, worst, fewest, least, most);
     assert(least > 0);
+
+    /* the draw without a room: the two that cannot be together never are, whichever is first */
+    for (int race = 0; race < 20000; race++) {
+        const int own = race % (TRACK_COUNT + 1);
+        RR_AT(settings, 0xc, int32_t) = 7;
+        draw(own < TRACK_COUNT ? TRACKS[own].name : "t999_a_player_s_own", &zones_there, 3636);
+        for (int i = 0; i < drawn_count; i++) {
+            const int track = track_number(drawn[i]);
+            assert(track >= 0 && track != own && (own >= TRACK_COUNT || twin_of(track) != own));
+            for (int k = 0; k < i; k++) assert(track != track_number(drawn[k]) && twin_of(track) != track_number(drawn[k]));
+        }
+    }
 
     /* not of this version, twice the same, nothing */
     copy[0] = copy[0] == 'A' ? 'B' : 'A';

@@ -1510,6 +1510,7 @@ int main(int argc, char **argv) {
     /* After the replays: N.Sane chains through their item-box hook (runtime_nsane.c). */
     if (!runtime_nsane_start(image, size)) fail("native N.Sane item callbacks could not be installed");
     runtime_crossworld_start(image, size); /* a track per lap (test: BB_CROSSWORLD), with the replays' helpers */
+    runtime_own_songs_start(image, size); /* the classic music where a track has none */
     if (!runtime_hero_guard_start(image, size)) fail("start screen racer guard could not be installed");
     runtime_time_digits_start(image, size); /* race times with thousandths (BB_TIME_MS=0 off) */
     if (getenv("BB_START_ONLY")) { /* a check without the game (with --cpu-only, without a window): what was hooked is in the log */

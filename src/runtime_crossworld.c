@@ -657,6 +657,16 @@ void runtime_crossworld_draw(char *deck, size_t size) {
         for (; at > 0 && old < (last_raced[order[at - 1]] && raced_races - last_raced[order[at - 1]] < 3 ? last_raced[order[at - 1]] : 0); at--) order[at] = order[at - 1];
         order[at] = track;
     }
+    /* Wumpa Ravine's song has the name of Crash Cove's, the track it was made from: in a race with the two only one is heard.
+     * The later of them goes to the end of the deck, where hardly any race gets */
+    for (int i = 0, seen = 0; i < n; i++) {
+        const char *name = TRACKS[order[i]].name;
+        if ((strcmp(name, "t111_crash_cove") && strcmp(name, "t906_custom_map")) || !seen++) continue;
+        const int track = order[i];
+        memmove(order + i, order + i + 1, (size_t)(n - 1 - i) * sizeof *order);
+        order[n - 1] = track;
+        break;
+    }
     deck[0] = table_letter();
     for (int i = 0; i < n; i++) deck[i + 1] = DECK_LETTERS[order[i]];
     deck[n + 1] = 0;
@@ -2250,7 +2260,8 @@ static void show_minimap(int w) {
  * The game's music (0xb2c880, with a CGameSoundMusicSettings) has a song playing and one ready: +0x10 of what it is asked
  * makes a song the one ready, and +0x30 (_flipStreams) changes one for the other. A race asks for its track's song so, and
  * for its last lap's (its script, "Final lap!"), the masks' too, and the change back when they end: what is asked for
- * with no song is the change, and on another track, or after one, it has to be to that track's. */
+ * with no song is the change, and on another track, or after one, it has to be to that track's. With neither song nor
+ * change it is only how loud the song's pairs are (runtime_own_songs.c), at the start and on the last lap. */
 enum { SONG = 0, LAST_LAP = 9 };        /* _traversalStream and _combatStream: where in a world's songs */
 
 static int on_last_lap(char *racer) { return RR_AT(racer, 0x50, int32_t) >= RR_AT(rr_ptr(RR_D_RACE_SETTINGS), 0xc, int32_t); }
@@ -2265,14 +2276,17 @@ static void ABI song_asked(void *music, char *settings) {
     if (racer && !RR_AT(racer, 0x8c, uint8_t)) {
         const int w = world_of_racer(racer), last = on_last_lap(racer);
         void *song = RR_AT(settings, 0x10, void *);
-        const int change = !song && !rr_count(RR_AT(settings, 0x18, void *)) && RR_AT(settings, 0x30, uint8_t);
-        printf("Crossworld: music asked for in %s, lap %d: %p, change %d%s\n", worlds[w].zone, RR_AT(racer, 0x50, int32_t), song,
-               RR_AT(settings, 0x30, uint8_t), change ? "" : ", as asked");
-        if (change && (w || RR_AT(racer, 0x50, int32_t) > 1) && song_of(w, last)) {
+        const int none = !song && !rr_count(RR_AT(settings, 0x18, void *)), change = none && RR_AT(settings, 0x30, uint8_t);
+        printf("Crossworld: music asked for in %s, lap %d: %p, mix %d %p, change %d%s\n", worlds[w].zone, RR_AT(racer, 0x50, int32_t), song,
+               RR_AT(settings, 0x38, int32_t), RR_AT(settings, 0x40, void *), RR_AT(settings, 0x30, uint8_t), none ? "" : ", as asked");
+        if (none && (w || RR_AT(racer, 0x50, int32_t) > 1) && (!change || song_of(w, last))) {
             memcpy(copy, settings, sizeof copy);
-            RR_AT(copy, 0x10, void *) = song_on = song_of(w, last);
+            if (change) {
+                RR_AT(copy, 0x10, void *) = song_on = song_of(w, last);
+                if (last) song_due = 0;
+            }
+            runtime_own_songs_mix(copy, worlds[w].zone);
             settings = copy;
-            if (last) song_due = 0;
         }
         fflush(stdout);
     }
@@ -2295,6 +2309,7 @@ static void play_song(int w, int last_lap) {
     RR_AT(settings, 0x48, uint8_t) = 0;                             /* at once */
     RR_AT(settings, 0x5c, int32_t) = 0;
     RR_AT(settings, 0x60, uint8_t) = 0;
+    runtime_own_songs_mix(settings, worlds[w].zone);
     game.play_song(settings);
 }
 

@@ -274,6 +274,8 @@ int runtime_elimination_net_receive(const char *peer, const uint8_t *in, size_t 
 int runtime_floor_items_start(unsigned char *image, size_t size); /* runtime_floor_items.c: items on a moving floor */
 void runtime_floor_items_tick(void);                             /* the game's thread, every frame */
 void runtime_elimination_tick(void);                             /* the game's thread, every frame */
+int runtime_own_songs_start(unsigned char *image, size_t size);  /* runtime_own_songs.c (the classic music where there is none) */
+void runtime_own_songs_mix(char *settings, const char *track);   /* the mix of a song that a Crossworld race asks for */
 int runtime_crossworld_start(unsigned char *image, size_t size); /* runtime_crossworld.c (private rooms' CROSSWORLD mode) */
 void runtime_crossworld_mode_set(int enabled);
 int runtime_online_mode_local_players(void);                     /* how many play on this PC (runtime_online_mode.c) */
