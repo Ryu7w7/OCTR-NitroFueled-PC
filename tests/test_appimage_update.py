@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "launcher"))
 import appimage_update as au  # noqa: E402
@@ -38,6 +39,23 @@ class AppImageUpdateTests(unittest.TestCase):
         self.assertFalse(au.is_newer(au.parse_version("v0.5.5-2-gdeadbeef"), au.parse_version("v0.5.5")))
         self.assertFalse(au.is_newer(au.parse_version("v0.5.5"), au.parse_version("v0.5.5")))
         self.assertFalse(au.is_newer(None, au.parse_version("v0.5.5")))
+        newer = lambda have, latest: au.is_newer(au.parse_version(have), au.parse_version(latest))
+        self.assertEqual(au.parse_version("v0.9.11-test3-linux"), (0, 9, 11, 0, 3))
+        self.assertTrue(newer("v0.9.11-test9-linux", "v0.9.11-test10"))
+        self.assertTrue(newer("v0.9.11-test3-linux", "v0.9.11"))
+        self.assertFalse(newer("v0.9.11-test3-linux", "v0.9.11-test3"))
+        self.assertFalse(newer("v0.9.11-linux", "v0.9.11-test3"))
+
+    def test_only_a_numbered_test_build_follows_its_own_address(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(au, "ROOT", Path(d)):
+            self.assertEqual(au.releases_url("v0.9.11-test2-linux"), au.LATEST)
+            (Path(d) / "UPDATES").write_text("https://tests.example/a/latest.json\n")
+            self.assertEqual(au.releases_url("v0.9.11-test2-linux"), "https://tests.example/a/latest.json")
+            for version in ("v0.9.11", "v0.9.11-linux", "v0.9.11-3-gabc1234", "v0.9.11-rc1", "unknown", None):
+                self.assertEqual(au.releases_url(version), au.LATEST, version)
+            for text in ("http://tests.example/a.json", "", "https://a/b c"):
+                (Path(d) / "UPDATES").write_text(text)
+                self.assertEqual(au.releases_url("v0.9.11-test2"), au.LATEST, text)
 
     def test_release_picks_the_appimage(self):
         r = au.parse_release(release_json())

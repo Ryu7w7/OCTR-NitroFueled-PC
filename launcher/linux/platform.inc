@@ -163,7 +163,15 @@ void LaunchGameProcess() {
     for (auto& value : environment) env.push_back(value.data());
     env.push_back(nullptr);
     auto child = LinuxProcess::Start({"bash", PathText(a.root / "run.sh")}, PathText(a.root), {}, -1, true, env.data());
-    if (!child.pid) { a.notice = "Could not start run.sh: " + LastPlatformError(); return; }
+    if (!child.pid) {
+        a.notice = "Could not start run.sh: " + LastPlatformError();
+        AddLog(a.notice);
+        a.exit_code = 1;
+        a.show_exit = true;
+        a.stopped = false;
+        KeepStartLog();
+        return;
+    }
     g_stop_requested = 0;
     a.process = child.pid;
     a.game_running = true;

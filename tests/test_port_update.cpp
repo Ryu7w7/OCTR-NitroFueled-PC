@@ -52,6 +52,29 @@ static void Versions() {
     CHECK(!IsNewer(ParseVersion("v0.5.2-3-gabc1234-windows"), ParseVersion("v0.5.2")));
     CHECK(IsNewer(ParseVersion("v0.5.3-prueba-windows"), ParseVersion("v0.5.3")));
     CHECK(!IsNewer(ParseVersion("unknown"), ParseVersion("v0.5.3")));
+    // Numbered test builds come one after the other, all before the release.
+    CHECK(ParseVersion("v0.9.11-test3-windows").test == 3 && ParseVersion("v0.9.11-test3-windows").stage == 0);
+    CHECK(ParseVersion("v0.9.11-test").test == 0 && ParseVersion("v0.9.11-testing2").test == 0);
+    CHECK(ParseVersion("v0.9.11-test123456").test == 0 && ParseVersion("v0.9.11-test99999").test == 99999);
+    CHECK(ParseVersion("v0.9.11-rc4").test == 0 && ParseVersion("v0.9.11").test == 0);
+    CHECK(ParseVersion("v0.9.11-3-gabc1234").test == 0);
+    CHECK(IsNewer(ParseVersion("v0.9.11-test2-windows"), ParseVersion("v0.9.11-test3")));
+    CHECK(IsNewer(ParseVersion("v0.9.11-test9-windows"), ParseVersion("v0.9.11-test10")));
+    CHECK(!IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.11-test3")));
+    CHECK(!IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.11-test2")));
+    CHECK(IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.11")));
+    CHECK(!IsNewer(ParseVersion("v0.9.11-windows"), ParseVersion("v0.9.11-test3")));
+    CHECK(IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.12-test1")));
+}
+
+/// Only a numbered test build follows the address its package carries.
+static void Channel() {
+    const std::string url = "https://tests.example/a/latest.json";
+    CHECK(TestChannel(ParseVersion("v0.9.11-test2-windows"), url + "\r\n") == url);
+    for (const char* v : {"v0.9.11", "v0.9.11-windows", "v0.9.11-3-gabc1234-windows", "v0.9.11-rc1", "unknown", ""})
+        CHECK(TestChannel(ParseVersion(v), url).empty());
+    for (const char* text : {"", " \n", "http://tests.example/a.json", "https://a/b c", "https://a/b\nhttps://c/d", "file:///c:/x"})
+        CHECK(TestChannel(ParseVersion("v0.9.11-test2"), text).empty());
 }
 
 static void Releases() {
@@ -172,10 +195,10 @@ static void LongFolders() {
     CHECK(!ec && !fs::exists(base));
 }
 
-// --live [download]: asks GitHub for the latest release (and downloads its ZIP into %TEMP%).
-static int Live(bool download) {
+// --live [download] [address]: asks GitHub (or a test channel) for the latest release (and downloads its ZIP into %TEMP%).
+static int Live(bool download, const std::string& channel) {
     std::string error;
-    const std::string url = std::string("https://api.github.com/repos/") + kRepo + "/releases/latest";
+    const std::string url = !channel.empty() ? channel : std::string("https://api.github.com/repos/") + kRepo + "/releases/latest";
     const auto body = FetchText(std::wstring(url.begin(), url.end()), &error);
     if (!body) {
         std::fprintf(stderr, "fetch failed: %s\n", error.c_str());
@@ -203,8 +226,12 @@ static int Live(bool download) {
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--live") return Live(argc > 2);
+    if (argc > 1 && std::string(argv[1]) == "--live") {
+        const bool download = argc > 2 && std::string(argv[2]) == "download";
+        return Live(download, argc > (download ? 3 : 2) ? argv[download ? 3 : 2] : "");
+    }
     Versions();
+    Channel();
     Releases();
     Protected();
     InstallRoundTrip();

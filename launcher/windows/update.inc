@@ -32,24 +32,37 @@ void UpdateFail(const std::string& error) {
 
 void StartUpdateInstall();
 
-/// Asks GitHub for the latest release; with auto_install a newer one is installed at once.
+/// The address a test build asks for the next one ("" in a published version: GitHub). Read once: an update restarts.
+const std::string& TestChannel() {
+    static const std::string url =
+        PortUpdate::TestChannel(PortUpdate::ParseVersion(g_app.version), ReadText(g_app.bin / L"UPDATES"));
+    return url;
+}
+
+/// Asks GitHub (a test build, its own channel) for the latest release; with auto_install a newer one is installed at once.
 void StartUpdateCheck(bool auto_install) {
     if (UpdateBusy()) return;
     if (g_update.worker.joinable()) g_update.worker.join();
     g_update.stage = UpdateState::Checking;
     g_update.auto_install = auto_install;
     const std::string current = g_app.version;
-    g_update.worker = std::thread([current, auto_install] {
+    const std::string channel = TestChannel();
+    g_update.worker = std::thread([current, channel, auto_install] {
         std::string error;
-        const std::string url = std::string("https://api.github.com/repos/") + PortUpdate::kRepo + "/releases/latest";
+        const std::string url = !channel.empty() ? channel
+            : std::string("https://api.github.com/repos/") + PortUpdate::kRepo + "/releases/latest";
         const auto body = PortUpdate::FetchText(Widen(url), &error);
         if (!body) {
-            UpdateFail(std::string(T("No se pudo consultar GitHub: ", "Could not ask GitHub: ")) + error);
+            UpdateFail(std::string(channel.empty() ? T("No se pudo consultar GitHub: ", "Could not ask GitHub: ")
+                                                   : T("No se pudo consultar el canal de pruebas: ",
+                                                       "Could not ask the test channel: ")) + error);
             return;
         }
         const auto release = PortUpdate::ParseRelease(*body);
         if (!release) {
-            UpdateFail(T("GitHub no devolvió una versión para Windows.", "GitHub returned no Windows release."));
+            UpdateFail(channel.empty() ? T("GitHub no devolvió una versión para Windows.", "GitHub returned no Windows release.")
+                                       : T("El canal de pruebas no tiene una versión para Windows.",
+                                           "The test channel has no Windows build."));
             return;
         }
         {
@@ -149,6 +162,12 @@ void PollUpdate() {
         g_update.auto_install = false;
         if (g_update.stage == UpdateState::Available && !a.game_running) StartUpdateInstall();
     }
+    // A test build looks again when the game closes: the fix published meanwhile is offered there and then (never
+    // installed alone: the player may be reading why the game ended).
+    static bool was_running = false;
+    if (was_running && !a.game_running && !TestChannel().empty() && a.launcher.Flag("update_check", true))
+        StartUpdateCheck(false);
+    was_running = a.game_running;
     if (g_update.stage == UpdateState::Done && !g_update.restart_sent) {
         g_update.restart_sent = true;
         SaveLauncher();
@@ -230,8 +249,15 @@ void UpdateSection() {
     App& a = g_app;
     ImGui::SeparatorText(T("Actualizaciones", "Updates"));
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextColored(kGrey, "%s",
-                       T("Descarga la última versión publicada en GitHub y la instala encima. Tus ajustes, amigos, apodo, "
+    const bool testing = !TestChannel().empty();
+    ImGui::TextColored(kGrey, "%s", testing
+                     ? T("Versión de pruebas: descarga la última del canal de pruebas y la instala encima. Tus ajustes, "
+                         "amigos, apodo, parches propios, partidas, copias, DLC y registros se mantienen. Si algo falla, "
+                         "todo vuelve a como estaba.",
+                         "Test build: downloads the latest one of the test channel and installs it over this one. Your "
+                         "settings, friends, nickname, own patches, saves, backups, DLC and logs are kept. If anything "
+                         "fails, everything is put back.")
+                     : T("Descarga la última versión publicada en GitHub y la instala encima. Tus ajustes, amigos, apodo, "
                          "parches propios, partidas, copias, DLC y registros se mantienen: la actualización solo cambia "
                          "los archivos del port. Si algo falla, todo vuelve a como estaba.",
                          "Downloads the latest release published on GitHub and installs it over this one. Your settings, "
@@ -263,7 +289,8 @@ void UpdateSection() {
         if (a.game_running)
             ImGui::TextColored(kGrey, "%s", T("Cierra el juego para actualizar.", "Close the game to update."));
     } else if (stage == UpdateState::Checking) {
-        ImGui::TextColored(kGrey, "%s", T("Consultando GitHub...", "Asking GitHub..."));
+        ImGui::TextColored(kGrey, "%s", testing ? T("Consultando el canal de pruebas...", "Asking the test channel...")
+                                                : T("Consultando GitHub...", "Asking GitHub..."));
     } else if (stage == UpdateState::UpToDate) {
         std::string tag;
         {
@@ -277,7 +304,7 @@ void UpdateSection() {
     LauncherFlag("update_check", T("Buscar actualizaciones al abrir el launcher", "Check for updates when the launcher opens"), true,
                  T("Una consulta pequeña a GitHub al abrir. No descarga nada sin tu permiso, salvo que actives la opción de abajo.",
                    "A small request to GitHub at start. Nothing is downloaded without your say, unless the option below is on."));
-    LauncherFlag("update_auto", T("Instalar las actualizaciones automáticamente", "Install updates automatically"), false,
+    LauncherFlag("update_auto", T("Instalar las actualizaciones automáticamente", "Install updates automatically"), testing,
                  T("Al abrir el launcher, si hay una versión nueva se descarga e instala sola y el launcher se reinicia. "
                    "Nunca mientras juegas. Si abres el juego directo (acceso directo o Steam), no se actualiza.",
                    "When the launcher opens and a new version is out, it is downloaded and installed and the launcher "

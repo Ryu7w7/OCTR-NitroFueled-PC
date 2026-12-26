@@ -26,6 +26,7 @@ inline constexpr const char* kPackageFolder = "CTR-NitroFueled-PC-portable";  //
 struct Version {
     int major = 0, minor = 0, patch = 0;
     int stage = 1;  // 0 before the tag (test build), 1 the tag itself, 2 after it (git describe)
+    int test = 0;   // N of a numbered test build (v0.9.11-test3), which come one after the other; 0 in any other
     bool valid = false;
 };
 Version ParseVersion(const std::string& text);
@@ -41,6 +42,11 @@ struct Release {
 /// The release from a GitHub /releases/latest answer, with its Windows ZIP; nullopt when the
 /// answer is not one, it is a draft or pre-release, or no asset ends in "-windows.zip".
 std::optional<Release> ParseRelease(const std::string& json);
+
+/// Where a numbered test build asks for the next one: the address in its bin\UPDATES (given as text), an answer in the
+/// form of GitHub's. Only the packages made for testers carry that file. "" for any other version, which always follows
+/// GitHub even with such a file, and for a text that is not an https address.
+std::string TestChannel(const Version& version, const std::string& text);
 
 /// Paths (relative to the port folder) an update never writes: the player's settings and data.
 bool IsProtected(const std::filesystem::path& relative);

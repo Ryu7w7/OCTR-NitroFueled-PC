@@ -36,13 +36,17 @@ void LaunchGameProcess() {
     std::wstring cmd = Quote(a.python->exe) + L" " + a.python->args + L"-X utf8 " + Quote((a.root / L"run.py").wstring());
     const BOOL ok = CreateProcessW(a.python->exe.c_str(), cmd.data(), nullptr, nullptr, TRUE,
                                    CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, a.root.c_str(), &si, &pi);
+    const DWORD error = ok ? 0 : GetLastError();   // before the handles are closed
     CloseHandle(write);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) {
         CloseHandle(read);
-        AddLog("Could not start Python (error " + std::to_string(GetLastError()) + ")");
+        AddLog("Could not start Python (error " + std::to_string(error) + "): " + PathText(a.python->exe) +
+               ". An antivirus may have blocked it, or moved it to quarantine.");
         a.exit_code = 1;
         a.show_exit = true;
+        a.stopped = false;
+        KeepStartLog();
         return;
     }
     // A job object, so "Stop" ends run.py and the game it started.

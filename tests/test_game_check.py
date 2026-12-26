@@ -1,6 +1,9 @@
 from paths import ROOT
 import os
+import shutil
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -136,16 +139,45 @@ class GameCheckTests(unittest.TestCase):
         self.assertEqual(game_check.damaged_archives(game), ['loosefiles.pak'])  # not there at all
         self.assertIn('extract', game_check.explain(*game_check.problem(game)))
 
+    def test_a_game_without_the_updates_archives_is_told_which(self):
+        # Two players of v0.9.10 (25/12, one USA, one EU): the executable of 1.21, but not its biggest archives.
+        for title in ('CUSA13795', 'CUSA14876'):
+            with self.subTest(title=title):
+                game = self.game(title, '01.21')
+                shutil.rmtree(game / 'archives', ignore_errors=True)
+                self.assertIsNone(game_check.problem(game))     # no archives at all: these tests' own small games
+                self.archive(game, 'loosefiles.pak', b'localizationData.igz\0')
+                self.archive(game, 'update.pak', b'track_defs.igz\0')
+                self.assertEqual(game_check.problem(game), ('missing_archives', title, '01.21'))
+                self.assertEqual(game_check.missing_archives(game), ['update2.pak'])
+                self.assertIsNone(game_check.profile(game))
+                told = subprocess.run([sys.executable, '-X', 'utf8', str(ROOT / 'scripts/game_check.py'), str(game)],
+                                      capture_output=True, text=True, encoding='utf-8')
+                self.assertNotEqual(told.returncode, 0)
+                self.assertIn('"archives" folder: update2.pak.', told.stderr)
+                self.assertIn('carpeta "archives": update2.pak.', told.stderr)
+                self.archive(game, 'update2.pak', b'localizationData.igz\0')
+                self.assertIsNone(game_check.problem(game))
+                (game / 'archives/update.pak').unlink()
+                self.assertEqual(game_check.missing_archives(game), ['update.pak'])
+                self.assertIn('update.pak', game_check.missing_message(game_check.missing_archives(game)))
+        # Europe's base game never had them: its own message stays.
+        old = self.game('CUSA14876', '01.00')
+        self.archive(old, 'loosefiles.pak', b'localizationData.igz\0')
+        self.assertNotEqual((game_check.problem(old) or [''])[0], 'missing_archives')
+
     def test_intact_archives_pass(self):
         game = self.game('CUSA13795', '01.21')
-        self.archive(game, 'loosefiles.pak', b'localizationData.igz\0')
+        for name in ('loosefiles.pak', 'update.pak', 'update2.pak'):
+            self.archive(game, name, b'localizationData.igz\0')
         (game / 'archives/intro.bk2').write_bytes(b'\0' * 64)  # not an archive
         self.assertIsNone(game_check.problem(game))
         self.assertEqual(game_check.damaged_archives(game), [])
 
     def test_empty_archives_are_named(self):
         game = self.game('CUSA13795', '01.21')
-        self.archive(game, 'loosefiles.pak', b'localizationData.igz\0')
+        for name in ('loosefiles.pak', 'update.pak', 'update2.pak'):
+            self.archive(game, name, b'localizationData.igz\0')
         self.assertEqual(game_check.empty_archives(game), [])
         (game / 'archives/t111_crash_cove.pak').write_bytes(b'')
         self.assertEqual(game_check.empty_archives(game), ['t111_crash_cove.pak'])
@@ -156,7 +188,7 @@ class GameCheckTests(unittest.TestCase):
             Archive(game / 'archives/t111_crash_cove.pak')
 
     def test_every_problem_is_explained(self):
-        for kind in ('missing_update', 'wrong_eboot', 'other_title', 'unreadable', 'damaged_archives'):
+        for kind in ('missing_update', 'wrong_eboot', 'other_title', 'unreadable', 'damaged_archives', 'missing_archives'):
             self.assertIn('CUSA', game_check.explain(kind, 'CUSA13795', '01.00'))
             self.assertIn('CUSA', game_check.explain(kind, 'CUSA00000', '01.00'))
 

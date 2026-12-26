@@ -16,6 +16,7 @@ import re
 import urllib.request
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
 REPO = "Ryu7w7/OCTR-NitroFueled-PC"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
@@ -25,6 +26,7 @@ ASSET = re.compile(r"^SacredFire(?:-.+)?-x86_64\.AppImage$")
 def parse_version(text):
     """(major, minor, patch, stage) of "v0.5.4", "v0.5.4-linux" or a git describe
     "v0.5.4-3-gabc123-dirty"; stage 0 a pre-release suffix, 1 the release, 2 commits after it.
+    A numbered test build ("v0.9.11-test3") adds its number: they come one after the other.
     None when it is not a version."""
     m = re.match(r"^\s*[vV]?(\d{1,5})\.(\d{1,5})(?:\.(\d{1,5}))?(.*?)\s*$", text or "")
     if not m:
@@ -38,7 +40,22 @@ def parse_version(text):
         else:
             break
     stage = 1 if not suffix else 2 if re.fullmatch(r"-\d+-g[0-9a-fA-F]+", suffix) else 0
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage
+    test = re.fullmatch(r"-test(\d{1,5})", suffix)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage) + ((int(test[1]),) if test else ())
+
+
+def releases_url(current_version):
+    """LATEST, or the address a numbered test build carries in UPDATES (only the packages made for testers
+    have one). Any other version follows GitHub, even with such a file."""
+    if any((parse_version(current_version) or ())[4:]):
+        for folder in (ROOT / "bin", ROOT):
+            try:
+                url = (folder / "UPDATES").read_text(encoding="ascii").strip()
+            except (OSError, ValueError):
+                continue
+            if re.fullmatch(r"https://\S+", url):
+                return url
+    return LATEST
 
 
 def is_newer(have, latest):
@@ -66,9 +83,9 @@ def parse_release(body):
     return None
 
 
-def latest_release(timeout=10):
+def latest_release(timeout=10, url=LATEST):
     """The latest release's AppImage (parse_release), or raises OSError/ValueError."""
-    request = urllib.request.Request(LATEST, headers={"Accept": "application/vnd.github+json",
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
                                                       "User-Agent": "SacredFire-launcher"})
     with urllib.request.urlopen(request, timeout=timeout) as reply:
         return parse_release(reply.read(1 << 20))
@@ -76,7 +93,7 @@ def latest_release(timeout=10):
 
 def check(current_version):
     """The release to update to, or None when this one is the latest (or newer)."""
-    release = latest_release()
+    release = latest_release(url=releases_url(current_version))
     if release and is_newer(parse_version(current_version), parse_version(release["tag"])):
         return release
     return None

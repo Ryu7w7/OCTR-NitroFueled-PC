@@ -44,6 +44,9 @@ OLD_IMAGES = {
     'a9cdc80f2170624e08bdddab128fc9cdaf5c71aa90c00fc669d830e366ba6833': '01.00',
     'da391ad520838261ec4421636afd4bd1d178ee63623333b035e42fc219f1f855': '01.00',  # CUSA14876
 }
+# The 1.21 update's own archives: the menus, the track lists and the texts. The game reads them one after another until
+# one is missing, and the port adds its tracks to their lists.
+UPDATE_ARCHIVES = ('update.pak', 'update2.pak')
 SUPPORTED_TITLE = 'CUSA13795'
 SUPPORTED_VERSION = '01.21'
 SUPPORTED_IMAGE = '2f2115893ac6656925d20a0221f118cff398fbd754cb9c10154451411dbcf8e6'
@@ -128,6 +131,16 @@ def damaged_archives(game):
     return damaged
 
 
+def missing_archives(game):
+    """The 1.21 update's archives that a game folder with the update's executable does not have: a copy that left out the
+    biggest ones (update2.pak has 7 GB, more than a FAT32 drive takes). Two players of v0.9.10 only read that the game
+    "could not add its tracks" (25/12)."""
+    folder = Path(game) / 'archives'
+    if not any(folder.glob('*.pak')):
+        return []
+    return [name for name in UPDATE_ARCHIVES if not (folder / name).is_file()]
+
+
 def empty_archives(game):
     """The archives/*.pak of 0 bytes (a copy cut short). The game may start without them, but whatever reads every
     archive (the port's own content, Itemless) is left out, so the launch says their names."""
@@ -151,7 +164,8 @@ def problem(game, image_hash=None):
     """None for a supported game, else (kind, title, version): kind is 'missing_update' (base
     game or an older update), 'wrong_eboot' (param.sfo names the supported update, eboot.bin is
     another version), 'split_layout' (Image0 + Sc0 not flattened), 'other_title' (another edition, region or game),
-    'unreadable' or 'damaged_archives' (archives with zeroed name tables: a bad extraction)."""
+    'unreadable', 'missing_archives' (the update's executable without its archives) or 'damaged_archives' (archives with
+    zeroed name tables: a bad extraction)."""
     if os.environ.get('BB_SKIP_GAME_CHECK') == '1':
         return None
     if split_layout(game):
@@ -168,6 +182,8 @@ def problem(game, image_hash=None):
         except (OSError, ValueError, IndexError, StopIteration, KeyError):
             old = False
         if not old:
+            if version == EXPERIMENTAL[title]['version'] and missing_archives(game):
+                return 'missing_archives', title, version
             return None
         return ('wrong_eboot' if version == EXPERIMENTAL[title]['version'] else 'missing_update'), title, version
     try:
@@ -184,7 +200,19 @@ def problem(game, image_hash=None):
         # otherwise another 1.21 build (6.72+): accepted, see the module docstring
     if damaged_archives(game):
         return 'damaged_archives', title, version
+    if missing_archives(game):
+        return 'missing_archives', title, version
     return None
+
+
+def missing_message(names):
+    files = ', '.join(names)
+    return (f'The game folder does not have the whole 1.21 update. Missing in its "archives" folder: {files}.\n'
+            'Copy them from the dumped 1.21 update into the game\'s "archives" folder. update2.pak has 7 GB: a drive in FAT32 '
+            'cannot hold it (use NTFS or exFAT), and the copy needs free space.\n'
+            f'La carpeta del juego no tiene completa la actualización 1.21. Falta en su carpeta "archives": {files}.\n'
+            'Cópialos de tu dump de la actualización 1.21 a la carpeta "archives" del juego. update2.pak pesa 7 GB: en un '
+            'disco FAT32 no cabe (usa NTFS o exFAT) y hace falta espacio libre.')
 
 
 def explain(kind, title, version):
@@ -204,6 +232,7 @@ def explain(kind, title, version):
                         'and everything in Sc0 to its sce_sys folder.',
         'unreadable': f'{found} eboot.bin could not be read as a decrypted PS4 executable: dump '
                       'the game and its update again.',
+        'missing_archives': f'{found} The update\'s archives are not all there.',
         'damaged_archives': f'{found} Some archives/*.pak files have their file-name table filled with zeros, '
                             'so the game cannot find its files (it would stop at start with code 3). The '
                             'package was extracted badly: extract the game and its update again with another '
@@ -227,6 +256,8 @@ if __name__ == '__main__':
         if found[0] == 'damaged_archives':
             damaged = damaged_archives(game)
             message += f' Damaged ({len(damaged)}): ' + ', '.join(damaged[:10]) + (', ...' if len(damaged) > 10 else '')
+        if found[0] == 'missing_archives':
+            message = missing_message(missing_archives(game))
         sys.exit(message)
     empty = empty_archives(game)
     if empty:

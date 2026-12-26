@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -75,6 +76,7 @@ import ryunet_session  # noqa: E402
 sys.path.pop(0)
 
 LOG = None  # last_run.log (or BB_SAVE_LOG's file): everything this launch prints
+EARLY = None  # its lines until that file is open (the online setup, the tracks' download); None: not launching yet
 PERF = None  # the performance diagnostic's collector (scripts/perf_report.py), fed the game's lines
 # Vulkan's start-up, from the game's lines: when its window opened, whether the GPU was opened
 # ("GPU: <name>, <n> MiB VRAM"), the layers installed. A player's game sat on a black window between
@@ -88,7 +90,29 @@ def fail(message, code=1):
     if LOG:
         LOG.write(message + '\n')
         LOG.flush()
+    else:
+        keep_early_log(message)
     sys.exit(code)
+
+
+def run_log_path(data):
+    """last_run.log, or last_run_<nickname>.log once the launch knows the player's."""
+    name = os.environ.get('BB_USER_NAME', os.environ.get('BB_ONLINE_NAME', ''))
+    return Path(data) / (f'last_run_{name}.log' if name and name != OFFLINE_NAME else 'last_run.log')
+
+
+def keep_early_log(message):
+    """A launch that stops before its log is open (the tracks' download, an antivirus, the processor) leaves one too:
+    after every such error the launcher said there was no log yet, and the player had nothing to send (25/12). Not when
+    another game holds this folder: the log is that one's."""
+    if EARLY is None:
+        return
+    try:
+        with open(run_log_path(os.environ.get('BB_DATA_DIR') or PORT), 'w', encoding='utf-8', errors='replace') as log:
+            log.write(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} (it stopped before the game)\n'
+                      f'{"".join(EARLY)}{message}\n')
+    except OSError:
+        pass
 
 
 def blocked(exe, error):
@@ -184,6 +208,8 @@ def emit(text):
             LOG.flush()
         except Exception:
             pass
+    elif EARLY is not None and len(EARLY) < 2000:
+        EARLY.append(text)
     for line in text.splitlines():
         if line.startswith('Window: ') and not VULKAN_START['window']:
             VULKAN_START['window'] = time.time()
@@ -704,13 +730,17 @@ def server_settings(host, port, session=None, nick=None):
     """What the server announces for every player (GET /ryunet/theme): the season theme, which
     scripts/patches.py loads in every level (THEME_VALUES), and the seconds an online race goes on
     after the first player finishes (end_race_patches). With the nickname, also the Grand Prix
-    items it has won (gp_won). {} when it does not answer."""
+    items it has won (gp_won). Asked twice; {} when it does not answer."""
     import urllib.parse
     target = '/ryunet/theme' + (f'?nick={urllib.parse.quote(nick)}' if nick else '')
-    try:
-        settings, reply = ryunet_json(host, port, target, 3, session=session)
-    except (OSError, ValueError):
-        return {}
+    for last in (False, True):
+        try:
+            settings, reply = ryunet_json(host, port, target, 4 if last else 3, session=session)
+            break
+        except (OSError, ValueError) as error:
+            if last:
+                say(f'The server did not answer with its settings ({error}); the game asks again by itself')
+                return {}
     note_server_clock(reply)
     return settings if isinstance(settings, dict) else {}
 
@@ -731,7 +761,8 @@ RELEASES_API = 'https://api.github.com/repos/Ryu7w7/OCTR-NitroFueled-PC/releases
 
 def parse_version(text):
     """(major, minor, patch, stage) as the launchers compare versions (launcher/appimage_update.py,
-    launcher/windows/port_update.cpp): stage 0 a pre-release, 1 the release, 2 commits after it."""
+    launcher/windows/port_update.cpp): stage 0 a pre-release, 1 the release, 2 commits after it.
+    A numbered test build (-test3) adds its number: they come one after the other."""
     m = re.match(r'^\s*[vV]?(\d{1,5})\.(\d{1,5})(?:\.(\d{1,5}))?(.*?)\s*$', text or '')
     if not m:
         return None
@@ -744,7 +775,22 @@ def parse_version(text):
         else:
             break
     stage = 1 if not suffix else 2 if re.fullmatch(r'-\d+-g[0-9a-fA-F]+', suffix) else 0
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage
+    test = re.fullmatch(r'-test(\d{1,5})', suffix)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage) + ((int(test[1]),) if test else ())
+
+
+def releases_url(version):
+    """Where a newer version is asked for: GitHub, or the address a numbered test build carries in UPDATES (only the
+    packages made for testers have one). Any other version follows GitHub, even with such a file."""
+    if any((parse_version(version) or ())[4:]):
+        for folder in (PORT / 'bin', PORT):
+            try:
+                url = (folder / 'UPDATES').read_text(encoding='ascii').strip()
+            except (OSError, ValueError):
+                continue
+            if re.fullmatch(r'https://\S+', url):
+                return url
+    return RELEASES_API
 
 
 def update_notice(env, version):
@@ -755,8 +801,8 @@ def update_notice(env, version):
         return
     import urllib.request
     try:
-        request = urllib.request.Request(RELEASES_API, headers={'Accept': 'application/vnd.github+json',
-                                                                'User-Agent': 'SacredFire-run.py'})
+        request = urllib.request.Request(releases_url(version), headers={'Accept': 'application/vnd.github+json',
+                                                                         'User-Agent': 'SacredFire-run.py'})
         with urllib.request.urlopen(request, timeout=3) as reply:
             tag = json.loads(reply.read(1 << 20)).get('tag_name', '')
     except (OSError, ValueError, AttributeError):
@@ -911,7 +957,18 @@ def setup_online(env, config, data):
     if not env.get('BB_GOLDEN_ODDS') and isinstance(odds, list) and len(odds) == 3 and \
             all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in odds):
         env['BB_GOLDEN_ODDS'] = ','.join(str(float(v)) for v in odds)
+    # Without an answer, the last one: the host's countdown ends the race for the whole room, and the
+    # game's own 20 s cut it short for players who still saw more (src/runtime_elimination.c asks too).
     end_race = announced.get('end_race_timeout')
+    end_race_file = data / 'out' / 'end_race.txt'
+    try:
+        if end_race is None:
+            end_race = float(end_race_file.read_text(encoding='ascii'))
+        elif isinstance(end_race, (int, float)):
+            end_race_file.parent.mkdir(parents=True, exist_ok=True)
+            end_race_file.write_text(f'{end_race}\n', encoding='ascii')
+    except (OSError, ValueError):
+        pass
     if not env.get('BB_END_RACE_TIMEOUT') and isinstance(end_race, (int, float)) and 10 <= end_race <= 120:
         env['BB_END_RACE_TIMEOUT'] = str(end_race)
         say(f'Online race end countdown from the server: {end_race} s')
@@ -1158,6 +1215,8 @@ def check_folder(folder):
 
 
 def launch(args, restarted=False):
+    global LOG, EARLY
+    EARLY = []
     env = os.environ
     for folder in (PORT, env.get('BB_DATA_DIR') or PORT):
         check_folder(folder)
@@ -1226,12 +1285,12 @@ def launch(args, restarted=False):
         blocked(probe, error)
     if features.returncode == 20:
         print(features.stdout, end='', flush=True)
+        keep_early_log(features.stdout.strip())
         sys.exit(20)
     missing = parse_cpu_features(features.stdout)
 
     # The output of every launch also goes to last_run.log (an in-game restart appends to it);
     # BB_SAVE_LOG=1 writes logs/<time>.log instead.
-    global LOG
     if env.get('BB_SAVE_LOG') == '1':
         logs = data / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
@@ -1243,14 +1302,14 @@ def launch(args, restarted=False):
         LOG_LIMIT.SAME = LOG_LIMIT.MAX = float('inf')  # asked for everything
         say(f'Log: {logs / (stamp + ".log")}')
     else:
-        user_name = env.get('BB_USER_NAME', env.get('BB_ONLINE_NAME', ''))
-        log_name = f'last_run_{user_name}.log' if user_name and user_name != OFFLINE_NAME else 'last_run.log'
         try:
-            LOG = open(data / log_name, 'a' if restarted else 'w', encoding='utf-8', errors='replace')
+            LOG = open(run_log_path(data), 'a' if restarted else 'w', encoding='utf-8', errors='replace')
         except OSError:
             LOG = open(data / f'last_run_{os.getpid()}.log', 'w', encoding='utf-8', errors='replace')
         LOG_LIMIT.written = LOG.tell()
     say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")}{" (restart)" if restarted else ""}')
+    LOG.write(LOG_LIMIT(''.join(EARLY)))   # the console has them already
+    EARLY = None
     if not isinstance(sys.stdout, ScriptLines):
         sys.stdout = ScriptLines()
     aspect_ratio.MESSAGES = aspect_ratio.widescreen.MESSAGES = sys.stdout   # they kept the console
@@ -1644,6 +1703,8 @@ def launch(args, restarted=False):
                             fail(components.missing_message(error))
                         emit(f'@progress native-shaders done {"ok" if built else "failed"}\n')
                     if native_shaders.ready(shaders, game):
+                        import portal_lens
+                        portal_lens.ensure(PORT, shaders, native_shaders.find_dxc(PORT), say)
                         env.update(native_shaders.environment(shaders, ini_value(config, 'temporal') or ''))
                         say('Graphics engine: native Vulkan')
                     else:
@@ -1815,3 +1876,5 @@ if __name__ == '__main__':
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except Exception:   # a fault of the port's own: in the log too, so that the player has it to send
+        fail(traceback.format_exc().rstrip())

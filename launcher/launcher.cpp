@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <array>
@@ -630,6 +631,7 @@ struct App {
     std::string update_version;          // the version it names ("" = the package's own is unknown)
     unsigned long exit_code = 0;
     bool show_exit = false, stopped = false;
+    fs::file_time_type play_started{};   // when Play was pressed (KeepStartLog)
 
     // Monitors and controllers (bb-gpu-capabilities).
     std::vector<std::pair<std::string, std::string>> displays;  // value (number), label
@@ -1515,6 +1517,7 @@ int GpuIndex(const std::vector<App::Gpu>& gpus, const std::string& name, int nth
 bool UpdateBusy();
 
 void LaunchGameProcess();
+void KeepStartLog();
 void FormNote(const char* text);
 void BeginGameEnv();
 void SetPlatformGameEnv();
@@ -1534,6 +1537,7 @@ void StartGame() {
         a.log.clear();
         a.last_status.clear();
     }
+    a.play_started = fs::file_time_type::clock::now();
     {
         // The EOS bridge, when this network reaches the server only through it.
         std::string map, ip, peers;
@@ -2227,6 +2231,7 @@ void PollJobs() {
         // one opened (20/11).
         if (!LauncherVisible()) BringLauncherToFront();
         a.show_exit = true;
+        KeepStartLog();
         RefreshGameSettings(true);
         SyncOnlineBuffers();
         {
@@ -8315,6 +8320,22 @@ fs::path LatestRunLog() {
         }
     }
     return latest;
+}
+
+/// A start that ended before run.py (run.sh) had its log open, with Python blocked or a script taken away by an
+/// antivirus, leaves what the launcher read from it: the player had "no run log yet" and nothing to send. In a file of
+/// its own, because last_run.log may be another open game's.
+void KeepStartLog() {
+    App& a = g_app;
+    if (a.exit_code == 0 || a.stopped) return;
+    std::error_code ec;
+    const fs::path latest = LatestRunLog();
+    // FAT32 keeps a file's time in steps of two seconds
+    if (!latest.empty() && fs::last_write_time(latest, ec) + std::chrono::seconds(2) >= a.play_started && !ec) return;
+    std::ofstream out(a.data / L"last_run_launcher.log", std::ios::binary | std::ios::trunc);
+    out << "SacredFire " << a.version << ": the start ended with code " << a.exit_code << "\n";
+    std::scoped_lock lock{a.mutex};
+    for (const std::string& line : a.log) out << line << "\n";
 }
 
 void OpenRunLog() {

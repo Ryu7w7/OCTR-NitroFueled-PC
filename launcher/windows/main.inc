@@ -292,7 +292,7 @@ static LRESULT WINAPI WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 #ifdef LAUNCHER_SELFTEST
     // Test build only (CMake never defines it): file operations without the window.
-    //   --import <folder> <port>, --restore <backup> <port>, --patches <port>; result in <port>\selftest.txt
+    //   --import <folder> <port>, --restore <backup> <port>, --patches <port>, --update <port>\app; result in <port>\selftest.txt
     {
         int argc = 0;
         LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -302,6 +302,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             std::string result;
             if (op == L"--import" && argc == 4) result = ImportSaves(argv[2]);
             else if (op == L"--restore" && argc == 4) result = RestoreBackup(argv[2]);
+            else if (op == L"--update") {
+                // An automatic update over <port>, as at the launcher's start, up to its restart.
+                g_app.data = DataRoot(g_app.root);
+                g_app.python = FindPython(g_app.root);
+                g_app.bin = g_app.root / L"bin";
+                g_app.version = Trim(ReadText(g_app.bin / L"VERSION"));
+                StartUpdateCheck(true);
+                while (g_update.stage == UpdateState::Checking) Sleep(20);
+                PollUpdate();
+                while (UpdateBusy() && g_update.stage != UpdateState::Done) Sleep(20);
+                if (g_update.worker.joinable()) g_update.worker.join();
+                result = g_app.version + " asks " + (TestChannel().empty() ? "GitHub" : TestChannel()) + "\nstage " +
+                         std::to_string(int(g_update.stage)) + ", offered " + g_update.release.tag + " " + g_update.error +
+                         "\nnow " + Trim(ReadText(g_app.bin / L"VERSION")) + "\n";
+            }
             else if (op == L"--dlc") {
                 for (const auto& d : ScanDlc())
                     result += d.file + " | " + d.title + " | " + d.label + " | " + (d.ok ? "ok" : d.problem) + "\n";
@@ -415,7 +430,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                                     "Updated to %s. Your settings, friends, patches and saves are kept."),
                                   g_app.version);
         } else if (g_app.launcher.Flag("update_check", true)) {
-            StartUpdateCheck(g_app.launcher.Flag("update_auto", false));
+            // Testers all have to be on the same build: theirs installs the next one alone, unless they turn it off.
+            StartUpdateCheck(g_app.launcher.Flag("update_auto", !TestChannel().empty()));
         }
     }
 

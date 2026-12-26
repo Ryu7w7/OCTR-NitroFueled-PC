@@ -77,6 +77,9 @@ Version ParseVersion(const std::string& text) {
             describe = j > hex && j == suffix.size();
         }
         v.stage = describe ? 2 : 0;
+        if (!describe && suffix.rfind("-test", 0) == 0 && suffix.size() > 5 && suffix.size() <= 10 &&
+            std::all_of(suffix.begin() + 5, suffix.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+            v.test = std::stoi(suffix.substr(5));
     }
     return v;
 }
@@ -86,7 +89,8 @@ bool IsNewer(const Version& a, const Version& b) {
     if (b.major != a.major) return b.major > a.major;
     if (b.minor != a.minor) return b.minor > a.minor;
     if (b.patch != a.patch) return b.patch > a.patch;
-    return b.stage > a.stage;
+    if (b.stage != a.stage) return b.stage > a.stage;
+    return b.test > a.test;
 }
 
 // --- a small JSON reader (the release answer) ----------------------------------------------
@@ -337,6 +341,15 @@ std::optional<Release> ParseRelease(const std::string& json) {
         return r;
     }
     return std::nullopt;
+}
+
+std::string TestChannel(const Version& version, const std::string& text) {
+    if (!version.valid || version.test <= 0) return {};
+    const size_t a = text.find_first_not_of(" \t\r\n"), b = text.find_last_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    const std::string url = text.substr(a, b - a + 1);
+    const bool plain = std::all_of(url.begin(), url.end(), [](unsigned char c) { return c > ' ' && c < 0x7f; });
+    return plain && url.size() < 1000 && url.rfind("https://", 0) == 0 ? url : std::string{};
 }
 
 // --- which files an update writes ------------------------------------------------------------

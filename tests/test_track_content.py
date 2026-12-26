@@ -180,6 +180,17 @@ class MirrorTests(unittest.TestCase):
             self.assertTrue(any('arrived damaged' in s for s in said), said)
             self.assertEqual((out / 'tracks' / 'neo_bowser_city' / 'archives' / 'update3.pak').read_bytes(), b'x')
 
+    def test_a_mirror_without_the_file_is_passed_over_quietly(self):
+        with tempfile.TemporaryDirectory() as root:
+            _, full = self.published(Path(root) / 'm')
+            part = Path(root) / 'part'
+            shutil.copytree(full, part)
+            (part / 'neo_bowser_city' / 'archives' / 'update3.pak').unlink()
+            out, said, changed, _ = self.sync_with(root, self.serve, [self.serve(part), self.serve(full)])
+            self.assertEqual(changed, ['neo_bowser_city'])
+            self.assertFalse(any('next source' in s or 'Not Found' in s for s in said), said)
+            self.assertEqual((out / 'tracks' / 'neo_bowser_city' / 'archives' / 'update3.pak').read_bytes(), b'x')
+
     def test_mirrors_work_with_the_server_down(self):
         with tempfile.TemporaryDirectory() as root:
             _, mirror_web = self.published(Path(root) / 'm')

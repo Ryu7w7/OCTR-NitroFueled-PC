@@ -1268,7 +1268,9 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
                                 advance(-got)
                                 if i + 1 == len(urls):
                                     raise
-                                log(f'Content: {source}: {getattr(error, "reason", error)}; trying the next source')
+                                # a mirror need not hold every file (only the tracks a version changed): not worth a line
+                                if getattr(error, 'code', None) != 404:
+                                    log(f'Content: {source}: {getattr(error, "reason", error)}; trying the next source')
                                 continue
                             os.replace(part, path)
                             st = path.stat()
@@ -1297,7 +1299,7 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
         # the folder a renamed track had before: its new one is whole, so the old one only takes space
         here = {tid for tid, _files, _folder, _state in work}
         for old, new in RENAMED.items():
-            if new in here and old not in here and (root / 'tracks' / old / 'track.json').is_file():
+            if new in here and old not in here and (root / 'tracks' / old).is_dir():
                 shutil.rmtree(root / 'tracks' / old, ignore_errors=True)
     if problems:
         raise RequiredContent(f'{sum(problems)} file(s) missing or damaged')
