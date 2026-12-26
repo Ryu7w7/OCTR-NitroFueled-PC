@@ -27,6 +27,10 @@ int runtime_online_mode_private_crossworld(void) { return 0; }
 void runtime_crossworld_draw(char *deck, size_t size) { snprintf(deck, size, "xAB%d", ++draws); }
 int runtime_crossworld_deck_set(const char *deck) { snprintf(room_deck, sizeof room_deck, "%s", deck); return 1; }
 void runtime_race_options_leave_room(void) {}
+static int kept_mode = -1;
+void runtime_online_mode_private_keep(int mode) { kept_mode = mode; }
+static const char *party_host;          /* the game says: a guest of this one */
+int runtime_party_follow_host(void) { if (party_host) runtime_room_mode_follow(party_host); return party_host != NULL; }
 static int requested_leave, requested_fresh;
 void runtime_online_mode_request_leave(int fresh) { ++requested_leave; requested_fresh += fresh; }
 void runtime_online_mode_adopt(int speed) { active_speed = speed == 1; active_crossworld = speed == 4; }
@@ -169,6 +173,25 @@ int main(void) {
     const int leaves = requested_leave;
     runtime_room_mode_takeover();
     assert(!runtime_room_mode_following() && requested_leave == leaves);
+    /* A guest whose following ended by itself (its own old session deleted) races with the host's mode all the same */
+    runtime_room_mode_left();
+    get_status = 200; get_body = "mode speed\n";
+    runtime_room_mode_joined("cusa13795-session-TestGuestRoom");
+    runtime_room_mode_left();
+    char last[24];
+    runtime_room_mode_last_host(last);
+    assert(!strcmp(last, "TestGuestRoom") && !runtime_room_mode_following());
+    party_host = last; active_speed = 0;
+    const int fresh = requested_fresh;
+    assert(await_mode() && active_speed == 1 && runtime_room_mode_following() && requested_fresh == fresh);
+    runtime_room_mode_end_race();
+    /* and who takes the room over keeps its mode */
+    party_host = NULL; in_private = 1; active_speed = 1;
+    runtime_room_mode_takeover();
+    assert(kept_mode == 1 && !runtime_room_mode_following());
+    runtime_room_mode_last_host(last);
+    assert(!last[0]);
+    in_private = 0;
     /* Crossworld, the host: the order goes with the mode, the race begins only with its own, and the next one has another */
     runtime_room_mode_left();
     in_private = 1; active_speed = 0; active_crossworld = 1;

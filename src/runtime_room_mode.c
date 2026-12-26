@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 extern void (*runtime_online_mode_chosen)(int mode, int private_room); /* runtime_online_mode.c */
@@ -110,9 +111,11 @@ static void publish_mode(int speed) {
     pthread_mutex_unlock(&publish_lock);
 }
 
+static void forget_last_host(void);
 /* Installed before main: the selector tells this file when the player picks a mode. */
 static void chosen(int mode, int private_room) {
     runtime_room_mode_left(); /* our own choice now, not another host's room */
+    forget_last_host();
     /* Outside a private room it is Normal: the players of our party (the private room's guests,
      * taken along to a public search) follow it too. */
     publish_mode(private_room ? mode : 0);
@@ -136,6 +139,9 @@ void runtime_room_mode_hosting(void) {
 static unsigned follow_generation;
 static pthread_mutex_t follow_lock = PTHREAD_MUTEX_INITIALIZER;
 static char followed_host[24];
+/* The host followed before, when following ended by itself (the game deletes its own old session, or makes one, while it is
+ * in the host's room): runtime_party_follow_host takes it again. Not after a choice of this player's own. */
+static char last_host[24];
 static int race_frozen;
 
 int runtime_room_mode_following(void) {
@@ -196,6 +202,11 @@ static void *verify_mode(void *arg) {
 
 /* -1 keeps the pending transition in the lobby while the worker verifies it. */
 int runtime_room_mode_begin_race(void) {
+    /* A guest that follows nobody would race with its own choice: boxes in an Itemless room, no portals in a Crossworld one */
+    pthread_mutex_lock(&follow_lock);
+    const int nobody = !race_frozen && !followed_host[0] && !verify_running && !verify_done;
+    pthread_mutex_unlock(&follow_lock);
+    if (nobody) runtime_party_follow_host();
     pthread_mutex_lock(&follow_lock);
     if (race_frozen) { pthread_mutex_unlock(&follow_lock); return 1; }
     if (verify_running) { pthread_mutex_unlock(&follow_lock); return -1; }
@@ -207,6 +218,8 @@ int runtime_room_mode_begin_race(void) {
                                     verify_speed==current_mode() &&
                                     (verify_speed!=CROSSWORLD || !strcmp(verify_deck,publish_deck))));
         pthread_mutex_unlock(&publish_lock);
+        printf("Room mode: this race is %s, asked for the room of %s (%s)%s\n", verify_speed>=0 ? MODE_NAMES[verify_speed] : "unknown",
+               verification.host, verification.guest ? "its guest" : "our own", valid ? "" : ": not valid");
         if (valid) {
             race_frozen=1;
             if (verification.guest) runtime_online_mode_adopt(verify_speed);
@@ -246,6 +259,12 @@ void runtime_room_mode_end_race(void) {
     if (raced && ours && runtime_online_mode_in_private() && runtime_crossworld_mode_enabled()) publish_mode(CROSSWORLD);
 }
 
+static void forget_last_host(void) {
+    pthread_mutex_lock(&follow_lock);
+    last_host[0] = 0;
+    pthread_mutex_unlock(&follow_lock);
+}
+
 typedef struct {
     char host[24];
     unsigned generation;
@@ -276,12 +295,7 @@ static void *follow(void *arg) {
     return NULL;
 }
 
-void runtime_room_mode_joined(const char *session_id) {
-    runtime_public_itemless_party_ready();
-    if (!session_id || strncmp(session_id, session_prefix, sizeof session_prefix - 1)) return;
-    const char *host = session_id + sizeof session_prefix - 1;
-    const char *me = runtime_np_get_online_name();
-    if (!nickname_ok(host) || (me && !strcmp(host, me))) return; /* not a player's room, or ours */
+static void follow_host(const char *host, int joined) {
     Follow *f = malloc(sizeof *f);
     if (!f) return;
     snprintf(f->host, sizeof f->host, "%s", host);
@@ -293,15 +307,38 @@ void runtime_room_mode_joined(const char *session_id) {
     }
     f->generation = __atomic_add_fetch(&follow_generation, 1, __ATOMIC_ACQ_REL);
     memcpy(followed_host, f->host, sizeof followed_host);
+    last_host[0] = 0;
     race_frozen = 0;
     pthread_mutex_unlock(&follow_lock);
-    runtime_online_mode_request_leave(1);
+    if (joined) runtime_online_mode_request_leave(1);
     start(follow, f);
+}
+
+/* The host of the party this player is a guest of (runtime_party_follow_host) */
+void runtime_room_mode_follow(const char *host) {
+    const char *me = runtime_np_get_online_name();
+    if (nickname_ok(host) && !(me && !strcasecmp(host, me))) follow_host(host, 0);
+}
+
+void runtime_room_mode_last_host(char out[24]) {
+    pthread_mutex_lock(&follow_lock);
+    memcpy(out, last_host, sizeof last_host);
+    pthread_mutex_unlock(&follow_lock);
+}
+
+void runtime_room_mode_joined(const char *session_id) {
+    runtime_public_itemless_party_ready();
+    if (!session_id || strncmp(session_id, session_prefix, sizeof session_prefix - 1)) return;
+    const char *host = session_id + sizeof session_prefix - 1;
+    const char *me = runtime_np_get_online_name();
+    if (!nickname_ok(host) || (me && !strcmp(host, me))) return; /* not a player's room, or ours */
+    follow_host(host, 1);
 }
 
 /* Leaving the host's room (or picking, or hosting): this player's own choice again. */
 void runtime_room_mode_left(void) {
     pthread_mutex_lock(&follow_lock);
+    if (followed_host[0]) memcpy(last_host, followed_host, sizeof last_host);
     followed_host[0] = 0;
     race_frozen = 0; verify_done = 0;
     __atomic_add_fetch(&follow_generation, 1, __ATOMIC_ACQ_REL);
@@ -314,10 +351,12 @@ void runtime_room_mode_left(void) {
     runtime_online_mode_request_leave(0);
 }
 
-/* Host migration keeps an active Public/Ranked search; only follower ownership changes. */
+/* Host migration keeps an active Public/Ranked search; only follower ownership changes.
+ * A private room keeps the mode it had: it was the old host's choice, and is this player's now. */
 void runtime_room_mode_takeover(void) {
     pthread_mutex_lock(&follow_lock);
-    followed_host[0] = 0;
+    if (followed_host[0] && runtime_online_mode_in_private()) runtime_online_mode_private_keep(current_mode());
+    followed_host[0] = last_host[0] = 0;
     race_frozen = 0; verify_done = 0;
     __atomic_add_fetch(&follow_generation, 1, __ATOMIC_ACQ_REL);
     runtime_speed_mode_set(runtime_online_mode_private_speed());

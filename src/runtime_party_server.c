@@ -154,6 +154,12 @@ int runtime_party_server_room_host(int *closed) {
     return own;
 }
 
+void runtime_party_server_owner(char out[24]) {
+    pthread_mutex_lock(&lock);
+    snprintf(out, 24, "%s", enabled && session_id[0] ? owner_name : "");
+    pthread_mutex_unlock(&lock);
+}
+
 int runtime_party_server_kick(const char *who) {
     if (!enabled || !who || !*who) return 0;
     for (const char *c = who; *c; ++c)

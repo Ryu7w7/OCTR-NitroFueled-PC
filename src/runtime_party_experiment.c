@@ -125,6 +125,39 @@ static int party_role(void) {
 
 int runtime_party_hosting(void) { return image && party_role() == 1; }
 
+/* The game says this player is a guest of a party, but no host's mode is followed: who the host is comes from the server,
+ * or is the one followed before, or the only other player; and must be in the party. 1 when one is followed again */
+int runtime_party_follow_host(void) {
+    if (!image || party_role() != 2 || runtime_room_mode_following() || runtime_party_server_kicked_recently()) return 0;
+    void *roster = at(party_manager ? *party_manager : NULL, 0x30);
+    const int count = roster ? *(int *)((char *)roster + 12) : 0;
+    void **items = roster ? at(roster, 0x20) : NULL;
+    if (!items || count < 2 || count > 8) return 0;
+    char known[2][24];
+    runtime_party_server_owner(known[0]);
+    runtime_room_mode_last_host(known[1]);
+    const char *host = NULL, *other = NULL;
+    int others = 0;
+    for (int k = 0; k < 2 && !host; ++k)
+        for (int i = 0; i < count; ++i) {
+            const unsigned char *item = items[i];
+            const char *name = item ? at(item, 0x10) : NULL;
+            if (!name || !*name || item[0x2c]) continue;
+            if (!k) other = name, ++others;
+            if (known[k][0] && !strcasecmp(name, known[k])) { host = name; break; }
+        }
+    if (!host && others == 1) host = other;
+    static int told;
+    if (!host) {
+        if (!told++) fprintf(stderr, "Party: a guest of a room of %d, and its host is not known\n", count);
+        return 0;
+    }
+    told = 0;
+    fprintf(stderr, "Party: a guest that followed no host: following %s's room again\n", host);
+    runtime_room_mode_follow(host);
+    return 1;
+}
+
 struct Look {
     unsigned char *party;
     void *pending, *session, *connection;
@@ -182,6 +215,10 @@ void runtime_party_experiment_tick(void) {
     static struct Look last;
     const int asked = __atomic_exchange_n(&request, 0, __ATOMIC_ACQ_REL);
     const uint64_t now = now_ms();
+    static uint64_t alone_since;
+    if (runtime_room_mode_following() || party_role() != 2 || !runtime_online_mode_in_private()) alone_since = 0;
+    else if (!alone_since) alone_since = now;
+    else if (now - alone_since > 2000) alone_since = 0, runtime_party_follow_host();
     if (asked) {
         look(&last);
         print_look(asked == 3 ? "before joining" : "before becoming host", &last);

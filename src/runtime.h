@@ -101,6 +101,7 @@ int runtime_time_trial_start(unsigned char *image, size_t size);
 /* The private room's mode through RyuNET (runtime_room_mode.c): the host publishes its choice,
  * a player who joins takes it, also when joining by invitation (no selector seen). */
 void runtime_online_mode_adopt(int speed);
+void runtime_online_mode_private_keep(int mode);  /* the mode of the room this player is the host of now */
 void runtime_online_mode_leave_cup(void);
 void runtime_online_mode_new_session(void); /* game thread: fresh Online menu choice */
 void runtime_online_mode_request_leave(int fresh); /* worker-safe; consumed on game thread */
@@ -139,6 +140,8 @@ void runtime_room_mode_hosting(void);
 void runtime_room_mode_takeover(void);
 void runtime_room_mode_joined(const char *session_id);
 void runtime_room_mode_left(void);
+void runtime_room_mode_follow(const char *host);
+void runtime_room_mode_last_host(char out[24]);
 int runtime_room_mode_following(void);
 void runtime_room_mode_host_name(char out[24]);
 /* Whether this nickname hosts the room on screen (runtime_room_host.c): the room list's crown. */
@@ -408,6 +411,8 @@ void runtime_text_set_language(int id);
 int runtime_party_experiment_start(unsigned char *image, size_t size);
 void runtime_party_experiment_request(int kind); /* any thread: 1 leave+host, 2 close+host, 3 join */
 int runtime_party_hosting(void);                 /* this player hosts its party */
+int runtime_party_follow_host(void);             /* a guest whose room's mode is not followed: follows its host again */
+void runtime_party_server_owner(char out[24]);   /* the host of the session, as the server has it */
 void runtime_party_host_lost(int role, int private_match, int announced_return); /* old host connection was torn down */
 void runtime_party_experiment_tick(void);          /* the game's thread, in an online lobby */
 /* Server-backed private-room parties (opt-in BB_PARTY_SERVER=1, runtime_party_server.c). */
