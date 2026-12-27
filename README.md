@@ -162,12 +162,13 @@ yours is too old. From the game's own menus you can:
 - play Ranked, Normal or Itemless, with MMR, ranks, seasons and a Hall of Fame (it needs a linked
   Discord or Steam account);
 - create private rooms and invite your friends, with modes such as Cup, teams, Itemless, N. Sane,
-  Elimination and Crossworld (still in beta), where every lap is on another track;
+  Elimination and Warped (still in beta), where every lap is on another track. Warped is also in the
+  Local Arcade, against the computer;
 - keep racing when the host leaves: another player becomes the host, in the room or in the middle of
   the race;
 - use the text and voice chat in rooms and races, and send messages to your friends;
-- watch your friends' races live and your own replays, and from the leaderboards watch a record's
-  replay or race its ghost;
+- watch your friends' races live and your own replays, and from the Time Trial leaderboards watch
+  any player's replay or race its ghost;
 - race on the new tracks: Baku Christmas, Neo City and Wumpa Ravine;
 - follow the Grand Prix seasons, with their challenges and rewards;
 - buy items in the Pit Stop, with the items bought on the server or with the ones already unlocked
@@ -446,6 +447,11 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.13](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.13): Crossworld is now called
+  Warped (beta) and can be played offline, in the Local Arcade, with many fixes and a faster loading; Time
+  Trial replays of every player, not only of the first ten; DirectX 11 no longer flickers; in private
+  rooms everybody gets the host's mode and a race no longer waits for ever for somebody who does not
+  load; the start grid tells how many players are ready.
 - [v0.9.12](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.12): Crossworld (beta) fixes: tracks
   no longer load without their road, the karts no longer fall under the map at the start, and the game no
   longer closes after six or seven races in a row; in private rooms every guest keeps the host's mode, also
