@@ -2787,19 +2787,33 @@ VkDescriptorSet AllocateKept(VkDescriptorSetLayout layout) {
 /// Intel N100's integrated GPU) a texture first used mid-race took 130-190 ms to upload, and the
 /// recorder waited for it every time: the picture froze. Past the moment the draw samples nothing
 /// for now (a null view reads zeros: a brief pop-in instead of a freeze); its set is keyed on the
-/// null view, so the texture's own set is made once it is ready.
+/// null view, so the texture's own set is made once it is ready. Zeros are black: a flash on the
+/// picture, or a thing with no light on it. So the moment is 2 ms always, and up to 12 while the
+/// waits of the last tenth of a second are not 12 yet: enough where uploads are quick, and a slow PC
+/// still loses little.
 std::atomic<u64> textures_skipped{0};
 bool TextureReady(const Tex::Texture* tex) {
     if (tex->ready.load(std::memory_order_acquire)) {
         return true;
     }
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
-    while (std::chrono::steady_clock::now() < until) {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto Most = std::chrono::milliseconds(12);
+    static thread_local Clock::time_point window{};
+    static thread_local Clock::duration waited{};
+    const auto start = Clock::now();
+    if (start - window > std::chrono::milliseconds(100)) {
+        window = start;
+        waited = {};
+    }
+    const auto until = start + std::max<Clock::duration>(Most - waited, std::chrono::milliseconds(2));
+    while (Clock::now() < until) {
         std::this_thread::yield();
         if (tex->ready.load(std::memory_order_acquire)) {
+            waited += Clock::now() - start;
             return true;
         }
     }
+    waited += Clock::now() - start;
     textures_skipped.fetch_add(1, std::memory_order_relaxed);
     return false;
 }

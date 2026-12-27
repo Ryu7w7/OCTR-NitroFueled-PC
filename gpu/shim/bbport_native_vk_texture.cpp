@@ -44,13 +44,21 @@ using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
-/// Past this much texture memory (BB_VK_TEXTURE_MB, default 1024) the textures unused longest
-/// are evicted before one is made; with none old enough it is made anyway.
-const u64 budget = [] {
+/// Past this much texture memory (BB_VK_TEXTURE_MB; by itself 1024, or two fifths of what a graphics
+/// card of its own has free, 3072 at most) the textures unused longest are evicted before one is made;
+/// with none old enough it is made anyway. A race over several tracks (runtime_crossworld.c) filled the
+/// 1024 with the first one, and each track after it came in as textures went and came back.
+u64 budget = 1024ull << 20;
+void SetBudget(const Vulkan::Instance& vulkan) {
     const char* env = std::getenv("BB_VK_TEXTURE_MB");
-    const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
-    return u64(mb > 0 ? mb : 1024) << 20;
-}();
+    const long mb = env ? std::strtol(env, nullptr, 10) : 0;
+    if (mb > 0) {
+        budget = u64(mb) << 20;
+    } else if (!vulkan.IsIntegrated()) {
+        budget = std::clamp<u64>(vulkan.GetTotalMemoryBudget() / 5 * 2, 1024ull << 20, 3072ull << 20);
+    }
+    std::printf("Native Vulkan: up to %llu MiB of textures\n", (unsigned long long)(budget >> 20));
+}
 constexpr u64 MaxTextureBytes = 256ull << 20; // a single guest image larger than this is skipped
 constexpr u64 EvictAfter = 300;                // submissions unused before a texture may go
 constexpr u64 PageBits = 12;                   // the page manager's pages
@@ -1389,6 +1397,7 @@ void Realize(Job& job) {
 
 void Init(const Vulkan::Instance& vulkan) {
     instance = &vulkan;
+    SetBudget(vulkan);
     anisotropy = vulkan.IsAnisotropicFilteringSupported();
     const auto chain = vulkan.GetPhysicalDevice()
                            .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features>();
