@@ -303,7 +303,26 @@ void DumpTexture(const TSharp& t, const Layout& l, const std::vector<D3D11_SUBRE
     fclose(f);
 }
 
+// Small textures share their pages with whatever is beside them: 0 for the others, which are taken as
+// changed when their pages are written.
+u64 SmallHash(const TextureObject& o) {
+    constexpr u64 kSmall = 256 << 10;
+    return o.mem_size <= kSmall ? ContentHash((const u8*)o.mem_base, o.mem_size) | 1 : 0;
+}
+
 }  // namespace
+
+u64 ContentHash(const u8* p, size_t n) {
+    u64 h = n * 0x9E3779B97F4A7C15ull;
+    for (; n >= 8; p += 8, n -= 8) {
+        u64 v;
+        memcpy(&v, p, 8);
+        h = (h ^ v) * 0x9FB21C651E98DF25ull;
+        h ^= h >> 32;
+    }
+    for (; n; p++, n--) h = (h ^ *p) * 0x100000001B3ull;
+    return h;
+}
 
 bool TextureSupported(const TSharp& t) {
     if (t.tiling_index == 8 || IsMicroTiled1D(t.tiling_index)) return true;
@@ -317,7 +336,8 @@ bool BuildTexture(ID3D11Device* dev, const TSharp& t, TextureObject* out) {
     if (!GetLayout(t, &l) || !RoomFor(l)) return false;
     out->mem_base = t.base;
     out->mem_size = l.total;
-    GuestResetWritten(out->mem_base, out->mem_size);  // later guest writes mark the copy stale
+    out->since = GuestWatch(out->mem_base, out->mem_size);  // later guest writes mark the copy stale
+    out->hash = SmallHash(*out);
     std::vector<D3D11_SUBRESOURCE_DATA> init;
     Detile(t, l, init);
     DumpTexture(t, l, init);
@@ -374,7 +394,11 @@ bool BuildTexture(ID3D11Device* dev, const TSharp& t, TextureObject* out) {
 bool RefreshTexture(ID3D11DeviceContext* ctx, const TSharp& t, TextureObject* obj) {
     Layout l;
     if (!obj->tex || !GetLayout(t, &l) || !RoomFor(l)) return false;
-    GuestResetWritten(obj->mem_base, obj->mem_size);
+    obj->since = GuestWatch(obj->mem_base, obj->mem_size);
+    if (const u64 hash = SmallHash(*obj); hash) {
+        if (hash == obj->hash) return false;  // what was written is beside it, in the same page
+        obj->hash = hash;
+    }
     std::vector<D3D11_SUBRESOURCE_DATA> init;
     Detile(t, l, init);
     u32 levels = std::min(obj->levels, l.levels);

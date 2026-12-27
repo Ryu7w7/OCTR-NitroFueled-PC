@@ -20,9 +20,11 @@ unsigned ConfigGeneration();
 /// The range is the game's image or mapped guest memory.
 bool GuestReadable(u64 addr, u64 size);
 bool GuestLowLatency(); // the low latency mode is on (bbport_low_latency.h)
-/// The game wrote the range since GuestResetWritten; `reset` watches it again.
-bool GuestWrittenSince(u64 addr, u64 size, bool reset);
-void GuestResetWritten(u64 addr, u64 size);
+/// Watches the range from now on, and says when now is: the copy made next keeps it.
+u64 GuestWatch(u64 addr, u64 size);
+/// The game wrote the range since then. `shared`: another copy that shares a page has watched it again
+/// meanwhile (for the log: with one mark for all, this one would not have been told).
+bool GuestWrittenSince(u64 addr, u64 size, u64 since, bool* shared = nullptr);
 /// Counts the writes the watch saw: what was clean stays clean while this does not change, so a
 /// frame without writes checks no page.
 u64 GuestWriteCount();

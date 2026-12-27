@@ -68,16 +68,17 @@ HWND window_handle = nullptr;
 UINT width = 0, height = 0, swap_flags = 0, present_flags = 0;
 std::uint64_t presents = 0;
 // How pictures reach the screen: 0 tearing allowed and no vblank wait, 1 no tearing and no wait, 2
-// vsync. The launcher's presentation (BB_PRESENT_MODE) chooses, as in Vulkan: Immediate 0, the Fifo
-// ones 2, any other 1. BB_D3D11_PRESENT=tearing|flip|vsync goes before it, and Ctrl+F12 switches in
-// play, with a notice: tearing was suspected of single black frames in the menus (issues #247, #251).
+// vsync. The launcher's presentation (BB_PRESENT_MODE) chooses: the Fifo ones 2, any other 1, Immediate
+// too. With tearing the screen flickers black, in the menus, the videos and the races alike, though no
+// picture drawn here is dark (issues #247, #251; a GTX 1650 at 120 Hz: gone without tearing on 2026-12-22,
+// back with it), and it is not needed for more pictures than the screen shows: QueuePictures.
+// BB_D3D11_PRESENT=tearing|flip|vsync goes before it, and Ctrl+F12 switches in play, with a notice.
 int present_mode = [] {
     const char* v = std::getenv("BB_D3D11_PRESENT");
     if (v && !std::strcmp(v, "tearing")) return 0;
     if (v && !std::strcmp(v, "flip")) return 1;
     if (v && !std::strcmp(v, "vsync")) return 2;
     const char* chosen = std::getenv("BB_PRESENT_MODE");
-    if (chosen && !std::strcmp(chosen, "Immediate")) return 0;
     return chosen && !std::strncmp(chosen, "Fifo", 4) ? 2 : 1;
 }();
 const char* const present_mode_names[3] = {"tearing, no vblank wait", "no tearing, no vblank wait", "vsync"};
@@ -135,15 +136,21 @@ void FollowFrames() {
     if (const char* const frames = std::getenv("BB_D3D11_FRAMES")) {
         frames_ahead = std::clamp(std::atoi(frames), 1, 8);
     }
-    if (ComPtr<IDXGIDevice1> queue; SUCCEEDED(device.As(&queue))) {
-        // Pictures that wait for the screen (vsync): Windows' own 3 only made the controls answer later.
-        queue->SetMaximumFrameLatency(2);
-    }
     ComPtr<ID3D11Device5> device5;
     if (FAILED(device.As(&device5)) || FAILED(context.As(&fence_context)) ||
         FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_NONE, IID_PPV_ARGS(&picture_fence)))) {
         picture_fence.Reset();
         std::printf("D3D11: no fences here: the game waits for the GPU in Present\n");
+    }
+}
+
+/// How many pictures may wait for the screen before Present does. With vsync each one is shown, and Windows'
+/// own 3 only made the controls answer later. Without tearing nor vsync only the newest is, and those before it
+/// are free again at the next vblank: at more pictures than the screen shows, with room for few, a frame or two
+/// a second waited for a whole one. The game does not run ahead for it (WaitPicture), where there are fences.
+void QueuePictures() {
+    if (ComPtr<IDXGIDevice1> queue; SUCCEEDED(device.As(&queue))) {
+        queue->SetMaximumFrameLatency(present_mode == 1 && picture_fence ? 4 : 2);
     }
 }
 
@@ -277,6 +284,7 @@ void Start(void* window) {
     }
     LogAdapter(adapter.Get(), level);
     FollowFrames();
+    QueuePictures();
     // Present runs outside GfxMutex, so that the game's draws never wait for the screen.
     ComPtr<ID3D11Multithread> protection;
     if (SUCCEEDED(context.As(&protection))) {
@@ -297,10 +305,10 @@ void Start(void* window) {
     description.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     description.SampleDesc.Count = 1;
     description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    // One on the screen, one waiting for it, two to draw to. With two in all, Present waited for the
-    // next vblank whenever the window's pictures went to the screen directly: the game ran at the
-    // monitor's rate at most, and a slow frame cost a whole vblank more.
-    description.BufferCount = 4;
+    // One on the screen, those that wait for it (QueuePictures) and one to draw to. With two in all, Present
+    // waited for the next vblank whenever the window's pictures went to the screen directly: the game ran at
+    // the monitor's rate at most, and a slow frame cost a whole vblank more.
+    description.BufferCount = 6;
     description.Scaling = DXGI_SCALING_STRETCH;
     description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     description.Flags = swap_flags;
@@ -426,6 +434,7 @@ void Present(std::uint64_t address, std::uint32_t snapshot, std::uint64_t presen
                           (GetAsyncKeyState(VK_CONTROL) & 0x8000);
         if (down && !held) {
             present_mode = (present_mode + 1) % 3;
+            QueuePictures();
             std::printf("D3D11: presenting with %s (Ctrl+F12)\n", present_mode_names[present_mode]);
             std::fflush(stdout);
             BbOverlay::Notify("Direct3D 11", present_mode_names[present_mode], "Ctrl+F12", 7, nullptr, 0);

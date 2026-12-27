@@ -1003,6 +1003,8 @@ constexpr int kDimsCube = 4;  // a slot the shader declares TextureCube
 bool g_sampled_empty = false;
 u64 g_sampled_empty_target = 0;
 
+u64 g_shared_changes = 0;  // copies made again that one mark for all would have left old (GuestWrittenSince)
+
 ID3D11ShaderResourceView* GetTexture(const u32* tsharp, int dims) {
     if (!tsharp) return dims == kDimsCube ? nullptr : dims == 3 ? g_placeholder.srv_array.Get() : g_placeholder.srv.Get();
     TSharp t = DecodeTSharp(tsharp);
@@ -1049,8 +1051,10 @@ ID3D11ShaderResourceView* GetTexture(const u32* tsharp, int dims) {
         tx->second.checked_frame = g_frame;
         if (const u64 writes = GuestWriteCount(); tx->second.seen_writes != writes) {
             const double t0 = NowMs();
-            const bool written = GuestWrittenSince(tx->second.mem_base, tx->second.mem_size, false);
+            bool shared = false;
+            const bool written = GuestWrittenSince(tx->second.mem_base, tx->second.mem_size, tx->second.since, &shared);
             if (written && RefreshTexture(g_ctx.Get(), t, &tx->second)) {
+                g_shared_changes += shared;
                 g_stats.texture_refresh++;
                 g_refresh_bytes += tx->second.mem_size;
                 tx->second.seen_writes = writes;
@@ -1700,7 +1704,7 @@ struct GpuBuffer {
     ComPtr<ID3D11Buffer> buf;
     u64 addr = 0;
     u32 size = 0;
-    u64 checked_frame = 0, used_frame = 0, seen_writes = 0, made_frame = 0;
+    u64 checked_frame = 0, used_frame = 0, seen_writes = 0, made_frame = 0, since = 0, hash = 0;
     bool volatile_data = false;  // rewritten by the guest after creation: not cached any more
 };
 std::unordered_map<u64, GpuBuffer> g_gpu_buffers;
@@ -1720,7 +1724,13 @@ ID3D11Buffer* CachedBufferChecked(u64 addr, u32 size, UINT bind) {
         const u64 writes = GuestWriteCount();
         if (e.seen_writes != writes) {
             e.seen_writes = writes;
-            if (GuestWrittenSince(addr, size, true)) {
+            bool shared = false, changed = GuestWrittenSince(addr, size, e.since, &shared);
+            if (changed) {  // or only what is beside it, in the same page?
+                e.since = GuestWatch(addr, size);
+                changed = ContentHash((const u8*)addr, size) != e.hash;
+            }
+            if (changed) {
+                g_shared_changes += shared;
                 // written right after it was made: the game keeps rewriting it, and it is uploaded
                 // per draw from now on. Long after: other data at this address (the next track),
                 // made again.
@@ -1739,7 +1749,8 @@ ID3D11Buffer* CachedBufferChecked(u64 addr, u32 size, UINT bind) {
         bd.ByteWidth = size;
         bd.Usage = D3D11_USAGE_DEFAULT;
         bd.BindFlags = bind;
-        GuestResetWritten(addr, size);
+        e.since = GuestWatch(addr, size);
+        e.hash = ContentHash((const u8*)addr, size);
         D3D11_SUBRESOURCE_DATA init{(const void*)addr};
         if (FAILED(g_dev->CreateBuffer(&bd, &init, &e.buf))) return nullptr;
         e.checked_frame = e.made_frame = g_frame;
@@ -1781,18 +1792,6 @@ SmallBuffer g_small_buffers[8192];
 u32 g_frame_draws = 0;  // since the game's last flip
 u64 g_vb_cached = 0, g_vb_uploads = 0, g_vb_ring_bytes = 0, g_ib_cached = 0, g_ib_uploads = 0, g_ib_ring_bytes = 0;
 
-u64 ContentHash(const u8* p, size_t n) {
-    u64 h = n * 0x9E3779B97F4A7C15ull;
-    for (; n >= 8; p += 8, n -= 8) {
-        u64 v;
-        memcpy(&v, p, 8);
-        h = (h ^ v) * 0x9FB21C651E98DF25ull;
-        h ^= h >> 32;
-    }
-    for (; n; p++, n--) h = (h ^ *p) * 0x100000001B3ull;
-    return h;
-}
-
 bool KeepOnGpu(u64 addr, u32 size) {
     constexpr u32 kFramesSame = 4;
     if (size >= kCacheMin) return true;
@@ -1829,19 +1828,28 @@ void EvictBuffers() {
     for (auto it = g_gpu_buffers.begin(); it != g_gpu_buffers.end();) {
         const GpuBuffer& e = it->second;
         const u64 idle = g_frame - e.used_frame;
-        const bool gone = idle > kIdleFrames && GuestWrittenSince(e.addr, e.size, false);
+        const bool gone = idle > kIdleFrames && GuestWrittenSince(e.addr, e.size, e.since);
         it = gone || idle > kBufferFrames ? g_gpu_buffers.erase(it) : std::next(it);
     }
 }
 
 // Nothing else frees textures, and every track brings its own: over a long session they would fill
-// the video memory and then the system's. Past the budget (BB_D3D11_TEXTURE_MB, 1024 as the native
-// Vulkan renderer's) the ones unused longest go; those whose memory is gone go at once.
+// the video memory and then the system's. Past the budget (BB_D3D11_TEXTURE_MB; by itself as the native
+// Vulkan renderer's: 1024, or two fifths of the card's own memory, 3072 at most) the ones unused longest
+// go; those whose memory is gone go at once.
 void EvictTextures() {
     static u64 budget = [] {
         const char* env = std::getenv("BB_D3D11_TEXTURE_MB");
-        const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
-        return (u64)(mb > 0 ? mb : 1024) << 20;
+        u64 mb = env ? (u64)std::max(std::strtol(env, nullptr, 10), 0L) : 0;
+        if (!mb) {
+            ComPtr<IDXGIDevice> device;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC card{};
+            if (SUCCEEDED(g_dev.As(&device)) && SUCCEEDED(device->GetAdapter(&adapter))) adapter->GetDesc(&card);
+            mb = std::clamp<u64>((card.DedicatedVideoMemory >> 20) / 5 * 2, 1024, 3072);
+        }
+        LOG("gfx: up to %llu MiB of textures", (unsigned long long)mb);
+        return mb << 20;
     }();
     static u64 evicted = 0;
     std::vector<std::pair<u64, u64>> old;  // last use, key
@@ -1853,7 +1861,7 @@ void EvictTextures() {
             continue;
         }
         const bool idle = g_frame - t.used_frame > kIdleFrames && !t.button_atlas;
-        if (idle && GuestWrittenSince(t.mem_base, t.mem_size, false)) {
+        if (idle && GuestWrittenSince(t.mem_base, t.mem_size, t.since)) {
             evicted++;
             it = g_textures.erase(it);
             continue;
@@ -1883,9 +1891,9 @@ void EvictTextures() {
         u64 buffers = 0;
         for (const auto& [key, e] : g_gpu_buffers)
             if (e.buf) buffers += e.size;
-        LOG("gfx: memory: %zu textures %llu MiB (%llu evicted), %zu buffers %llu MiB", g_textures.size(),
-            (unsigned long long)(total >> 20), (unsigned long long)evicted, g_gpu_buffers.size(),
-            (unsigned long long)(buffers >> 20));
+        LOG("gfx: memory: %zu textures %llu MiB (%llu evicted), %zu buffers %llu MiB, %llu changes in shared pages",
+            g_textures.size(), (unsigned long long)(total >> 20), (unsigned long long)evicted, g_gpu_buffers.size(),
+            (unsigned long long)(buffers >> 20), (unsigned long long)g_shared_changes);
     }
 }
 
@@ -3527,13 +3535,14 @@ static void PresentNow(u64 addr, ID3D11RenderTargetView* target, u32 snapshot) {
             (unsigned long long)shown_none);
     float black[4] = {0, 0, 0, 1};
     g_ctx->OMSetRenderTargets(1, g_swap_rtv.GetAddressOf(), nullptr);
-    g_ctx->ClearRenderTargetView(g_swap_rtv.Get(), black);
+    // 16:9 picture, letterboxed into the back buffer: black where it does not reach, and only then. With
+    // tearing (Ctrl+F12) the screen may still be showing this buffer, and all of it black is a flash.
+    DXGI_SWAP_CHAIN_DESC sd;
+    g_swap->GetDesc(&sd);
+    float bw = (float)sd.BufferDesc.Width, bh = (float)sd.BufferDesc.Height;
+    float vw = std::min(bw, bh * 16.0f / 9.0f), vh = vw * 9.0f / 16.0f;
+    if (!picture || !g_blit_vs || vw < bw || vh < bh) g_ctx->ClearRenderTargetView(g_swap_rtv.Get(), black);
     if (picture && g_blit_vs) {
-        // 16:9 picture, letterboxed into the back buffer
-        DXGI_SWAP_CHAIN_DESC sd;
-        g_swap->GetDesc(&sd);
-        float bw = (float)sd.BufferDesc.Width, bh = (float)sd.BufferDesc.Height;
-        float vw = std::min(bw, bh * 16.0f / 9.0f), vh = vw * 9.0f / 16.0f;
         D3D11_VIEWPORT v{(bw - vw) * 0.5f, (bh - vh) * 0.5f, vw, vh, 0, 1};
         g_picture[0] = v.TopLeftX / bw, g_picture[1] = v.TopLeftY / bh;
         g_picture[2] = (v.TopLeftX + vw) / bw, g_picture[3] = (v.TopLeftY + vh) / bh;
