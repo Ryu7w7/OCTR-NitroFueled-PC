@@ -4,6 +4,8 @@
 #include <assert.h>
 #include "../src/runtime_online_mode.c"
 int runtime_time_thousandths = 1;
+int runtime_crossworld_sheltered(void *kart) { (void)kart; return 0; }
+int runtime_host_readable(const void *p, size_t n) { return p && n; }
 void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds) { (void)pid; (void)name; (void)seconds; }
 void runtime_ranked_speed_set(int on) { (void)on; }
 int runtime_ttrun_legend(const char **cross, const char **triangle, unsigned *turn) { (void)cross; (void)triangle; (void)turn; return 0; }

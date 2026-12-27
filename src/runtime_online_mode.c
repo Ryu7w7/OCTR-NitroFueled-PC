@@ -6702,6 +6702,8 @@ static void ABI selector_event(unsigned char *self, void *event, void *owner) {
         runtime_nsane_mode_set(private && index == 3);
         runtime_elimination_mode_set(private && index == 4);
         runtime_crossworld_mode_set(private && index == 5);
+        if (private && !following)
+            runtime_room_mode_shown(index == 1 ? 1 : index == 3 ? 2 : index == 4 ? 3 : index == 5 ? 4 : 0);
         /* The asset already supplies all options. Keep the base selector initialization. */
         base_event(self, event, owner);
         race_type_visibility(self, owner, private && !single_only(index));

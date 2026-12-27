@@ -175,6 +175,7 @@ static int mode_ready = 1, mode_verified = 1, following_host;
 int runtime_private_match_active(void) { return 0; }
 int runtime_room_mode_following(void) { return following_host; }
 int runtime_room_mode_ready(void) { return mode_ready; }
+void runtime_room_mode_shown(int mode) { (void)mode; }
 int runtime_room_mode_begin_race(void) { ++mode_checks; return mode_verified; }
 void runtime_room_mode_end_race(void) {}
 static int ai_team_calls;

@@ -133,6 +133,16 @@ void runtime_room_mode_hosting(void) {
                  runtime_online_mode_private_crossworld() ? CROSSWORLD : 0);
 }
 
+/* A private room's selector opens on this mode, the last one picked, of an earlier room too: the players who join are told the
+ * same one. RyuNET had Normal from the menus before it (hosting, above), so the guests saw Normal, and the race did not begin. */
+void runtime_room_mode_shown(int mode) {
+    if (runtime_room_mode_following()) return;
+    pthread_mutex_lock(&publish_lock);
+    const int told = publish_speed;
+    pthread_mutex_unlock(&publish_lock);
+    if (told != mode) publish_mode(mode);
+}
+
 /* The joining player follows the host's room while in it: the host can pick Normal or Speed again
  * with everyone inside, and the track is read with the mode in force when it loads. One question
  * every 2 seconds (a few bytes); a new join or leaving the room ends it (the generation changes). */
@@ -151,21 +161,23 @@ int runtime_room_mode_following(void) {
     return active;
 }
 
-int runtime_room_mode_ready(void) {
-    if (runtime_room_mode_following()) return 1;
-    pthread_mutex_lock(&publish_lock);
-    const int ready = publish_ok && !publish_running;
-    const int retry = !publish_running && !publish_ok;
-    const int speed = publish_speed;
-    pthread_mutex_unlock(&publish_lock);
-    if (retry) publish_mode(speed);
-    return ready;
-}
-
 /* This player's room mode as RyuNET names it (MODES). */
 static int current_mode(void) {
     return runtime_speed_mode_enabled() ? 1 : runtime_nsane_mode_enabled() ? 2 : runtime_elimination_mode_enabled() ? 3 :
            runtime_crossworld_mode_enabled() ? CROSSWORLD : 0;
+}
+
+/* The host may start: RyuNET has the mode this game is in (told again if not) */
+int runtime_room_mode_ready(void) {
+    if (runtime_room_mode_following()) return 1;
+    const int mode = current_mode();
+    pthread_mutex_lock(&publish_lock);
+    const int same = publish_speed == mode;
+    const int ready = same && publish_ok && !publish_running;
+    const int retry = !same || (!publish_running && !publish_ok);
+    pthread_mutex_unlock(&publish_lock);
+    if (retry) publish_mode(mode);
+    return ready;
 }
 
 /* `deck`: with Crossworld, the order of the next race's tracks */
@@ -225,7 +237,9 @@ int runtime_room_mode_begin_race(void) {
             if (verification.guest) runtime_online_mode_adopt(verify_speed);
             if (verify_speed==CROSSWORLD) runtime_crossworld_deck_set(verify_deck);
         }
+        const int again = !valid && !verification.guest && verification.generation==follow_generation;
         pthread_mutex_unlock(&follow_lock);
+        if (again) publish_mode(current_mode());    /* the host's next try finds it told */
         return valid;
     }
     VerifyMode *job=malloc(sizeof *job);

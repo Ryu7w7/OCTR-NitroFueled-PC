@@ -71,6 +71,7 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
 }
 
 static void test_publish_order(void) {
+    active_speed = 1;
     publish_mode(0);
     pthread_mutex_lock(&lock);
     while (!requests) pthread_cond_wait(&condition, &lock);
@@ -134,7 +135,10 @@ int main(void) {
     assert(!runtime_room_mode_race_frozen());
     alarm(0);
     get_body = "mode normal\n";
+    int told = requests;
     assert(!await_mode()); /* Server forgot a host's Itemless publication. */
+    await_publish();
+    assert(requests == told + 1 && last_speed); /* told again: the next try begins */
     get_body = "mode speed\n";
     assert(await_mode());
     runtime_room_mode_end_race();
@@ -200,20 +204,46 @@ int main(void) {
     assert(strstr(last_target, "mode=crossworld&deck=xAB1&format=text") && !strcmp(room_deck, "xAB1"));
     get_body = "mode crossworld xAB9\n";
     assert(!await_mode());                    /* another race's */
+    await_publish();
     get_body = "mode crossworld\n";
     assert(!await_mode());
-    get_body = "mode crossworld xAB1\n";
+    await_publish();
+    assert(strstr(last_target, "deck=xAB3") && !strcmp(room_deck, "xAB3"));
+    get_body = "mode crossworld xAB3\n";
     assert(await_mode());
     runtime_room_mode_end_race();
     await_publish();
-    assert(strstr(last_target, "deck=xAB2") && !strcmp(room_deck, "xAB2"));
+    assert(strstr(last_target, "deck=xAB4") && !strcmp(room_deck, "xAB4"));
+    /* a new room: RyuNET has Normal from the menus, and the selector opens on Crossworld (2026-12-26) */
+    active_crossworld = 0;
+    runtime_room_mode_hosting();
+    await_publish();
+    assert(strstr(last_target, "mode=normal"));
+    active_crossworld = 1;
+    assert(!runtime_room_mode_ready());       /* never a start with another mode told */
+    await_publish();
+    assert(strstr(last_target, "deck=xAB5") && runtime_room_mode_ready());
+    runtime_room_mode_hosting();
+    await_publish();
+    active_crossworld = 1;
+    runtime_room_mode_shown(4);
+    await_publish();
+    assert(strstr(last_target, "deck=xAB6") && runtime_room_mode_ready());
+    told = requests;
+    runtime_room_mode_shown(4);
+    await_publish();
+    assert(requests == told);
     /* and a guest: the host's order */
     strcpy(followed_host, "TestGuestRoom");
     get_body = "mode crossworld yCDE\n";
     assert(await_mode() && active_crossworld && !strcmp(room_deck, "yCDE"));
     runtime_room_mode_end_race();
     await_publish();
-    assert(draws == 2);
+    assert(draws == 6);
+    told = requests;
+    runtime_room_mode_shown(0);               /* a guest tells nothing */
+    await_publish();
+    assert(requests == told);
     get_body = "mode speed\n";
     assert(await_mode() && active_speed && !active_crossworld);
     puts("Room mode: Crossworld's order is the host's, and a new one each race");

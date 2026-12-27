@@ -269,7 +269,12 @@ int runtime_party_server_join(const char *sid) {
     snprintf(target, sizeof target, "/v1/sessions/%s/members?name=%s", sid, me);
     int status = runtime_ryunet_request("POST", target, body, sizeof body);
     fprintf(stderr, "Party server: join %s status=%d\n", me, status);
-    if (status == 403) {
+    /* "Full" is the server's count, which kept the names of players no longer there (2026-12-26: 5 in the room, refused
+     * three times). How many fit is the host's game's word: this player goes in as in any room, asks for its mode and its
+     * members by the session's name, and does not leave it; a room really full refuses it in the game. */
+    if (status == 403 && strstr(body, "\"full\""))
+        fprintf(stderr, "Party server: the server counts that room as full: the host's game decides\n");
+    else if (status == 403) {
         /* refused (runtime_party_room.h): this player stays where it was, its own session kept */
         fprintf(stderr, "Party server: the server refused the join: %s\n", body);
         /* the game joins the host's party anyway (it ignores the 403): it leaves again as a kicked player does,
@@ -277,7 +282,6 @@ int runtime_party_server_join(const char *sid) {
         kicked_at_ms = runtime_wait_clock() / 1000000ull;
         if (strstr(body, "\"kicked\"")) return -PARTY_REFUSED_KICKED;
         if (strstr(body, "\"closed\"")) return -PARTY_REFUSED_CLOSED;
-        if (strstr(body, "\"full\"")) return -PARTY_REFUSED_FULL;
     }
     /* The join response carries the session id; read it so guests poll the same id. */
     const char *id = runtime_json_field(body, "sessionId");

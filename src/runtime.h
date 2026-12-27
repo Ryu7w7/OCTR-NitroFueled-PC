@@ -141,6 +141,7 @@ int runtime_level_loading(void); /* 1 while a level loads (runtime_load_guard.c)
 void runtime_presence_tick(void);                /* the game's thread, every frame: Discord presence facts (runtime_presence.c) */
 int runtime_online_mode_private_cup_race(void); /* a race of a private room's CUP is loading or running */
 void runtime_room_mode_hosting(void);
+void runtime_room_mode_shown(int mode);         /* the private room's selector opens on this mode */
 void runtime_room_mode_takeover(void);
 void runtime_room_mode_joined(const char *session_id);
 void runtime_room_mode_left(void);
@@ -279,6 +280,10 @@ int runtime_floor_items_start(unsigned char *image, size_t size); /* runtime_flo
 void runtime_floor_items_tick(void);                             /* the game's thread, every frame */
 void runtime_elimination_tick(void);                             /* the game's thread, every frame */
 int runtime_own_songs_start(unsigned char *image, size_t size);  /* runtime_own_songs.c (the classic music where there is none) */
+int runtime_grid_limit_start(unsigned char *image, size_t size); /* runtime_grid_limit.c (private rooms: a start that waits for ever) */
+int runtime_grid_count_start(size_t size);                       /* runtime_grid_count.c ("Waiting for players... 4/8"), after runtime_replay_start */
+void runtime_grid_count(const unsigned char *states, int host, int here);
+void runtime_grid_limit_tick(void);                              /* the game's thread, every frame */
 void runtime_own_songs_mix(char *settings, const char *track);   /* the mix of a song that a Crossworld race asks for */
 int runtime_crossworld_start(unsigned char *image, size_t size); /* runtime_crossworld.c (private rooms' CROSSWORLD mode) */
 void runtime_crossworld_mode_set(int enabled);

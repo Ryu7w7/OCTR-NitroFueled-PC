@@ -19,6 +19,7 @@ static char g_reply[2048];
 static char g_online_name[24] = "HostA";
 static char g_promote_request[512];
 static int g_kicks, g_hold_get;
+static int g_status = 200;
 
 void runtime_friends_notice(int kind, const char *name) { (void)kind; (void)name; }
 void runtime_public_itemless_kicked(void) { ++g_kicks; }
@@ -42,7 +43,7 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
         __atomic_store_n(&g_hold_get,2,__ATOMIC_RELEASE);
         while (__atomic_load_n(&g_hold_get,__ATOMIC_ACQUIRE)==2) usleep(1000);
     }
-    return 200;
+    return g_status;
 }
 int runtime_public_found_room(void) { return g_found_room; }
 void runtime_public_itemless_abort_queue(void) { ++g_queue_aborts; }
@@ -83,6 +84,23 @@ static void deliver(const char *body) {
     poll_next=UINT64_MAX;
     pthread_mutex_unlock(&lock);
     runtime_party_server_tick();
+}
+
+/* The server counts players no longer there: "full" is not a refusal, the room is followed all the same; kicked and closed are */
+static void test_full_is_followed(void) {
+    reset();
+    g_status = 403;
+    strcpy(g_reply, "{\"error\":\"full\"}");
+    assert(runtime_party_server_join("cusa13795-session-Other") >= 0);
+    assert(!strcmp(session_id, "cusa13795-session-Other"));
+    strcpy(g_reply, "{\"error\":\"closed\"}");
+    assert(runtime_party_server_join("cusa13795-session-Third") == -PARTY_REFUSED_CLOSED);
+    strcpy(g_reply, "{\"error\":\"kicked\"}");
+    assert(runtime_party_server_join("cusa13795-session-Third") == -PARTY_REFUSED_KICKED);
+    assert(!strcmp(session_id, "cusa13795-session-Other"));
+    g_status = 200;
+    kicked_at_ms = 0;
+    puts("PASS a room the server counts as full is followed");
 }
 
 static void test_guest_to_ranked(void) {
@@ -217,6 +235,7 @@ int main(void) {
     runtime_party_server_matchmaking_leave(1);
     assert(!matchmaking_mode && !g_requests && !strcmp(session_id, "cusa13795-session-hosta"));
 
+    test_full_is_followed();
     test_guest_to_ranked();
 #ifdef _WIN32
     assert(!_putenv_s("BB_PARTY_SERVER", ""));
