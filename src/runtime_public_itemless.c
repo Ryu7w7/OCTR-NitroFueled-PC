@@ -6613,7 +6613,28 @@ static int ranked_pause_quit(void *self) {
     }
     return 0;
 }
+/* A screen element whose lists (+0x48 the elements in it, +0xe8 and +0xf8 its scripts) do not point into the game's memory:
+ * its own was freed or written over. The game follows them for every event (0x24e510, 0x24de10) and stopped there: 23
+ * reports in December, some as the first kart crosses the line. That element gets no event; the others go on. */
+static int placeable_broken(const void *self) {
+    static const unsigned short LISTS[] = {0x48, 0xe8, 0xf8};
+    static unsigned told;
+    for (unsigned i = 0; self && i < sizeof LISTS / sizeof *LISTS; ++i) {
+        uint64_t list;
+        memcpy(&list, (const char *)self + LISTS[i], sizeof list);
+        if (!list || (list >= 0x10000 && list < UINT64_C(0xfc00000000) && !(list & 7))) continue;
+        if (!(list & 7) && runtime_memory_is_mapped((uintptr_t)list, 0x28)) continue;   /* the port's own: outside the game's memory */
+        if (told < 20) {
+            ++told;
+            printf("Screen element: %p has a broken list at +0x%x (0x%" PRIx64 "): it gets no event\n", self, LISTS[i], list);
+            fflush(stdout);
+        }
+        return 1;
+    }
+    return 0;
+}
 static void ABI placeable_event(void *self, void *event) {
+    if (placeable_broken(self)) return;
     if (ranked_pause_quit(self)) {
         const char *type = event ? meta_name(event) : NULL;
         if (type && (!strcmp(type, "igGuiEventFocusInputPressed") ||
