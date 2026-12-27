@@ -268,7 +268,7 @@ def graphics_overlay(game, out, env, folder, operations):
     import graphics_tab
     relevant = {(op['archive'].casefold(), op['asset'].casefold()): op for op in operations
                 if op['kind'] == 'archive_asset' and
-                op['asset'].casefold() in (set(graphics_tab.CHANGES) | set(graphics_tab.OPTIONAL))}
+                op['asset'].casefold() in (set(graphics_tab.CHANGES) | set(graphics_tab.OPTIONAL) | set(graphics_tab.ARCADE))}
     if not relevant:
         return {}
     stamp = {'format': 1, 'generated': sha(Path(source)),

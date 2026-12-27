@@ -1044,7 +1044,7 @@ def rebuild(blob):
     # N.SANE MODE (index 3, private rooms only: src/runtime_nsane.c), ELIMINATION (index 4, private rooms only:
     # src/runtime_elimination.c), CROSSWORLD (index 5, private rooms only: src/runtime_crossworld.c); BATTLE keeps index 2.
     # In the game's language (scripts/octr_texts.py); the runtime knows them in both.
-    set_options(g, 0x1880, 0x18a8, tuple(map(tr, ('NORMAL', 'ITEMLESS', 'BATTLE', 'N.SANE MODE', 'ELIMINATION', 'CROSSWORLD'))))
+    set_options(g, 0x1880, 0x18a8, tuple(map(tr, ('NORMAL', 'ITEMLESS', 'BATTLE', 'N.SANE MODE', 'ELIMINATION', 'WARPED'))))
     return g.build()
 
 

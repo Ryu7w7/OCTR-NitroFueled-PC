@@ -49,7 +49,7 @@ static pthread_mutex_t publish_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned publish_generation;
 static int publish_running, publish_speed; /* the room mode: 0 normal, 1 speed (Itemless), 2 nsane, 3 elimination, 4 crossworld */
 static const char *const MODES[] = {"normal", "speed", "nsane", "elimination", "crossworld"};
-static const char *const MODE_NAMES[] = {"NORMAL", "ITEMLESS", "N.SANE", "ELIMINATION", "CROSSWORLD"};
+static const char *const MODE_NAMES[] = {"NORMAL", "ITEMLESS", "N.SANE", "ELIMINATION", "WARPED"};
 #define MODE_COUNT ((int)(sizeof MODES / sizeof *MODES))
 #define CROSSWORLD 4
 #define DECK_SIZE 72                 /* the order of a Crossworld race's tracks, a letter each (runtime_crossworld.c) */

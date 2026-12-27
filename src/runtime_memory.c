@@ -39,7 +39,7 @@ uint64_t runtime_crossworld_memory(int tracks) {
 }
 uint64_t runtime_memory_extra(void) {
     const char *env = getenv("BB_MEMORY_EXTRA_MB");
-    if (!env || !*env) return RUNTIME_MEMORY_LEVEL_EXTRA + RUNTIME_MEMORY_CROSSWORLD + RUNTIME_MEMORY_TRACKS;
+    if (!env || !*env) return RUNTIME_MEMORY_LEVEL_EXTRA + RUNTIME_MEMORY_CROSSWORLD + RUNTIME_MEMORY_TRACKS + RUNTIME_MEMORY_TEXTS;
     return strtoull(env, NULL, 10) ? RUNTIME_MEMORY_ALL_EXTRA : 0;   /* the pools' sizes go with these */
 }
 static uint64_t pool_size_bytes(void) {

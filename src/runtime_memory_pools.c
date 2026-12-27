@@ -13,8 +13,9 @@
  *
  * "String" holds the texts of everything loaded (names of objects, files, models), each once: 25000 KiB. The seven tracks
  * of a Crossworld race fill most of it, and some texts stay after each race: the sixth or seventh race in a row stopped
- * with "OOM [1]{3,String}" (2026-12-26). It is larger here; the block has room for it. BB_TEXT_POOL_MB: another size
- * (tests), 0 keeps the console's.
+ * with "OOM [1]{3,String}" (2026-12-26). It is larger here: 128 MiB, which the block has room for, and
+ * with the tracks' memory 128 more, which the block grows by (under 1 MiB stays after each race: more than 200 of them).
+ * BB_TEXT_POOL_MB: another size (tests), 0 keeps the console's.
  * USA and EU 1.21: 0xa952c0 and 0xad3de0 are the same, the block's function is 0x10 lower in EU.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
@@ -97,7 +98,7 @@ static void jump(unsigned char *at, const void *target) {
 static void larger_texts(unsigned char *image, size_t size) {
     static const unsigned char code[] = {0xb9,0x00,0xa0,0x86,0x01,0x49,0x8d,0x76,0x28,0xba,0x03,0x00,0x00,0x00};
     const char *asked = getenv("BB_TEXT_POOL_MB");
-    const uint32_t here = asked && *asked ? (uint32_t)strtoul(asked, NULL, 10) & 1023 : TEXT_POOL_HERE, bytes = here << 20;
+    const uint32_t here = asked && *asked ? (uint32_t)strtoul(asked, NULL, 10) & 1023 : TEXT_POOL_HERE + (uint32_t)(RUNTIME_MEMORY_TEXTS >> 20), bytes = here << 20;
     if (here <= 24) return;
     unsigned char *found = NULL;
     for (size_t at = 0x1b00000; at + sizeof code <= size && at < 0x1d00000; ++at)
@@ -143,7 +144,7 @@ void runtime_memory_pools_start(unsigned char *image, size_t size, int pro) {
 #endif
     if (!stub || !writable(image + OPEN_POOL, sizeof prologue) || !writable(image + LEVEL_SIZE, 15)) return;
     all_pools = extra >= RUNTIME_MEMORY_ALL_EXTRA && !RUNTIME_MEMORY_TRACKS;
-    level_extra = all_pools ? MIB(1536) - LEVEL_POOL : extra - RUNTIME_MEMORY_CROSSWORLD;
+    level_extra = all_pools ? MIB(1536) - LEVEL_POOL : extra - RUNTIME_MEMORY_CROSSWORLD - RUNTIME_MEMORY_TEXTS;
     /* push rbp; mov rbp,rsp; mov rcx,[rdi+0x30] are copied; mov rax,[rip+d] becomes mov rax,imm64; mov rax,[rax] */
     int32_t data;
     memcpy(&data, image + LEVEL_SIZE + 11, sizeof data);

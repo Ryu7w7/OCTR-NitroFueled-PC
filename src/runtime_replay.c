@@ -864,6 +864,7 @@ size_t runtime_replay_live_pack(uint32_t race_id, uint32_t from, uint32_t to, ui
 int ABI runtime_replay_item_gate(void);
 int ABI runtime_replay_item_used(void *controller) {
     if (runtime_elimination_blocks_item(controller)) return 0;   /* elimination mode: the player out */
+    if (runtime_crossworld_blocks_item(controller)) return 0;    /* by a portal */
     if (!runtime_replay_item_gate()) return 0;
     if (!rr.recording || !controller) return 1;
     const int stored = handle_object(&AT(controller, 0x30, void *)) != 0;

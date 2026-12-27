@@ -2392,7 +2392,7 @@ static int next_spawned(int from, void **component_out) {
     void *gens = table ? RR_AT(table, 0x28, void *) : 0;
     void **entities = table ? RR_AT(table, 0x20, void **) : 0;
     uint16_t *generation = gens ? RR_AT(gens, 0x20, uint16_t *) : 0;
-    for (int i = from; entities && generation && spawned && i < rr_count(gens) && i < 4096; i++) {
+    for (int i = from; entities && generation && spawned && i < rr_count(gens) && i < 0x8000; i++) {
         void *list = (generation[i] & 0x8000) && entities[i] ? RR_AT(entities[i], 0x18, void *) : 0;
         for (int k = 0; k < rr_count(list); k++) {
             void *component = rr_item(list, k);

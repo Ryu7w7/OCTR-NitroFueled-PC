@@ -468,7 +468,7 @@ void runtime_online_mode_adopt(int mode) {
     runtime_elimination_mode_set(mode == 3);
     runtime_crossworld_mode_set(mode == 4);
     printf("Native Online mode: %s (the host's private room)\n",
-           mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : mode == 3 ? "ELIMINATION" : mode == 4 ? "CROSSWORLD" : "NORMAL");
+           mode == 1 ? "ITEMLESS" : mode == 2 ? "N.SANE" : mode == 3 ? "ELIMINATION" : mode == 4 ? "WARPED" : "NORMAL");
 }
 
 void runtime_online_mode_private_keep(int mode) {
@@ -616,6 +616,8 @@ static int ABI kart_damage(unsigned char *component, unsigned kind, void **sourc
     if (private_single_race_active &&
         friendly_race_entities(pointer_at(component, 0x18), source ? handle_object(source) : NULL))
         return 1; /* Native damage-rejected result, before any hit side effects. */
+    /* Only what crushes (a train on the other side of the portal, which nobody could see): items hit there as anywhere */
+    if (component && (kind == 8 || kind == 9) && runtime_crossworld_sheltered(pointer_at(component, 0x18))) return 1;
     return original_kart_damage(component, kind, source, flags);
 }
 
@@ -1147,7 +1149,7 @@ static void ABI load_private_map(const char *map, int reason) {
     if (private_single_race_active)
         printf("Native private race: loading %s mode=%s teams=%d\n", map,
                runtime_speed_race_active() ? "ITEMLESS" : runtime_nsane_race_active() ? "N.SANE" :
-               runtime_elimination_mode_enabled() ? "ELIMINATION" : runtime_crossworld_mode_enabled() ? "CROSSWORLD" : "NORMAL",
+               runtime_elimination_mode_enabled() ? "ELIMINATION" : runtime_crossworld_mode_enabled() ? "WARPED" : "NORMAL",
                race_settings && *race_settings ? *(int *)(*race_settings + 0x28) : 1);
     const int incomplete_cup_return = private_cup_race_active && !cup_final_results_ready &&
         map && !strcasecmp(map, "octane/octane_onlinelobby/octane_onlinelobby");
@@ -5790,7 +5792,7 @@ int runtime_online_mode_choice(char *icon, size_t icon_size, char *title, size_t
     const uint64_t at = __atomic_load_n(&mode_select_updated_ms, __ATOMIC_RELAXED);
     if (!mode_select_active || !at || monotonic_ms() - at > 300 || runtime_ranked_selected()) return 0;
     static const char *const icons[] = {"normal", "itemless", "battle", "nsane", "elimination", "crossworld"};
-    static const char *const names[] = {"NORMAL", "ITEMLESS", "BATTLE", "N.SANE MODE", "ELIMINATION", "CROSSWORLD"};
+    static const char *const names[] = {"NORMAL", "ITEMLESS", "BATTLE", "N.SANE MODE", "ELIMINATION", "WARPED"};
     static const char *const texts[] = {
         "Classic race with items: the first to cross the finish line wins.", "No items: pure driving and boosts.",
         "Battle arenas: knock out your rivals with items.", "Two items at once: chaos from start to finish.",
@@ -6111,7 +6113,7 @@ static void refresh_lobby_card(unsigned char *owner) {
     /* Show the chosen/adopted mode even before another player sends game traffic. */
     snprintf(mode, sizeof mode, "%s RACE - %s", cup_mode ? "CUP" : "SINGLE",
              runtime_speed_mode_enabled() ? "ITEMLESS" : runtime_nsane_mode_enabled() ? "N.SANE MODE" :
-             runtime_elimination_mode_enabled() ? "ELIMINATION" : runtime_crossworld_mode_enabled() ? "CROSSWORLD" : "NORMAL");
+             runtime_elimination_mode_enabled() ? "ELIMINATION" : runtime_crossworld_mode_enabled() ? "WARPED" : "NORMAL");
     update_card(owner, name, mode, preview, 0);
 }
 
@@ -6627,7 +6629,7 @@ static void ABI select_mode(void *sender, int index) {
     runtime_elimination_mode_set(elimination);
     runtime_crossworld_mode_set(crossworld);
     printf("Native Online mode: %s (%s)\n", index == 1 ? "ITEMLESS" : index == 2 ? "BATTLE" :
-           index == 3 ? "N.SANE" : index == 4 ? "ELIMINATION" : index == 5 ? "CROSSWORLD" : "NORMAL", private ? "private" : "public");
+           index == 3 ? "N.SANE" : index == 4 ? "ELIMINATION" : index == 5 ? "WARPED" : "NORMAL", private ? "private" : "public");
     original_choice(sender, index == 2 ? 1 : 0);
 }
 

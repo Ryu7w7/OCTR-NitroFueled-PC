@@ -25,6 +25,10 @@ void runtime_report(void);
 void runtime_set_report_hook(void (*hook)(void));
 void runtime_lzma_patch(unsigned char *image, size_t size);
 void runtime_lzma_report(void);
+/* The archives (host paths) of a Warped race in the order the game loads them, decoded ahead of it by the processor's
+ * other threads; and which one it is loading now (past the last: over). */
+void runtime_lzma_ahead(const char *const *paths, int files);
+void runtime_lzma_ahead_at(int file);
 void runtime_finalize(void *dso);
 uintptr_t runtime_mutex_resolve(const char *name);
 void runtime_mutex_report(void);
@@ -286,6 +290,8 @@ void runtime_crossworld_draw(char *deck, size_t size);           /* the host: th
 int runtime_crossworld_deck_set(const char *deck);               /* everybody: the host's; 0: not one of this version's */
 const char *runtime_crossworld_race_trouble(const char *map);    /* why this PC cannot load that race (a text), 0 it can */
 void runtime_crossworld_map_loading(int private_race);
+int runtime_crossworld_blocks_item(void *controller);           /* 0xf0b070 (runtime_replay.c): 1 = refuse, a TNT or potion by a portal */
+int runtime_crossworld_sheltered(void *kart);                    /* it goes through a portal now or has just done: nothing crushes it */
 int runtime_crossworld_starting(void);                           /* the karts have just been let go, on the grid */
 void runtime_crossworld_tick(void);                              /* the game's thread, every frame */
 void runtime_crossworld_sound(float *stereo, unsigned frames);   /* adds the portal's sound (the sound's thread) */
@@ -314,6 +320,7 @@ void runtime_time_digits_start(unsigned char *image, size_t size);   /* race tim
 #define RUNTIME_MEMORY_ALL_EXTRA (UINT64_C(2048) << 20)
 #define RUNTIME_MEMORY_CROSSWORLD runtime_crossworld_memory(0)      /* the ways to the line of each track (5 lanes, 8 stretches: 5^8) */
 #define RUNTIME_MEMORY_TRACKS runtime_crossworld_memory(1)          /* and the tracks themselves */
+#define RUNTIME_MEMORY_TEXTS (RUNTIME_MEMORY_TRACKS ? UINT64_C(128) << 20 : 0)      /* more room for the texts that stay after each race */
 uint64_t runtime_crossworld_memory(int tracks);
 #ifdef _WIN32
 int runtime_memory_commit_fault(uintptr_t address, int write);      /* runtime_memory.c: memory committed as it is used */
