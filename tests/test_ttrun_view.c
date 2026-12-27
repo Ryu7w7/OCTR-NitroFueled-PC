@@ -5,7 +5,7 @@
 #include "../src/runtime_ttrun.c"
 #include <assert.h>
 
-static char folder[700];
+static char folder[600];
 static int asked, downloaded, plays, replaying, can_start = 1, answer = 200;
 int runtime_replay_playing(void) { return replaying; }
 static unsigned long long with_run = 77;

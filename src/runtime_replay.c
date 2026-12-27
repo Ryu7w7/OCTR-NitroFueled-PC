@@ -669,8 +669,9 @@ static void save(void) {
             if (f && fread(&h, 1, sizeof h, f) == sizeof h && !memcmp(h.magic, RR_MAGIC, 8)) {
                 h.level[sizeof h.level - 1] = 0;
                 rr_level_now(h.level);
+                h.player[sizeof h.player - 1] = 0;
                 const float t = trial_time(&h);
-                if (t > 0.0f && t <= best && !strcmp(h.level, rr.header.level)) best = 0.0f;
+                if (t > 0.0f && t <= best && !strcmp(h.level, rr.header.level) && !runtime_ttrun_is_others(e->d_name, h.player, rr.header.player)) best = 0.0f;
             }
             if (f) fclose(f);
         }
@@ -754,6 +755,29 @@ const char *rr_current_level(void) {
 int runtime_quick_restart(int running);         /* Tacho: runtime_quick_restart.c */
 static int restarted;
 
+/* A finished Time Trial is saved at once, on a thread of its own: with the results on screen the player may well close
+ * the game, and the run of the record they have just set went with it. Its frames do not change any more (rr.done). */
+static struct { pthread_t thread; int running, saved; } trial;
+
+static void *save_trial(void *unused) {
+    (void)unused;
+    save();
+    return NULL;
+}
+
+static void trial_done(void) {
+    if (rr.header.mode != 2 || restarted || rr.header.frames <= 60 || rr.header.go_time < 0.0f || trial.running || trial.saved) return;
+    trial.running = !pthread_create(&trial.thread, NULL, save_trial, NULL);
+}
+
+/* The recording ends or another begins: 1 when it is already saved. */
+static int trial_saved(void) {
+    if (trial.running) pthread_join(trial.thread, NULL), trial.saved = 1;
+    const int saved = trial.saved;
+    trial.running = trial.saved = 0;
+    return saved;
+}
+
 void ABI runtime_replay_level_end(void) {
     blower_end(); bg=(struct BoostGate){0};
     runtime_replay_play_level_end();
@@ -767,7 +791,7 @@ void ABI runtime_replay_level_end(void) {
     pthread_mutex_unlock(&live.lock);
     const int dropped = restarted;              /* a Time Trial given up with the restart button: no recording of it */
     restarted = 0;
-    if (dropped || rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
+    if (trial_saved() || dropped || rr.header.frames <= 60 || rr.header.go_time < 0.0f) return;
     item_watch_end(&rr.watch, &rr.header);
     save();
 }
@@ -826,7 +850,8 @@ void ABI runtime_replay_race_frame(void *race) {
     memset(rr.pulse_bits, 0, sizeof rr.pulse_bits);
     rr.header.duration = rr.time;
     item_watch_tick(&rr.watch, &rr.header);
-    if (!rr.end_at && racers && finished == racers) rr.end_at = rr.time + 3.0f;
+    /* (a Time Trial is one player's run: the ghosts still on their way do not keep it open) */
+    if (!rr.end_at && racers && (finished == racers || (rr.header.mode == 2 && local_finished))) rr.end_at = rr.time + 3.0f;
     if (!rr.end_local && local_finished) rr.end_local = rr.time + 60.0f;
     if ((rr.end_at && rr.time >= rr.end_at) || (rr.end_local && rr.time >= rr.end_local)) rr.done = 1;
     pthread_mutex_lock(&live.lock);
@@ -834,6 +859,7 @@ void ABI runtime_replay_race_frame(void *race) {
     live.frames = rr.done ? rr.header.frames : rr.header.frames - 1;
     live.ended = rr.done;
     pthread_mutex_unlock(&live.lock);
+    if (rr.done) trial_done();
 }
 
 /* ---- the live stream (runtime_replay.h) ---- */

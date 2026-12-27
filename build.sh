@@ -173,12 +173,18 @@ if [[ ${1:-} == --test ]]; then
     out/party-server-test
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_room_mode.c -o out/room-mode-test
     out/room-mode-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_grid_limit.c -o out/grid-limit-test
+    out/grid-limit-test
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Isrc tests/test_grid_count.c -o out/grid-count-test
+    out/grid-count-test
     "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_crossworld_draw.c out/bank.o -lm -o out/crossworld-draw-test
     out/crossworld-draw-test > out/crossworld-draw-test.log
     "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_item_watch.c -o out/item-watch-test
     out/item-watch-test
     "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_ttrun_view.c -o out/ttrun-view-test
     rm -rf out/ttrun-view && mkdir out/ttrun-view && out/ttrun-view-test out/ttrun-view
+    "$CC" -std=gnu11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_ttrun_offer.c -o out/ttrun-offer-test
+    rm -rf out/ttrun-offer && mkdir out/ttrun-offer && out/ttrun-offer-test out/ttrun-offer
     "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -pthread -Isrc tests/test_chat.c -o out/chat-test
     out/chat-test
     "$CC" -std=c11 -D_GNU_SOURCE -O2 -g -Wall -Wextra -Werror -Isrc tests/test_room_player_points.c -o out/room-player-points-test

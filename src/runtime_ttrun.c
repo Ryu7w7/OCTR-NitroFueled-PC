@@ -2,16 +2,17 @@
  * board's top places (its tt_runs.go), and the Leaderboards screen can watch one or keep it to race against
  * (the second part of this file).
  *
- * A Time Trial personal best is saved as a replay (runtime_replay.c, K<number>.crr). The server is asked first
- * whether it wants a run of that time (GET /ryunet/ttrun?name=&time=&want=1: the player has a record with that
- * time in a board's top places), and only then gets the file (POST, signed): a run that does not place costs
- * no upload. The record reaches the server when the race ends and the run is saved when the level ends, so a
- * run it does not want yet is asked about again a few times.
+ * A Time Trial personal best is saved as a replay as soon as it is finished (runtime_replay.c, K<number>.crr).
+ * The server is asked first whether it wants a run of that time (GET /ryunet/ttrun?name=&time=&want=1: the
+ * player has a record with that time and its run is not there), and only then gets the file (POST, signed): a
+ * run that is no record costs no upload. The record goes to the server on its own when the race ends, so a run
+ * it does not know the record of yet is asked about again a few times.
  *
- * The records set before: a minute after the game starts (online is up by then), the fastest finished Time
- * Trial of each track in RaceReplay goes the same way. Each file is asked about once: RaceReplay/ttrun-sent.txt
- * lists those the server took or did not want (a record only gets faster, so a run it did not want never
- * becomes a record of its own); one asked while the server could not be reached is asked again next time. */
+ * The records set before: a minute after the game starts (online is up by then), the player's fastest finished
+ * Time Trial of each track in RaceReplay goes the same way. RaceReplay/ttrun-offered.txt says which not to ask about
+ * again: those the server has, those slower than them, and those it knows no record of (a record only gets faster, so
+ * such a run never becomes one). When the server could not be reached, or keeps the first places' runs only (as every
+ * one did up to v0.9.12, whose list was ttrun-sent.txt), the rest waits for the next start. */
 #include "runtime_replay.h"
 #include "runtime_replay_internal.h"
 #include "runtime_replay_list.h"
@@ -34,9 +35,13 @@
 #endif
 
 #define WANT_TRIES 6
+#ifndef WANT_WAIT_S
 #define WANT_WAIT_S 10
+#define BACKFILL_WAIT_S 60
+#endif
 #define RUN_MAX (4u << 20)
 #define BACKFILL_MAX 64
+#define BACKFILL_ROUNDS 3
 
 static void sleep_s(int s) {
 #ifdef _WIN32
@@ -67,19 +72,28 @@ static char *read_file(const char *path, size_t *size) {
     return data;
 }
 
-/* The server's answer for one run: 200 kept, 409 not wanted (now), 0 not reached, else another status. */
+/* The server's answer for one run: 200 kept, 409 no record with that time (yet), HAVE_IT, FIRST_PLACES (only those
+ * are kept, and this is not one), 0 not reached, else another status. */
+enum { HAVE_IT = 1, FIRST_PLACES };
+static int why_not(int status, const char *reply) {
+    if (status != 409 || !reply) return status;
+    return !strncmp(reply, "have it", 7) ? HAVE_IT : strstr(reply, "top places") ? FIRST_PLACES : 409;
+}
+
 static int offer(const char *me, const char *path, float seconds) {
     char target[128];
     snprintf(target, sizeof target, "/ryunet/ttrun?name=%s&time=%.4f&want=1", me, seconds);
     char *reply = NULL;
     size_t size = 0;
     int status = runtime_ryunet_transfer("GET", target, NULL, 0, &reply, &size, 64);
+    status = why_not(status, reply);
     free(reply);
     if (status != 200) return status;
     char *data = read_file(path, &size);
     if (!data) return -1;
     snprintf(target, sizeof target, "/ryunet/ttrun?name=%s", me);
     status = runtime_ryunet_transfer("POST", target, data, size, &reply, &size, 256);
+    status = why_not(status, reply);
     free(reply);
     free(data);
     return status;
@@ -102,7 +116,7 @@ static void *saved_thread(void *arg) {
         if (tries) sleep_s(WANT_WAIT_S);
         const int status = offer(me, s->path, s->seconds);
         if (status == 200) printf("Time Trial run: kept by the server for the leaderboard (%.3f s)\n", s->seconds);
-        if (status != 409 && status != 0) break;
+        if (status != 409 && status != FIRST_PLACES && status != 0) break;     /* (its record may still be on its way) */
     }
     fflush(stdout);
     free(s);
@@ -124,40 +138,56 @@ void runtime_ttrun_saved(const char *path) {
     else pthread_detach(thread);
 }
 
-static void *backfill_thread(void *unused) {
-    (void)unused;
-    sleep_s(60);
-    const char *me = my_name();
-    if (!me) return NULL;
-    char dir[700], list[800];
-    rr_race_dir(dir, sizeof dir);
-    snprintf(list, sizeof list, "%s/ttrun-sent.txt", dir);
-    size_t sent_size = 0;
-    char *sent_raw = read_file(list, &sent_size);
-    char *sent = calloc(1, sent_size + 2);
-    if (sent) {
-        sent[0] = '\n';
-        if (sent_raw) memcpy(sent + 1, sent_raw, sent_size);
+/* What was offered before (ttrun-offered.txt): "<file>" for a run the server knows no record of, "@<level>|<seconds>"
+ * for a track whose record's run it has: only a faster one is offered then. */
+struct offered { char path[800], *text; };
+
+static void offered_add(struct offered *o, const char *line) {
+    const size_t n = strlen(o->text), more = strlen(line);
+    char *text = realloc(o->text, n + more + 2);
+    if (text) o->text = text, sprintf(text + n, "%s\n", line);
+    FILE *w = fopen(o->path, "ab");
+    if (w) fprintf(w, "%s\n", line), fclose(w);
+}
+
+static int offered_file(const struct offered *o, const char *file) {
+    char key[80];
+    snprintf(key, sizeof key, "\n%s\n", file);
+    return strstr(o->text, key) != NULL;
+}
+
+/* the time of the run the server has of a level, 0 none */
+static float offered_time(const struct offered *o, const char *level) {
+    char key[80];
+    float best = 0.0f;
+    const int n = snprintf(key, sizeof key, "\n@%s|", level);
+    for (const char *at = o->text; (at = strstr(at, key)); at += n) {
+        const float t = strtof(at + n, NULL);
+        if (t > 0.0f && (best <= 0.0f || t < best)) best = t;
     }
-    free(sent_raw);
-    struct best { char level[64], file[64]; float seconds; } *best = calloc(BACKFILL_MAX, sizeof *best);
-    RrListEntry *entries = calloc(RR_LIST_MAX, sizeof *entries);
+    return best;
+}
+
+struct best { char level[64], file[64]; float seconds; };
+
+/* Of each track, the player's fastest run not offered yet; how many tracks. */
+static int backfill_best(const struct offered *o, const char *me, const char *dir, struct best *best, RrListEntry *entries) {
     int count = 0;
-    const int n = entries && best && sent ? runtime_replay_list(entries, RR_LIST_MAX) : 0;
+    const int n = runtime_replay_list(entries, RR_LIST_MAX);
     for (int i = 0; i < n; i++) {
-        if (entries[i].mode != 2 || runtime_ttrun_is_download(entries[i].file)) continue;
-        char path[800], key[80];
-        snprintf(key, sizeof key, "\n%s\n", entries[i].file);
-        if (strstr(sent, key)) continue;
+        if (entries[i].mode != 2 || runtime_ttrun_is_download(entries[i].file) || offered_file(o, entries[i].file)) continue;
+        char path[800];
         snprintf(path, sizeof path, "%s/%s", dir, entries[i].file);
         struct rr_header h;
         FILE *r = fopen(path, "rb");
         const int ok = r && fread(&h, 1, sizeof h, r) == sizeof h;
         if (r) fclose(r);
         const float seconds = ok ? run_time(&h) : 0.0f;
-        if (seconds <= 0.0f) continue;
+        if (seconds <= 0.0f || runtime_ttrun_is_others(entries[i].file, h.player, me)) continue;
         h.level[sizeof h.level - 1] = 0;
         rr_level_now(h.level);
+        const float there = offered_time(o, h.level);
+        if (there > 0.0f && seconds >= there - 0.0001f) continue;
         int j = 0;
         while (j < count && strcmp(best[j].level, h.level)) j++;
         if (j == count) {
@@ -170,24 +200,49 @@ static void *backfill_thread(void *unused) {
         snprintf(best[j].file, sizeof best[j].file, "%s", entries[i].file);
         best[j].seconds = seconds;
     }
-    int kept = 0;
-    for (int j = 0; j < count; j++) {
-        char path[800];
-        snprintf(path, sizeof path, "%s/%s", dir, best[j].file);
-        const int status = offer(me, path, best[j].seconds);
-        if (status != 200 && status != 409) break;   /* not reached, or a server without this: next time */
-        kept += status == 200;
-        FILE *w = fopen(list, "ab");
-        if (w) {
-            fprintf(w, "%s\n", best[j].file);
-            fclose(w);
-        }
+    return count;
+}
+
+static void *backfill_thread(void *unused) {
+    (void)unused;
+    sleep_s(BACKFILL_WAIT_S);
+    const char *me = my_name();
+    if (!me) return NULL;
+    char dir[700];
+    struct offered o;
+    rr_race_dir(dir, sizeof dir);
+    snprintf(o.path, sizeof o.path, "%s/ttrun-offered.txt", dir);
+    size_t before_size = 0;
+    char *before = read_file(o.path, &before_size);
+    o.text = calloc(1, before_size + 2);
+    struct best *best = calloc(BACKFILL_MAX, sizeof *best);
+    RrListEntry *entries = calloc(RR_LIST_MAX, sizeof *entries);
+    int offered = 0, kept = 0, on = o.text && best && entries;
+    if (o.text) {
+        o.text[0] = '\n';
+        if (before) memcpy(o.text + 1, before, before_size);
     }
-    if (count) printf("Time Trial runs: %d of this PC's best runs offered, %d kept for the leaderboards\n", count, kept);
+    free(before);
+    /* (more than once: the fastest here may be no record, done offline, and the record's run be the next one) */
+    for (int round = 0; on && round < BACKFILL_ROUNDS; round++) {
+        const int count = backfill_best(&o, me, dir, best, entries);
+        for (int j = 0; on && j < count; j++) {
+            char path[800], line[96];
+            snprintf(path, sizeof path, "%s/%s", dir, best[j].file);
+            const int status = offer(me, path, best[j].seconds);
+            on = status == 200 || status == 409 || status == HAVE_IT;       /* else not reached, or without room for everybody's: next time */
+            if (!on) break;
+            offered++, kept += status == 200;
+            snprintf(line, sizeof line, "@%s|%.4f", best[j].level, best[j].seconds);
+            offered_add(&o, status == 409 ? best[j].file : line);
+        }
+        if (!count) break;
+    }
+    if (offered) printf("Time Trial runs: %d of this PC's best runs offered, %d kept for the leaderboards\n", offered, kept);
     fflush(stdout);
     free(entries);
     free(best);
-    free(sent);
+    free(o.text);
     return NULL;
 }
 
@@ -211,6 +266,13 @@ void runtime_ttrun_backfill(void) {
 
 /* A run downloaded from the leaderboards: somebody else's, so never this player's best nor offered as theirs. */
 int runtime_ttrun_is_download(const char *file) { return file && !strncmp(file, "T_", 2); }
+
+/* Somebody else's run: downloaded, or imported (I_..., runtime_replay_import) with another player's name in it. One of
+ * those faster than the player's own best must not pass for it. */
+int runtime_ttrun_is_others(const char *file, const char *player, const char *me) {
+    if (runtime_ttrun_is_download(file)) return 1;
+    return file && !strncmp(file, "I_", 2) && (!player || !me || strncasecmp(player, me, sizeof ((struct rr_header *)0)->player - 1));
+}
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 

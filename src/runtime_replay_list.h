@@ -75,6 +75,8 @@ void runtime_ttrun_saved(const char *path);
 void runtime_ttrun_backfill(void);
 /* The Leaderboards screen: watching a record's run and keeping it as the ghost of its track. */
 int runtime_ttrun_is_download(const char *file);
+/* 1 for that, or for an imported run (I_...) of another player than me; player: the name in the file's header */
+int runtime_ttrun_is_others(const char *file, const char *player, const char *me);
 void runtime_ttrun_focus(unsigned long long pid, const char *name, float seconds);
 int runtime_ttrun_watch(void);
 int runtime_ttrun_keep(void);
