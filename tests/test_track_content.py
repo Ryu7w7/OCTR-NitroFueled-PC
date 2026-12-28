@@ -171,6 +171,49 @@ class MirrorTests(unittest.TestCase):
                 tc.sync(settings, out, log=lambda s: None)
             self.assertEqual(sorted(p.name for p in (out / 'tracks').iterdir()), ['by_hand', 'neo_bowser_city'])
 
+    def test_a_retired_track_goes_and_does_not_come(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            source, web = self.published(root)
+            manifest = tc.manifest_of(source)
+            manifest['tracks'].append({'id': 'gone', 'version': '1', 'files': [{'path': 'a.pak', 'size': 1, 'sha256': '0' * 64}]})
+            (web / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            settings = Path(root) / 'bbport.ini'
+            settings.write_text(f'content_url={self.serve(web)}\n', encoding='utf-8')
+            out = Path(root) / 'got'
+            for name in ('gone', 'gone_by_hand'):
+                (out / 'tracks' / name).mkdir(parents=True)
+                (out / 'tracks' / name / 'track.json').write_text('{}', encoding='utf-8')
+            (out / 'tracks' / 'gone' / tc.SYNC_STATE).write_text('{}', encoding='utf-8')
+            with patch.object(tc, 'RETIRED', {'gone', 'gone_by_hand'}):
+                self.assertEqual(tc.sync(settings, out, log=lambda s: None), ['neo_bowser_city'])
+                self.assertEqual(sorted(p.name for p in (out / 'tracks').iterdir()), ['gone_by_hand', 'neo_bowser_city'])
+                self.assertNotIn('gone', [t['id'] for t in tc.verify(settings, out, log=lambda s: None)['tracks']])
+
+    def test_a_track_for_newer_versions(self):
+        """"newer" in the server's list: used by the versions with its leaderboards; not in "tracks", all that older ones read."""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as root:
+            source, web = self.published(root)
+            manifest = tc.manifest_of(source, newer=['neo_bowser_city'])
+            self.assertEqual(manifest['tracks'], [])
+            self.assertEqual(manifest['newer'][0]['zone'], 't929_neo_bowser_city')
+            with self.assertRaises(ValueError):
+                tc.manifest_of(source, newer=['neo_bowser_city', 'not_here'])
+            (web / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+            settings = Path(root) / 'bbport.ini'
+            settings.write_text(f'content_url={self.serve(web)}\n', encoding='utf-8')
+            out, unknown = Path(root) / 'got', Path(root) / 'unknown'
+            self.assertEqual(tc.sync(settings, out, log=lambda s: None), ['neo_bowser_city'])
+            self.assertEqual([m['id'] for _f, m in tc.packages(out)], ['neo_bowser_city'])
+            self.assertEqual(tc.newer_zones(out), ['t929_neo_bowser_city'])
+            self.assertEqual([t['id'] for t in tc.verify(settings, out, log=lambda s: None)['tracks']], ['neo_bowser_city'])
+            with patch.object(tc, 'STATISTICS', {}):    # a version from before the track
+                self.assertEqual(tc.sync(settings, unknown, log=lambda s: None), [])
+                self.assertFalse((unknown / 'tracks').exists())
+                with self.assertRaises(ValueError):
+                    tc.manifest_of(source, newer=['neo_bowser_city'])
+
     def test_a_dead_or_damaged_mirror_falls_back_to_the_server(self):
         with tempfile.TemporaryDirectory() as root:
             _, bad_web = self.published(Path(root) / 'b', damaged=True)

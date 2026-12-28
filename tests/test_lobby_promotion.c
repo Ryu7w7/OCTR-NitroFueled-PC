@@ -1,6 +1,9 @@
 /* Exercise the real callbacks and game-thread poll with synthetic native state.
  * Build like test_handoff_retry.c. No game, network or player files are needed. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_online_mode_private_newer_track(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); exit(1); } } while (0)
 
 static unsigned char guest[0x980], replacement[0x980], transport[0x120];

@@ -1,5 +1,8 @@
 /* Real lobby callbacks, mocked native session and no network. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_online_mode_private_newer_track(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); exit(1); } } while (0)
 
 static unsigned char fixture[0x980], retired[0x980], old[0x120], fresh[0x120];

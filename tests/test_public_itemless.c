@@ -1,6 +1,7 @@
 #define SACREDFIRE_RELEASE "v9.9.9"
 #define runtime_party_server_matchmaking_leave test_matchmaking_leave
 #include "../src/runtime_public_itemless.c"
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 static int rejoin_player_calls;
 static void ABI rejoin_players_mock(void *manager) {
     ++rejoin_player_calls;

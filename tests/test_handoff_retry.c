@@ -1,6 +1,9 @@
 /* Focused, offline tests. Build with GCC -O2 -fwhole-program so unrelated
  * runtime subsystems need not be linked. No game or network is used. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_online_mode_private_newer_track(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#expr); exit(1); } } while (0)
 
 int runtime_ryunet_request(const char *m, const char *t, char *body, size_t size) {

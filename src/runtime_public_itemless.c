@@ -5427,6 +5427,8 @@ static int early_party_check(const char *feature, int notify) {
         return 1;
     }
     if (status == -1) return -1;
+    /* a server from before these two (400) cannot answer: the race starts as it did then */
+    if (status == 400 && feature && (!strcmp(feature, "warped") || !strcmp(feature, "track"))) return 1;
     if (notify) notice(status == 409 ? body : "Cannot verify party compatibility. Please retry before starting this race.");
     return 0;
 unavailable:
@@ -5455,7 +5457,11 @@ static const char *private_feature(void) {
     const int difficulty = runtime_private_difficulty_modified();
     if (runtime_online_mode_private_cup()) return difficulty ? "cup,difficulty" : "cup";
     if (runtime_online_mode_private_teams()) return difficulty ? "teams,difficulty" : "teams";
-    return difficulty ? "difficulty" : runtime_speed_mode_enabled() ? "itemless" : NULL;
+    if (difficulty) return "difficulty";
+    if (runtime_speed_mode_enabled()) return "itemless";
+    /* the host's: a guest's own look at it says nothing about the room */
+    if (runtime_room_mode_following()) return NULL;
+    return runtime_crossworld_mode_enabled() ? "warped" : runtime_online_mode_private_newer_track() ? "track" : NULL;
 }
 
 /* Recheck at native Start as well: the roster can change in team selection. */

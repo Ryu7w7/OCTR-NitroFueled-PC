@@ -6206,6 +6206,24 @@ int runtime_online_mode_private_cup(void) {
         (remote_cup_selected >= 0 ? remote_cup_selected : private_cup_selected));
 }
 
+/* The private room's track is one that older versions do not have (BB_NEWER_TRACKS, zones from run.py): their games
+ * could not load it. The track is the private settings' (race manager +0xde8, +0x10), as on the lobby's card. */
+int runtime_online_mode_private_newer_track(void) {
+    const char *list = getenv("BB_NEWER_TRACKS");
+    if (!list || !*list || !race_manager || !*race_manager || battle_selected()) return 0;
+    unsigned char *settings = pointer_at(*race_manager, 0xde8);
+    const char *map = settings ? pointer_at(settings, 0x10) : NULL;
+    const char *zone = map && (uintptr_t)map > 0x10000 ? strrchr(map, '/') : NULL;
+    if (!zone || !zone[1]) return 0;
+    const size_t length = strlen(++zone);
+    for (const char *p = list; *p;) {
+        const size_t n = strcspn(p, ",");
+        if (n == length && !strncasecmp(p, zone, n)) return 1;
+        p += n + (p[n] == ',');
+    }
+    return 0;
+}
+
 int runtime_online_mode_private_teams(void) {
     if (!runtime_online_mode_private_single_options() || !race_settings || !*race_settings) return 0;
     int teams = 1;

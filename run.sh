@@ -208,6 +208,12 @@ try:
 except (OSError, ValueError, KeyError):
     ranked = []
 print("BB_RANKED_ONLY_TRACKS=" + ",".join(ranked))
+try:
+    # those that older versions do not have: a private room with one of them in it does not start them
+    newer = track_content.newer_zones()
+except (OSError, ValueError, KeyError):
+    newer = []
+print("BB_NEWER_TRACKS=" + ",".join(newer))
 ' || true)
 # A private merged view lasts for this launch, including restarts. Cleanup only our own view.
 if [[ $game != "$(realpath "$original_game")" ]]; then

@@ -114,6 +114,7 @@ int runtime_online_mode_itemless_collision(void);
 int runtime_online_mode_private_cup(void);
 int runtime_online_mode_private_single_options(void);
 int runtime_online_mode_private_teams(void);
+int runtime_online_mode_private_newer_track(void);
 int runtime_online_mode_in_private(void);
 int runtime_online_mode_lobby_open(void);        /* an online lobby is on screen */
 void runtime_online_mode_selector_left(void);
@@ -283,8 +284,8 @@ int runtime_own_songs_start(unsigned char *image, size_t size);  /* runtime_own_
 int runtime_grid_limit_start(unsigned char *image, size_t size); /* runtime_grid_limit.c (private rooms: a start that waits for ever) */
 int runtime_grid_count_start(size_t size);                       /* runtime_grid_count.c ("Waiting for players... 4/8"), after runtime_replay_start */
 void runtime_grid_count(const unsigned char *states, int host, int here);
-void runtime_grid_limit_tick(void);                              /* the game's thread, every frame */
 int runtime_grid_late(char *out, size_t size);                  /* who this PC, as host, started the race without: "name,name" */
+void runtime_grid_limit_tick(void);                              /* the game's thread, every frame */
 void runtime_own_songs_mix(char *settings, const char *track);   /* the mix of a song that a Crossworld race asks for */
 int runtime_crossworld_start(unsigned char *image, size_t size); /* runtime_crossworld.c (private rooms' CROSSWORLD mode) */
 void runtime_crossworld_mode_set(int enabled);
@@ -327,9 +328,9 @@ void runtime_time_digits_start(unsigned char *image, size_t size);   /* race tim
 #define RUNTIME_MEMORY_CROSSWORLD runtime_crossworld_memory(0)      /* the ways to the line of each track (5 lanes, 8 stretches: 5^8) */
 #define RUNTIME_MEMORY_TRACKS runtime_crossworld_memory(1)          /* and the tracks themselves */
 #define RUNTIME_MEMORY_TEXTS (RUNTIME_MEMORY_TRACKS ? UINT64_C(128) << 20 : 0)      /* more room for the texts that stay after each race */
+#define RUNTIME_MEMORY_TEMPORARY (UINT64_C(64) << 20)               /* more for what the game holds for a moment (runtime_memory_pools.c) */
 uint64_t runtime_crossworld_memory(int tracks);
 #ifdef _WIN32
-#define RUNTIME_MEMORY_TEMPORARY (UINT64_C(64) << 20)               /* more for what the game holds for a moment (runtime_memory_pools.c) */
 int runtime_memory_commit_fault(uintptr_t address, int write);      /* runtime_memory.c: memory committed as it is used */
 void runtime_memory_lazy_only(uintptr_t address, uint64_t size);
 uint64_t runtime_memory_committed(void);
@@ -455,7 +456,7 @@ void runtime_thread_attach_host(const char *name);
 /* Notify the retained native leaderboard graph after the HOF view is initialized. */
 void runtime_hof_native_ready(void *project);
 void runtime_hof_focus_list(void *placeable);
-#endif
 /* An item drawn online: the odds table and place it was drawn with, to the log (runtime_item_lead.c). */
 void runtime_item_draw_note(void *table, int place, int racers, int local);
 
+#endif

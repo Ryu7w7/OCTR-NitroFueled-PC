@@ -1,6 +1,9 @@
 /* Offline reproduction of pre-GO stalls. Same transport worker as the game.
  * No native game or real network connection is needed. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_online_mode_private_newer_track(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 #include <assert.h>
 static pthread_t game;
 static char target_sent[768];

@@ -1,5 +1,8 @@
 /* Offline native peer/replication fixture. GCC -O2 -fwhole-program -pthread -Isrc. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_online_mode_private_newer_track(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s (n=%d host=%d joining=%d)\n", \
     __LINE__, #x, starters, promoted, joining); exit(1); } } while (0)
 

@@ -810,7 +810,34 @@ static void recovered_screen(void) {
     puts("PASS actual lobby timer, authenticated seats, same track, no Search, five-second resume and gated start");
 }
 
+/* The private room's track against BB_NEWER_TRACKS. */
+static void newer_track(void) {
+    static unsigned char manager[0xe00], settings[0x28];
+    void *slot = manager, **was = race_manager;
+    const char *map = "octane/t905_custom_map/t905_custom_map", *old = "octane/t906_custom_map/t906_custom_map";
+    race_manager = &slot;
+    unsetenv("BB_NEWER_TRACKS");
+    void *data = settings;
+    memcpy(manager + 0xde8, &data, sizeof data);
+    memcpy(settings + 0x10, &map, sizeof map);
+    assert(!runtime_online_mode_private_newer_track());
+    setenv("BB_NEWER_TRACKS", "t904_other,t905_custom_map", 1);
+    assert(runtime_online_mode_private_newer_track());
+    memcpy(settings + 0x10, &old, sizeof old);
+    assert(!runtime_online_mode_private_newer_track());
+    setenv("BB_NEWER_TRACKS", "t905_custom_map2,t905_custom", 1);
+    memcpy(settings + 0x10, &map, sizeof map);
+    assert(!runtime_online_mode_private_newer_track());
+    memset(settings, 0, sizeof settings);
+    assert(!runtime_online_mode_private_newer_track());
+    memset(manager, 0, sizeof manager);
+    assert(!runtime_online_mode_private_newer_track());
+    unsetenv("BB_NEWER_TRACKS");
+    race_manager = was;
+}
+
 int main(void) {
+    newer_track();
     retained_lobby();
     recovered_ballot();
     recovered_countdown();

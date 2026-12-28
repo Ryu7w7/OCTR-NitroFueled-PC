@@ -1,6 +1,9 @@
 /* Public offline fixture. Exercise the actual switch, peer sync and game-thread poll.
  * A tiny movement handler records calls and advances a phase, not a game simulation. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_online_mode_private_newer_track(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); exit(1); } } while (0)
 typedef unsigned char Byte;
 static int offline,private_game;

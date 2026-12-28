@@ -1508,6 +1508,11 @@ def launch(args, restarted=False):
         except (OSError, ValueError, KeyError):
             ranked_only = []
         env['BB_RANKED_ONLY_TRACKS'] = ','.join(ranked_only)
+        # those that older versions do not have: a private room with one of them in it does not start them
+        try:
+            env['BB_NEWER_TRACKS'] = ','.join(track_content.newer_zones())
+        except (OSError, ValueError, KeyError):
+            env['BB_NEWER_TRACKS'] = ''
         run_python('scripts/online_playlist.py', game, '--out', out)
         playlist_patch = out / 'online_playlist.bbpatch'
         base_patches = {}

@@ -1,5 +1,7 @@
 /* Supply the result of a lobby confirmation without a live game or network. */
 #include "../src/runtime_public_itemless.c"
+int runtime_crossworld_mode_enabled(void) { return 0; }
+int runtime_grid_late(char *out,size_t size) { if (size) out[0]=0; return 0; }
 
 void vote_test_waiting(int count) {
     __atomic_store_n(&waiting_for_opponent, count, __ATOMIC_RELEASE);
