@@ -169,7 +169,7 @@ yours is too old. From the game's own menus you can:
 - use the text and voice chat in rooms and races, and send messages to your friends;
 - watch your friends' races live and your own replays, and from the Time Trial leaderboards watch
   any player's replay or race its ghost;
-- race on the new tracks: Baku Christmas, Neo City and Wumpa Ravine;
+- race on the new tracks: Sugar Village, Neo City and Wumpa Ravine;
 - follow the Grand Prix seasons, with their challenges and rewards;
 - buy items in the Pit Stop, with the items bought on the server or with the ones already unlocked
   in your own save (launcher: Online tab).
@@ -447,6 +447,12 @@ Import names from shadPS4's aerolib list.
 
 ## Recent releases
 
+- [v0.9.14](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.14): new track Sugar Village
+  (Tacho), in place of Baku Christmas; the game no longer closes when a race starts after the Local Arcade
+  menu; the item odds of online races are put right while the game is open; a race starts without whoever
+  does not load in 45 seconds, in every room; Warped crosses its portals more smoothly; the replay and
+  ghost buttons are on every place of the leaderboards; textures no longer turn grey or black after a few
+  races with the shadPS4 engine.
 - [v0.9.13](https://github.com/Ryu7w7/OCTR-NitroFueled-PC/releases/tag/v0.9.13): Crossworld is now called
   Warped (beta) and can be played offline, in the Local Arcade, with many fixes and a faster loading; Time
   Trial replays of every player, not only of the first ten; DirectX 11 no longer flickers; in private
