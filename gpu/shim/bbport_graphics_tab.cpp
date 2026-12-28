@@ -1057,7 +1057,10 @@ struct LbRow {
     float seconds;
     char name[40];
 };
-std::vector<LbRow> lb_rows; // the game's interface thread only, as lb_focused
+// A board's list makes all of its rows when it opens, 101 at most, and each is told its record only then. With 64 kept here
+// the first 37 places of a long board had no buttons (2026-12-27).
+constexpr std::size_t LbRowsKept = 512;
+std::vector<LbRow> lb_rows; // the last ones told, in order; the game's interface thread only, as lb_focused
 u64 lb_focused = 0;
 
 bool LbIsA(void* event, u64 meta_global) {
@@ -1139,15 +1142,12 @@ u64 PS4_SYSV_ABI LeaderboardItemHook(void* self, void* event, void* a2, void* a3
     }
     const u64 result = leaderboard_item_original(self, event, a2, a3, a4, a5);
     if (entry) {
-        const auto it = std::find_if(lb_rows.begin(), lb_rows.end(), [row](const LbRow& r) { return r.row == row; });
-        if (it != lb_rows.end()) {
-            *it = shown;
-        } else {
-            if (lb_rows.size() >= 64) {
-                lb_rows.erase(lb_rows.begin());
-            }
-            lb_rows.push_back(shown);
+        // (a new list's rows may be where an old one's were: last again, not in the old place, the next to go)
+        std::erase_if(lb_rows, [row](const LbRow& r) { return r.row == row; });
+        if (lb_rows.size() >= LbRowsKept) {
+            lb_rows.erase(lb_rows.begin());
         }
+        lb_rows.push_back(shown);
         if (row == lb_focused) {
             LbFocus(row, a2); // the focused row shows another record now
         }
