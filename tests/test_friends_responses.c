@@ -6,11 +6,15 @@ static char current_host[24];
 static int frozen_race, left_room, connected_party;
 int runtime_online_party_active(void) { return connected_party; }
 int runtime_party_hosting(void) { return 0; }
+int runtime_party_server_enabled(void) { return 0; }
+int runtime_party_server_admit(const char *sid) { (void)sid; return 0; }
 int runtime_party_server_create(const char *sid) { (void)sid; return 1; }
 int runtime_party_server_join(const char *sid) { (void)sid; return 1; }
+void runtime_friends_notice(int kind, const char *name) { (void)kind; (void)name; }
 void runtime_room_mode_joined(const char *sid) { (void)sid; }
 void runtime_room_mode_hosting(void) {}
 void runtime_public_itemless_guest_left(const char *sid) { (void)sid; }
+void runtime_public_itemless_refused(int refused) { (void)refused; }
 int runtime_room_mode_race_frozen(void) { return frozen_race; }
 void runtime_room_mode_left(void) { ++left_room; }
 void runtime_room_mode_host_name(char out[24]) { snprintf(out, 24, "%s", current_host); }

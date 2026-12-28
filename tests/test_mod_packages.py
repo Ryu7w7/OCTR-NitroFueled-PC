@@ -235,14 +235,16 @@ class PackageTests(unittest.TestCase):
         cache=self.root/'port/mod-state/packages'
         first=self.package();self.enable('sample');self.prepare()
         old,=[p.name for p in cache.iterdir()]
-        first.unlink();newer=self.manifest();newer['version']='1.0.1';self.package(manifest=newer);(cache/'notes').mkdir()
+        # Reuse the original ZIP later. Rebuilding it can change timestamps and the cache key.
+        original=first.rename(self.root/'older.zip')
+        newer=self.manifest();newer['version']='1.0.1';self.package(manifest=newer);(cache/'notes').mkdir()
         self.scan()                                     # the Mods page: a game may be running
         self.assertTrue((cache/old).exists())
         self.prepare()
         kept={p.name for p in cache.iterdir()}
         self.assertEqual((len(kept),old in kept,'notes' in kept),(2,False,True))
         # an older copy that is still in the mods folder is not unpacked again each time; a damaged package stops it
-        self.package(filename='older.zip');self.prepare()
+        original.rename(self.mods/'older.zip');self.prepare()
         self.assertEqual({p.name for p in cache.iterdir()}-kept,{old})
         (self.mods/'older.zip').unlink();(self.mods/'bad.zip').write_bytes(b'not a zip');self.prepare()
         self.assertTrue((cache/old).exists())

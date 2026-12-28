@@ -1,4 +1,3 @@
-import os
 import sys
 import tempfile
 import unittest
@@ -81,9 +80,11 @@ class BuiltinContentTests(unittest.TestCase):
         ensure.assert_not_called()
 
     def test_windows_keeps_it_in_the_port_linux_in_the_data_folder(self):
-        with mock.patch.object(os, 'name', 'nt'):
+        # Keep pathlib on the host platform while exercising both installation layouts.
+        with mock.patch.object(builtin_content, 'os') as platform:
+            platform.name = 'nt'
             self.assertEqual(builtin_content.root('/data'), components.ROOT)
-        with mock.patch.object(os, 'name', 'posix'):
+            platform.name = 'posix'
             self.assertEqual(builtin_content.root('/data'), Path('/data'))
 
     def test_it_never_blocks_an_aspect_ratio(self):
