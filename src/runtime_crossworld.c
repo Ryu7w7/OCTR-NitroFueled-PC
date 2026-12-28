@@ -231,7 +231,8 @@ static const struct { const char *name; int size; } TRACKS[] = {
     {"t242_android_alley", 251}, {"t243_electron_avenue", 213}, {"t255_hyper_spaceway", 415},
     {"t155_sony_stadium", 139}, {"t501_july_world_tour", 864}, {"t502_back_in_time", 846}, {"t503_september_spyro", 744},
     {"t504_october_spooky", 774}, {"t505_nitro_festival", 633}, {"t506_luminous", 735}, {"t507_dry_land", 732},
-    {"t508_toxic", 582}, {"t906_custom_map", 430}, {"t927_bakuxmas", 560}, {"t929_neo_cortex_city", 400},
+    {"t508_toxic", 582}, {"t906_custom_map", 430}, {"t929_neo_cortex_city", 400},
+    {"t905_custom_map", 493},
 };
 #define TRACK_COUNT ((int)(sizeof TRACKS / sizeof *TRACKS))
 
@@ -553,14 +554,16 @@ static int track_number(const char *name) {
     return -1;
 }
 
-/* Tracks made from another one whose map files kept their names (t506_luminous_art.igz and six more are in Baku's package
- * too): the game takes the two for the same file, and one of the tracks had no road nor houses. Never both in a race */
-static const char *const SAME_FILES[][2] = {{"t506_luminous", "t927_bakuxmas"}};
-static int twin_of(int track) {
-    for (size_t i = 0; track >= 0 && i < sizeof SAME_FILES / sizeof *SAME_FILES; i++)
-        for (int k = 0; k < 2; k++)
-            if (!strcmp(TRACKS[track].name, SAME_FILES[i][k])) return track_number(SAME_FILES[i][!k]);
-    return -1;
+/* The tracks made from Crash Cove whose song and noises of the place kept its files' names: with two of them in a race
+ * only one's are heard. Never two in a race either */
+static const char *const SAME_SONG[] = {"t111_crash_cove", "t906_custom_map", "t905_custom_map"};
+static int same_song(int track) {
+    for (size_t i = 0; track >= 0 && i < sizeof SAME_SONG / sizeof *SAME_SONG; i++)
+        if (!strcmp(TRACKS[track].name, SAME_SONG[i])) return 1;
+    return 0;
+}
+static int not_together(int track, int other) {
+    return track >= 0 && other >= 0 && track != other && same_song(track) && same_song(other);
 }
 
 static int level_memory(int of_all);
@@ -599,7 +602,7 @@ static void draw(const char *zone, void *zones, int room) {
     for (int i = 0; i < TRACK_COUNT; i++) {
         char path[200];
         snprintf(path, sizeof path, "octane/%s/%s", TRACKS[i].name, TRACKS[i].name);
-        if (i == own || (own >= 0 && i == twin_of(own)) || !game.zone_by_name(zones, path)) continue;
+        if (i == own || not_together(i, own) || !game.zone_by_name(zones, path)) continue;
         const int at = (int)random_below((unsigned)++some);
         have[some - 1] = have[at], have[at] = i;
     }
@@ -615,7 +618,7 @@ static void draw(const char *zone, void *zones, int room) {
         const int pick = can[random_below((unsigned)(n + 1) / 2)];
         raced[pick] = races, room -= TRACKS[pick].size;
         for (int i = 0; i < some; i++)
-            if (have[i] == pick || have[i] == twin_of(pick)) have[i--] = have[--some];
+            if (have[i] == pick || not_together(have[i], pick)) have[i--] = have[--some];
         snprintf(drawn[drawn_count++], sizeof *drawn, "%s", TRACKS[pick].name);
         printf("Crossworld: drawn: %s (one of %d, %d MiB left)\n", TRACKS[pick].name, n, room);
     }
@@ -666,14 +669,14 @@ int runtime_crossworld_deck_set(const char *deck) {
 
 static int last_raced[TRACK_COUNT], raced_races;
 
-/* The host's: its tracks shuffled, those of the last races at the end. The race's own track is not known yet: of two that
- * cannot be together neither is in, and each can still be the race's own */
+/* The host's: its tracks shuffled, those of the last races at the end. The race's own track is not known yet: from_deck
+ * leaves out what cannot be with it */
 void runtime_crossworld_draw(char *deck, size_t size) {
     int order[TRACK_COUNT], n = 0;
     if (size) deck[0] = 0;
     if (!installed || size < TRACK_COUNT + 2) return;
     for (int i = 0; i < TRACK_COUNT; i++) {
-        if (twin_of(i) >= 0 || !has_track(i)) continue;
+        if (!has_track(i)) continue;
         const int at = (int)random_below((unsigned)++n);
         order[n - 1] = order[at], order[at] = i;
     }
@@ -682,16 +685,6 @@ void runtime_crossworld_draw(char *deck, size_t size) {
         int at = pass;
         for (; at > 0 && old < (last_raced[order[at - 1]] && raced_races - last_raced[order[at - 1]] < 3 ? last_raced[order[at - 1]] : 0); at--) order[at] = order[at - 1];
         order[at] = track;
-    }
-    /* Wumpa Ravine's song has the name of Crash Cove's, the track it was made from: in a race with the two only one is heard.
-     * The later of them goes to the end of the deck, where hardly any race gets */
-    for (int i = 0, seen = 0; i < n; i++) {
-        const char *name = TRACKS[order[i]].name;
-        if ((strcmp(name, "t111_crash_cove") && strcmp(name, "t906_custom_map")) || !seen++) continue;
-        const int track = order[i];
-        memmove(order + i, order + i + 1, (size_t)(n - 1 - i) * sizeof *order);
-        order[n - 1] = track;
-        break;
     }
     deck[0] = table_letter();
     for (int i = 0; i < n; i++) deck[i + 1] = DECK_LETTERS[order[i]];
@@ -708,14 +701,17 @@ static int from_deck(const char *zone, int wanted, int *out, int *took) {
     int have[TRACK_COUNT], some = 0, n = 0, room = ROOM_MEMORY - (own < 0 ? UNKNOWN_TRACK : TRACKS[own].size);
     for (const char *p = deck[0] ? deck + 1 : ""; *p; p++) {
         const int track = (int)(strchr(DECK_LETTERS, *p) - DECK_LETTERS);
-        if (track != own) have[some++] = track;
+        if (track != own && !not_together(track, own)) have[some++] = track;
     }
     for (int more = wanted - 1; more > 0; more--)
         for (int i = 0; i < some; i++) {
             const int track = have[i];
             if (TRACKS[track].size + smallest(have, some, more - 1, track) > room) continue;
             out[n++] = track, room -= TRACKS[track].size;
-            memmove(have + i, have + i + 1, (size_t)(--some - i) * sizeof *have);
+            int left_of = 0;
+            for (int k = 0; k < some; k++)
+                if (have[k] != track && !not_together(have[k], track)) have[left_of++] = have[k];
+            some = left_of;
             break;
         }
     if (took) *took = ROOM_MEMORY - room;
@@ -973,7 +969,8 @@ static const char *picture_of(const char *zone, char *name, size_t size) {
         {"t112_roos_tubes", "roostube"}, {"t151_ngin_labs", "nginlab"}, {"t154_oxide_station", "oxydestation"},
         {"t501_july_world_tour", "twilighttour"}, {"t502_back_in_time", "prehistoricplayground"}, {"t503_september_spyro", "spyrocircuit"},
         {"t504_october_spooky", "ninasnigthmare"}, {"t505_nitro_festival", "kongcircus"}, {"t506_luminous", "winter"},
-        {"t906_custom_map", "t906custommap"}, {"t927_bakuxmas", "bakuchristmasversion"}, {"t929_neo_cortex_city", "neocortexcity_custom"},
+        {"t906_custom_map", "t906custommap"}, {"t929_neo_cortex_city", "neocortexcity_custom"},
+        {"t905_custom_map", "t905custommap"},
     };
     size_t n = 0;
     for (size_t i = 0; i < sizeof others / sizeof *others; i++)
@@ -1069,8 +1066,12 @@ static char ABI package(void *loader, char **job) {
 }
 
 /* ---- only the track the player is on is drawn ---- */
+static int frame_number;
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static unsigned first_slot(char *model) { return (unsigned)((uintptr_t)model >> 4) * 2654435761u >> 16 & (MODELS - 1); }
+
 static unsigned slot_of(char *model) {
-    unsigned i = (unsigned)((uintptr_t)model >> 4) * 2654435761u >> 16 & (MODELS - 1);
+    unsigned i = first_slot(model);
     while (models.of[i].model && models.of[i].model != model) i = (i + 1) & (MODELS - 1);
     return i;
 }
@@ -1173,7 +1174,13 @@ static void models_told(const char *when) {
 static void draw_only(int world) {
     char *entry = models.scene ? RR_AT(models.scene, 0x20, char *) : 0;
     int n[WORLDS + 1] = {0};
-    for (int i = 0; entry && i < RR_AT(models.scene, 0x10, int32_t); i++, entry += 0x48) {
+    const int all = entry ? RR_AT(models.scene, 0x10, int32_t) : 0;
+    for (int i = 0; i < all; i++, entry += 0x48) {
+        if (i + 24 < all) {                                         /* 17,000 of them, each somewhere else in memory: asked for ahead */
+            char *later = RR_AT(entry + 24 * 0x48, 0, char *);
+            __builtin_prefetch(&models.of[first_slot(later)]);
+            __builtin_prefetch(later + 0x20, 1);
+        }
         char *model = RR_AT(entry, 0, char *);
         const unsigned at = model ? slot_of(model) : 0;
         const int w = model && models.of[at].model ? models.of[at].world : -1;
@@ -1217,7 +1224,10 @@ static void track_told(void) {
  * per frame, from when the portal opens: a model whose byte +0xca has no bit 0 is drawn wherever the camera looks, so
  * those of the next track are, one frame each, while they are behind it: nothing of them is seen. */
 #define NEEDS_VIEW 1
-static int warm_most = 10;              /* models per frame, 0 none */
+/* The graphics card keeps a shape only from the second time it is drawn, and drops it 900 frames after the last: they went
+ * by once, as the portal opened, and by the end of the lap their shapes were gone (2026-12-27). So they go by again and again. */
+#define WARM_AGAIN 400                  /* frames */
+static int warm_most = 12;              /* models per frame, 0 none */
 
 static void warm_back(void) {
     for (int i = 0; i < warm.on; i++) {
@@ -1229,7 +1239,7 @@ static void warm_back(void) {
 }
 
 static void warm_up(int world, const float *eye, const float *way) {
-    static unsigned char ready[MODELS];
+    static struct { int frame; unsigned char skip; } ready[MODELS];  /* the frame it went by last, 0 not yet */
     if (warm.world != world) {
         memset(ready, 0, sizeof ready);
         warm.world = world, warm.next = warm.done = 0;
@@ -1240,13 +1250,15 @@ static void warm_up(int world, const float *eye, const float *way) {
         if (warm.next >= n) warm.next = 0;
         char *model = RR_AT(entries + 0x48 * (size_t)warm.next++, 0, char *);
         const unsigned at = model ? slot_of(model) : 0;
-        if (!model || !models.of[at].model || models.of[at].world != world || ready[at]) continue;
-        if (RR_AT(model, 0x20, uint8_t) != NOT_HERE || !(RR_AT(model, 0xca, uint8_t) & NEEDS_VIEW)) { ready[at] = 1; continue; }
+        if (!model || !models.of[at].model || models.of[at].world != world || ready[at].skip) continue;
+        if (ready[at].frame && frame_number - ready[at].frame < WARM_AGAIN) continue;
+        if (RR_AT(model, 0x20, uint8_t) != NOT_HERE || !(RR_AT(model, 0xca, uint8_t) & NEEDS_VIEW)) { ready[at].skip = 1; continue; }
         const float *low = &RR_AT(model, 0x70, float), *high = &RR_AT(model, 0x80, float);
         const float wide = hypotf(high[0] - low[0], high[1] - low[1]);
-        if (!(wide < 30000)) { ready[at] = 1; continue; }           /* a sky */
+        if (!(wide < 30000)) { ready[at].skip = 1; continue; }           /* a sky */
         if (((low[0] + high[0]) / 2 - eye[0]) * way[0] + ((low[1] + high[1]) / 2 - eye[1]) * way[1] > -wide) continue;     /* not behind: later */
-        ready[at] = 1, warm.done++;
+        warm.done += !ready[at].frame;
+        ready[at].frame = frame_number;
         RR_AT(model, 0xca, uint8_t) &= (uint8_t)~NEEDS_VIEW, RR_AT(model, 0x20, uint8_t) &= (uint8_t)~NOT_HERE;
         warm.models[warm.on++] = model;
     }
@@ -2166,7 +2178,6 @@ static const int BEFORE[] = {0x74, 0x68, 0x64, 0xa8};         /* where it was a 
 #define PORTAL_WIDE 1600.0f
 #define THROWN 7000.0f                  /* a missile is thrown at a racer on the other side from as far as this */
 static struct { char *item; float at[3]; int frame; } flying[32];
-static int frame_number;
 
 /* The track on the other side of the portal: of the line itself, or going back over it (-1: none) */
 static int beyond(int w, int back) {
@@ -3099,12 +3110,15 @@ void runtime_crossworld_tick(void) {
     }
     if (song_due > 0 && rr_race_clock() > song_due) song_due = 0, play_song(here, 1);
     if (here != shown) {
+        const double began = now_ms();
         draw_only(here);
+        const double drawn = now_ms();
         if (worlds[here].visual) game.show_visual(rr_ptr(D_VISUALS), worlds[here].visual);
         show_minimap(here);
         if (!on_last_lap(racer)) play_song(here, 0);
         else if (song_on != song_of(here, 1)) song_due = rr_race_clock() + 1.2f;       /* the game's script asks for it */
         left = shown, left_until = rr_race_clock() + 0.6f, shown = here;
+        printf("Crossworld: the crossing took %.1f ms here: %.1f its models, %.1f the rest\n", now_ms() - began, drawn - began, now_ms() - drawn);
         printf("Crossworld: the player is in %s now, %d of its models were ready\n", worlds[here].zone, warm.world == here ? warm.done : 0);
         warm.world = -1;
         fflush(stdout);

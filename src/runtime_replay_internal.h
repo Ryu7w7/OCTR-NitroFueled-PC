@@ -63,6 +63,9 @@ void *rr_racer_of(void *kart);              /* the CRacer of a kart entity, 0 no
 /* remote missiles and bombs drawn ahead, race timing log (runtime_item_lead.c) */
 void runtime_item_lead_install(int eu);
 void runtime_item_lead_tick(int racing);
+/* Tacho: a track's pieces that are there on some laps only (runtime_lap_pieces.c) */
+void runtime_lap_pieces_install(void);
+void runtime_lap_pieces_tick(void);
 /* loading-screen tips from RyuNET (runtime_tips.c) */
 void runtime_tips_install(int eu);
 void runtime_tips_tick(void);

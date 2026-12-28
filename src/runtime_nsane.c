@@ -306,7 +306,7 @@ void runtime_nsane_tick(void) {
 void runtime_nsane_map_loading(const char *map) {
     memset(second, 0, sizeof second);
     /* octane/t502_.. to t508_..: the Grand Prix tracks, archives nested in update2.pak. octane/t9..: the port's new
-     * tracks (Baku Christmas t927, Neo City t929, Barranco Wumpa t906), archives of their own; the game has no t9 track. */
+     * tracks (Neo City t929, Barranco Wumpa t906, Sugar Village t905), archives of their own; the game has no t9 track. */
     no_extra_crates = map && ((!strncasecmp(map, "octane/t50", 10) && map[10] >= '2' && map[10] <= '8') ||
                               !strncasecmp(map, "octane/t9", 9));
     if (no_extra_crates && runtime_nsane_mode_enabled()) puts("N.Sane: this track has no extra crates, each one gives both items");

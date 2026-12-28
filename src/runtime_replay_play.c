@@ -3154,6 +3154,7 @@ void ABI runtime_replay_tick(void) {
     STUTTER_TIMED("grid limit", runtime_grid_limit_tick());
     STUTTER_TIMED("crossworld", runtime_crossworld_tick());
     STUTTER_TIMED("floor items", runtime_floor_items_tick());
+    runtime_lap_pieces_tick();
     STUTTER_TIMED("save items", runtime_save_inventory_tick());
     STUTTER_TIMED("kart looks", (invisible_look(racing), departed_look(racing,rr_race_clock()), out_look(racing, rr_race_clock())));
     STUTTER_TIMED("item lead", runtime_item_lead_tick(racing && !runtime_replay_playing()));

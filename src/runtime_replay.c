@@ -1253,6 +1253,7 @@ int runtime_replay_start(unsigned char *base, size_t size) {
     runtime_tacho_options_start(eu);   /* Tacho: options 14.. (runtime_tacho_options.c) */
     runtime_menu_music_install(eu);    /* Tacho: the Sound page's "Menu music" (runtime_menu_music.c) */
     runtime_loadouts_install(eu);
+    runtime_lap_pieces_install();      /* Tacho: the fountain of Sugar Village (runtime_lap_pieces.c) */
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif
