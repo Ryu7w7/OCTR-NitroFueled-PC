@@ -48,6 +48,11 @@ _GPU_D3D11 = re.compile(r'^GPU: (.+?), (\d+) MiB VRAM; (?:driver ([\d.]+), )?Dir
 _FAULT_ACCESS = re.compile(r'^Fault: (read|write|execute) access to (?:0x)?([0-9a-fA-F]+) at (.+?) \(thread \d+\)')
 _FAULT_ABORT = re.compile(r'^Fault: abort\(\) called \((.*)\) at (.+?) \(thread \d+\)')
 _FAULT_OTHER = re.compile(r'^Fault: exception (0x[0-9a-fA-F]+) at (.+?) \(thread \d+\)')
+# probe.c's fault() on Linux: in the game, in a library (its path is not kept), or in neither
+_FAULT_LINUX = re.compile(r'^(?:Guest fault \(signal (\d+)\) at (guest offset 0x[0-9a-f]+)|Host fault \(signal (\d+)\) in (.+\+0x[0-9a-f]+) \(.*\)|'
+                          r'Fault \(signal (\d+)\) at RIP \S+), address (\(nil\)|0x[0-9a-f]+)')
+_FRAME_LINUX = re.compile(r'^  tid=[0-9a-f]{16} rip=[0-9a-f]{16} image-relative=([0-9a-f]{16}) ')
+_SIGNALS = {'4': 'illegal instruction', '5': 'trap', '7': 'bus error', '11': 'memory access'}
 _GUEST_STOP = re.compile(r'^STOP: guest raised debug exception code=(0x[0-9a-fA-F]+)')
 # bbport_d3d11.cpp StopIfLost and Stop; the reason is GetDeviceRemovedReason's
 _D3D11_LOST = re.compile(r'^STOP: Direct3D 11: the GPU was lost \((0x[0-9a-f]+), reason (0x[0-9a-f]+)\)')
@@ -91,16 +96,22 @@ def fault_of(line):
     module and offset (probe.c describe_address: the file name only); a bare pointer is dropped."""
     m = _FAULT_ACCESS.match(line)
     if m:
-        address = int(m[2], 16)
-        target = ('null+0x%x' % address if address < 0x10000 else
-                  'invalid pointer' if address >> 47 else 'other')
-        return {'kind': m[1] + ' access', 'target': target, 'where': _where(m[3])}
+        return {'kind': m[1] + ' access', 'target': _target(int(m[2], 16)), 'where': _where(m[3])}
     m = _FAULT_ABORT.match(line)
     if m:
         return {'kind': 'abort', 'reason': scrub(m[1]), 'where': _where(m[2])}
     m = _FAULT_OTHER.match(line)
     if m:
         return {'kind': 'exception ' + m[1].lower(), 'where': _where(m[2])}
+    m = _FAULT_LINUX.match(line)
+    if m:
+        signal = m[1] or m[3] or m[5]
+        address = 0 if m[6] == '(nil)' else int(m[6], 16)
+        found = {'kind': _SIGNALS.get(signal, 'signal ' + signal),
+                 'where': m[2] or (scrub(m[4].rsplit('/', 1)[-1], 120) if m[4] else 'unknown')}
+        if signal in ('7', '11'):
+            found['target'] = _target(address)
+        return found
     m = _GUEST_STOP.match(line)
     if m:
         return {'kind': 'guest debug exception ' + m[1].lower()}
@@ -113,6 +124,11 @@ def fault_of(line):
     if m:
         return {'kind': 'Direct3D 11 stopped', 'where': scrub(m[1], 60), 'cause': m[2]}
     return None
+
+
+def _target(address):
+    return ('null+0x%x' % address if address < 0x10000 else
+            'invalid pointer' if address >> 47 else 'other')
 
 
 def _where(text):
@@ -256,7 +272,7 @@ class Collector:
                     self.heap = {'words': [w if _WORD_KIND.fullmatch(w) else '?' for w in m[1].split()[:12]],
                                  'callers': m[2].split()[:12]}
                 continue
-            if (self.fault is None or self.fault['kind'] == 'corrupt free') and line.startswith(('Fault: ', 'STOP: ')):
+            if (self.fault is None or self.fault['kind'] == 'corrupt free') and line.startswith(('Fault', 'Guest fault', 'Host fault', 'STOP: ')):
                 crash = fault_of(line)
                 if crash:  # a crash says more than what it survived
                     self.fault = crash
@@ -272,6 +288,13 @@ class Collector:
                 self.fault_detail -= 1
                 if _FAULT_CALLERS.match(line):
                     self.fault.setdefault('callers', ['0x' + c for c in _CALLER.findall(line)[:12]])
+                    continue
+                m = _FRAME_LINUX.match(line)
+                if m:  # Linux: the frame chain, the crash itself first
+                    offset = '0x%x' % int(m[1], 16)
+                    chain = self.fault.setdefault('callers', [])
+                    if int(m[1], 16) < 0x10000000 and len(chain) < 12 and 'guest offset ' + offset != self.fault.get('where'):
+                        chain.append(offset)
                     continue
                 m = _CRASH_SHADERS.match(line)
                 if m:

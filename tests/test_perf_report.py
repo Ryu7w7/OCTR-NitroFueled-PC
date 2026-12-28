@@ -239,6 +239,21 @@ class PerfReportTests(unittest.TestCase):
         self.assertEqual(fault['thread'], 'MainThread')
         self.assertNotIn('Some Player', json.dumps(fault))
 
+    def test_a_crash_on_linux_says_where(self):
+        frame = '  tid=0000000000001234 rip=%016x image-relative=%016x host-relative=0000000000000000\n'
+        c = perf_report.Collector()
+        c.feed('Guest fault (signal 11) at guest offset 0x14a94e9, address 0x8000000000000010\n'
+               '  tid=0000000000001234 rdi=0000000000000000\n'
+               + ''.join(frame % (0x800000000 + a, a) for a in (0x14a94e9, 0x24e4738, 0x15252b6)) + frame % (0x7f0011112222, 0x7ef811112222))
+        self.assertEqual(c.fault, {'kind': 'memory access', 'target': 'invalid pointer', 'where': 'guest offset 0x14a94e9',
+                                   'callers': ['0x24e4738', '0x15252b6']})
+        self.assertEqual(perf_report.fault_of('Guest fault (signal 11) at guest offset 0x99, address (nil) While emulating site 0x99 (x)')['target'],
+                         'null+0x0')
+        host = perf_report.fault_of('Host fault (signal 11) in /home/some player/.mount/libnvidia-glcore.so.620.85+0x1f (?), address 0x10')
+        self.assertEqual(host, {'kind': 'memory access', 'target': 'null+0x10', 'where': 'libnvidia-glcore.so.620.85+0x1f'})
+        self.assertEqual(perf_report.fault_of('Fault (signal 4) at RIP 0x7f0011112222, address 0x7f0011112222'),
+                         {'kind': 'illegal instruction', 'where': 'unknown'})
+
     def test_mods_in_use(self):
         with tempfile.TemporaryDirectory() as folder:
             mods = Path(folder) / 'mods'
