@@ -122,7 +122,7 @@ class Aspect16x10Tests(unittest.TestCase):
             root = Path(tmp)
             (root / 'eboot.elf').write_bytes(game_elf(game_code()))
             ini = root / 'bbport.ini'
-            ini.write_text('aspect_ratio=16x10\naspect_output=1280x800\n')
+            ini.write_text('aspect_ratio=16x10\naspect_output=3840x2400\n')
             result = subprocess.run([sys.executable, str(ROOT / 'scripts/aspect_ratio.py'), str(root),
                                      '--out', str(root), '--settings', str(ini)],
                                     capture_output=True, text=True, check=True)
@@ -130,8 +130,9 @@ class Aspect16x10Tests(unittest.TestCase):
             self.assertEqual(Path(plan['settings']), root / 'aspect_ratio/bbport.ini')
             self.assertEqual(Path(plan['patches_dir']), root / 'aspect_ratio/patches')
             self.assertEqual(plan['env.BB_HUD_SCALE'], '')
+            self.assertEqual(plan['env.BB_PICTURE'], '3840x2400')
             self.assertEqual(plan['archive_patches'], '')
-            self.assertIn('Aspect ratio: 16:10 at 1280x800', result.stderr)
+            self.assertIn('Aspect ratio: 16:10 at 3840x2400', result.stderr)
 
     def test_selection(self):
         for output in ('1280x800', '1920x1200', '2560x1600', '2880x1800', '3840x2400'):

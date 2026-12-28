@@ -29,6 +29,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -3260,15 +3261,17 @@ bool Fsr4FilesPresent() {
     return present;
 }
 
+const Choice& SelectedChoice(std::span<const Choice> choices, const std::string& value) {
+    for (const auto& c : choices)
+        if (value == c.value) return c;
+    return choices.front();
+}
+
 /// A combo over a bbport.ini key; true when the player picked another value (already set).
-template <size_t N>
-bool GameChoiceCombo(const char* label, const char* key, const Choice (&choices)[N], const char* fallback,
+bool GameChoiceCombo(const char* label, const char* key, std::span<const Choice> choices, const char* fallback,
                      float width_em) {
     App& a = g_app;
-    const std::string current = a.game.Get(key, fallback);
-    const Choice* selected = &choices[0];
-    for (const auto& c : choices)
-        if (current == c.value) selected = &c;
+    const Choice* selected = &SelectedChoice(choices, a.game.Get(key, fallback));
     bool changed = false;
     ImGui::SetNextItemWidth(ImGui::GetFontSize() * width_em);
     if (ImGui::BeginCombo(FormLabel(label), T(selected->es, selected->en))) {
@@ -3391,41 +3394,8 @@ void GpuCombo() {
                  "starts. If your dedicated GPU is not listed, update its driver."));
 }
 
-void AspectRatioSettings() {
-    App& a = g_app;
-    std::string mode = a.game.Get("aspect_ratio", a.game.Get("widescreen_layout", "16x9"));
-    static constexpr Choice ratios[] = {{"16:9", "16:9", "16x9"},
-                                        {"16:10", "16:10", "16x10"},
-                                        {"21:9", "21:9", "21x9"}, {"32:9", "32:9", "32x9"}};
-    if (mode != "16x10" && mode != "21x9" && mode != "32x9") mode = "16x9";
-    const char* preview = "16:9";
-    for (const auto& c : ratios) if (mode == c.value) preview = T(c.es, c.en);
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0f);
-    if (ImGui::BeginCombo(FormLabel(T("Relación de aspecto", "Aspect ratio")), preview)) {
-        for (const auto& c : ratios) {
-            if (ImGui::Selectable(T(c.es, c.en), mode == c.value)) {
-                mode = c.value;
-                a.game.Set("aspect_ratio", mode);
-                a.game.Set("widescreen_layout", mode == "21x9" || mode == "32x9" ? mode : "off");
-                if (mode != "16x9") {
-                    a.game.Set("ultrawide", "0");
-                    std::string output = a.game.Get("aspect_output", a.game.Get("widescreen_output"));
-                    const bool tall = output == "1920x1200" || output == "1280x800" || output == "2560x1600" ||
-                                      output == "2880x1800" || output == "3840x2400";
-                    const bool wide = output == "3440x1440" || output == "2560x1080";
-                    const bool super = output == "5120x1440" || output == "3840x1080" ||
-                                       output == "2560x720" || output == "7680x2160";
-                    if (!((mode == "16x10" && tall) || (mode == "21x9" && wide) || (mode == "32x9" && super)))
-                        output = mode == "16x10" ? "1920x1200" : mode == "21x9" ? "3440x1440" : "5120x1440";
-                    a.game.Set("aspect_output", output);
-                    if (mode == "21x9" || mode == "32x9") a.game.Set("widescreen_output", output);
-                }
-                SaveGameIni();
-            }
-        }
-        ImGui::EndCombo();
-    }
-    if (mode == "16x9") return;
+// The first screen size for each ratio is also its fallback for incompatible settings.
+std::span<const Choice> AspectOutputs(const std::string& mode) {
     static constexpr Choice tall[] = {{"1920 x 1200", "1920 x 1200", "1920x1200"},
                                       {"1280 x 800", "1280 x 800", "1280x800"},
                                       {"2560 x 1600", "2560 x 1600", "2560x1600"},
@@ -3437,27 +3407,54 @@ void AspectRatioSettings() {
                                        {"3840 x 1080", "3840 x 1080", "3840x1080"},
                                        {"2560 x 720", "2560 x 720", "2560x720"},
                                        {"7680 x 2160", "7680 x 2160", "7680x2160"}};
-    const std::string output = a.game.Get("aspect_output", a.game.Get("widescreen_output"));
-    const char* label = T("Tamaño de pantalla", "Screen size");
-    bool changed;
+    if (mode == "16x10") return tall;
+    if (mode == "21x9") return wide;
+    if (mode == "32x9") return super;
+    return {};
+}
+
+void AspectRatioSettings() {
+    App& a = g_app;
+    static constexpr Choice ratios[] = {{"16:9", "16:9", "16x9"},
+                                        {"16:10", "16:10", "16x10"},
+                                        {"21:9", "21:9", "21x9"}, {"32:9", "32:9", "32x9"}};
+    const auto& ratio = SelectedChoice(ratios, a.game.Get("aspect_ratio", a.game.Get("widescreen_layout")));
+    std::string mode = ratio.value;
+    bool changed = false;
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0f);
+    if (ImGui::BeginCombo(FormLabel(T("Relación de aspecto", "Aspect ratio")), T(ratio.es, ratio.en))) {
+        for (const auto& c : ratios) {
+            if (ImGui::Selectable(T(c.es, c.en), mode == c.value)) {
+                mode = c.value;
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+    const auto sizes = AspectOutputs(mode);
+    if (!sizes.empty()) {
+        const auto output = a.game.Get("aspect_output", a.game.Get("widescreen_output"));
+        if (changed) {
+            a.game.Set("ultrawide", "0");
+            a.game.Set("aspect_output", SelectedChoice(sizes, output).value);
+        }
+        if (GameChoiceCombo(T("Tamaño de pantalla", "Screen size"), "aspect_output", sizes, output.c_str(), 16.0f))
+            changed = true;
+    }
+    const bool wide = mode == "21x9" || mode == "32x9";
+    if (changed) {
+        a.game.Set("aspect_ratio", mode);
+        a.game.Set("widescreen_layout", wide ? mode : "off");
+        if (wide) a.game.Set("widescreen_output", a.game.Get("aspect_output"));
+        SaveGameIni();
+    }
     if (mode == "16x10") {
-        changed = GameChoiceCombo(label, "aspect_output", tall, output.empty() ? "1920x1200" : output.c_str(), 16.0f);
         FormNote(T("16:10: pantalla y cámara adaptadas; efectos del HUD alineados. "
             "Actualización 1.21, USA o Europa. Sin FSR ni DLSS. Requiere reiniciar.",
             "16:10 display and camera; aligned HUD effects. USA or Europe 1.21. "
             "No FSR or DLSS. Requires a restart."));
-    } else if (mode == "21x9") {
-        changed = GameChoiceCombo(label, "aspect_output", wide, output.empty() ? "3440x1440" : output.c_str(), 16.0f);
-    } else {
-        changed = GameChoiceCombo(label, "aspect_output", super, output.empty() ? "5120x1440" : output.c_str(), 16.0f);
     }
-    if (changed) {
-        a.game.Set("aspect_ratio", mode);
-        a.game.Set("widescreen_layout", mode == "21x9" || mode == "32x9" ? mode : "off");
-        if (mode == "21x9" || mode == "32x9") a.game.Set("widescreen_output", a.game.Get("aspect_output"));
-        SaveGameIni();
-    }
-    if (mode != "16x10") FormNote(T("Menús, fondos y HUD centrado corregidos. En línea o sin conexión con la actualización 1.21, USA o Europa "
+    if (wide) FormNote(T("Menús, fondos y HUD centrado corregidos. En línea o sin conexión con la actualización 1.21, USA o Europa "
         "(si no, el juego arranca en 16:9). Sin FSR ni DLSS; la resolución interna elige la variante.",
         "Corrected menus, backgrounds and a centered HUD. Online or offline, with the 1.21 update, USA or Europe "
         "(otherwise the game starts at 16:9). No FSR or DLSS; the internal resolution picks the variant."));

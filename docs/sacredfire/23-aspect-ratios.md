@@ -9,8 +9,10 @@ aspect_ratio=16x10
 aspect_output=1920x1200
 ```
 
-16:10 offers 1280x800, 1920x1200 (default), 2560x1600, 2880x1800, and 3840x2400.
-Changing the ratio resets an incompatible output size. The existing `widescreen_layout` / `widescreen_output`
+For 16:10, choose **Screen size** in the launcher. The options are 1280x800,
+1920x1200 (default), 2560x1600, 2880x1800, and 3840x2400. Switching to 16:9 and
+back keeps that size. Switching to a ratio with incompatible sizes selects its
+default. The existing `widescreen_layout` / `widescreen_output`
 preferences remain accepted when the new keys are absent; new keys take precedence
 regardless of their order in the file. Saving a 21:9 or 32:9 choice also updates
 the older keys for compatibility. A 16:10 choice sets `widescreen_layout=off`.
