@@ -59,6 +59,19 @@ int main() {
         BbSettings::Load();
         assert(s.aspect_ratio == BbSettings::Aspect16x10 && s.aspect_w == 0 && s.aspect_h == 0);
     }
+    // A switch through 16:9 keeps the chosen screen size, including across restarts.
+    for (const auto& [width, height] : {std::pair{2880, 1800}, std::pair{3840, 2400}}) {
+        std::ofstream(path) << "aspect_ratio=16x10\naspect_output=" << width << "x" << height << "\n";
+        BbSettings::Load();
+        s.SetAspectRatio(BbSettings::Aspect16x9);
+        BbSettings::Save();
+        BbSettings::Load();
+        assert(s.aspect_ratio == BbSettings::Aspect16x9);
+        s.SetAspectRatio(BbSettings::Aspect16x10);
+        BbSettings::Save();
+        BbSettings::Load();
+        assert(s.aspect_ratio == BbSettings::Aspect16x10 && s.aspect_w == width && s.aspect_h == height);
+    }
     for (const auto& mode : {std::pair{"21x9", BbSettings::Aspect21x9},
                              std::pair{"32x9", BbSettings::Aspect32x9}}) {
         const int width = mode.second == BbSettings::Aspect21x9 ? 2560 : 3840;

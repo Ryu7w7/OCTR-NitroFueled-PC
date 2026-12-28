@@ -72,6 +72,16 @@ int main(int argc, char** argv) {
         assert(legacy.Flag("flag", false));
     }
     assert(legacy.Flag("missing", true) && !legacy.Flag("missing", false));
+    {
+        const auto sizes = AspectOutputs("16x10");
+        assert(!sizes.empty());
+        for (const std::string size : {"1280x800", "1920x1200", "2560x1600", "2880x1800", "3840x2400"})
+            assert(SelectedChoice(sizes, size).value == size);
+        assert(std::string(SelectedChoice(sizes, "3440x1440").value) == "1920x1200");
+        assert(std::string(SelectedChoice(AspectOutputs("21x9"), "3840x2400").value) == "3440x1440");
+        assert(std::string(SelectedChoice(AspectOutputs("32x9"), "2880x1800").value) == "5120x1440");
+        assert(AspectOutputs("16x9").empty());
+    }
     const auto sync_path = g_app.data / "sync.ini";
     std::ofstream(sync_path) << "# Keep this comment\nvolume=20\ntemporal=off\nrender_res=1080\nkey.old=Q\n";
     Ini launcher_settings, game_settings;
