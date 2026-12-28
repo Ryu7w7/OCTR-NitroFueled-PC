@@ -284,6 +284,7 @@ int runtime_grid_limit_start(unsigned char *image, size_t size); /* runtime_grid
 int runtime_grid_count_start(size_t size);                       /* runtime_grid_count.c ("Waiting for players... 4/8"), after runtime_replay_start */
 void runtime_grid_count(const unsigned char *states, int host, int here);
 void runtime_grid_limit_tick(void);                              /* the game's thread, every frame */
+int runtime_grid_late(char *out, size_t size);                  /* who this PC, as host, started the race without: "name,name" */
 void runtime_own_songs_mix(char *settings, const char *track);   /* the mix of a song that a Crossworld race asks for */
 int runtime_crossworld_start(unsigned char *image, size_t size); /* runtime_crossworld.c (private rooms' CROSSWORLD mode) */
 void runtime_crossworld_mode_set(int enabled);

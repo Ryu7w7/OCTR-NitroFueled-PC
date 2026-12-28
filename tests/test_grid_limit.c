@@ -7,9 +7,8 @@
 
 static uint64_t clock_ns = 5000000000ull;
 #define runtime_wait_clock() clock_ns
-static int in_private = 1, crossworld;
+static int in_private = 1;
 int runtime_online_mode_in_private(void) { return in_private; }
-int runtime_crossworld_mode_enabled(void) { return crossworld; }
 static int counted, on_the_grid;                                    /* the states given to the count, or none; its own player ready */
 void runtime_grid_count(const unsigned char *states, int host, int here) { (void)host, counted = states != 0, on_the_grid = here; }
 #include "../src/runtime_grid_limit.c"
@@ -70,6 +69,11 @@ int main(void) {
     assert(state(3) == 1 && state(5) == 1 && on_the_grid);
     run(2);
     assert(state(3) == 0 && state(5) == 0 && state(0) == 2 && state(1) == 2);
+    char late[64];
+    assert(runtime_grid_late(late, sizeof late) && !strcmp(late, "Ann,Ben"));
+    run(20), assert(runtime_grid_late(late, sizeof late));          /* all the race */
+    wait_object[ON_THE_GRID] = 0, run(1), assert(!runtime_grid_late(late, sizeof late)), wait_object[ON_THE_GRID] = 1;
+    late_add("A&b"), late_add(""), late_add("12345678901234567"), assert(!runtime_grid_late(late, sizeof late));
 
     set_states(one_missing);                                        /* everybody loaded in time: nothing is touched */
     run(30);
@@ -86,17 +90,16 @@ int main(void) {
     assert(state(3) == 1);
     wait_object[STARTED] = 0;
 
-    crossworld = 1;
-    run(59);
+    run(44);                                                        /* a public or Ranked room: the same 45 s */
+    in_private = 0, waiting_since = 0;
+    run(44);
     assert(state(3) == 1);
     run(2);
-    assert(state(3) == 0);
-    crossworld = 0;
+    assert(state(3) == 0 && state(0) == 2 && state(1) == 2 && state(5) == 2);
 
     set_states(one_missing);
     host[0xc] = 0, run(100), assert(state(3) == 1);                 /* a guest never decides */
-    host[0xc] = 1, in_private = 0, run(100), assert(state(3) == 1); /* public and Ranked rooms: not here */
-    in_private = 1, put(image + D_SESSION, 0), run(100), assert(state(3) == 1);
+    host[0xc] = 1, in_private = 1, put(image + D_SESSION, 0), run(100), assert(state(3) == 1);
     put(image + D_SESSION, image), image[D_NO_HANDLE] = 1, image[D_NO_HANDLE + 1] = 0x80, run(100), assert(state(3) == 1);
     puts("grid limit: ok");
     free(image);

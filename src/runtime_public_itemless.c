@@ -1809,6 +1809,11 @@ static void *room_alive_worker(void *arg) {
                 snprintf(target+used,sizeof target-used,"&bound_host=%" PRIu64,guest_binding.host);
             }
             lap_request=append_laps_locked(room,target,sizeof target);
+            char late[8*17];
+            if (lap_request.room && matchmaking_created && !pending_host_room && runtime_grid_late(late,sizeof late)) {
+                const size_t used=strlen(target);
+                if (used+6+strlen(late)<sizeof target-96) snprintf(target+used,sizeof target-used,"&late=%s",late);
+            }
             if (grid_phase>=GRID_WAIT && grid_phase<=GRID_GO && same_lap_race(lap_request,grid_sample) &&
                 lap_request.host==grid_sample.host) {
                 size_t used=strlen(target);
