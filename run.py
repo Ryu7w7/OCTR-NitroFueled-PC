@@ -707,6 +707,55 @@ def follow_rename(host, port, name, khash, session=None):
     return new if isinstance(new, str) and nick_ok(new) else None
 
 
+def own_key(data, host, port, name, key, session=None):
+    """The key to play with: the server may answer that this nickname needs a new one ("shared_key"), and it gets one
+    of this PC's own (POST /ryunet/nick/rekey). The new one is written down among this PC's keys before it is asked for:
+    if the answer is lost, the nickname check finds it there."""
+    import urllib.parse
+    khash = key_hash(server_key(key, host))
+    signed = lambda m, t: {'X-RyuNET-Proof': proof_header(khash, m, t)}
+    try:
+        status, _ = ryunet_json(host, port, f'/ryunet/nick?{urllib.parse.urlencode({"name": name})}', 4, session=session,
+                                headers=signed)
+        if not isinstance(status, dict):
+            return key
+        if status.get('status') == 'taken':
+            for other in known_keys():  # another key of this PC, as the launcher's own check
+                if other != key:
+                    ohash = key_hash(server_key(other, host))
+                    answer, _ = ryunet_json(host, port, f'/ryunet/nick?{urllib.parse.urlencode({"name": name})}', 4, session=session,
+                                            headers=lambda m, t: {'X-RyuNET-Proof': proof_header(ohash, m, t)})
+                    if isinstance(answer, dict) and answer.get('status') == 'yours' and use_key(data, other):
+                        return other
+            say(f'Nickname {name}: it belongs to another player or PC on {host}. If it is yours, log in with Discord '
+                'in the launcher to get it back.')
+            return key
+        if status.get('status') != 'yours' or status.get('shared_key') is not True:
+            return key
+        fresh = secrets.token_hex(32)
+        remember_key(fresh)
+        if fresh not in known_keys():
+            return key  # it could not be written down
+        fhash = key_hash(server_key(fresh, host))
+        q = urllib.parse.urlencode({'name': name, 'bind': hashlib.sha256(fhash.encode('ascii')).hexdigest()})
+        answer, _ = ryunet_json(host, port, f'/ryunet/nick/rekey?{q}', 6, method='POST', session=session,
+                                headers=lambda m, t: {**signed(m, t), 'X-RyuNET-New-Key': fhash})
+        if not isinstance(answer, dict) or answer.get('status') != 'changed' or not use_key(data, fresh):
+            return key
+        store = key_store()
+        backup = store / 'ryunet_online.key' if store else None
+        try:  # the PC's copy too, or the next new folder starts with the shared one
+            if backup and backup.read_text(encoding='ascii', errors='replace').strip().lower() == key:
+                backup.write_text(fresh + '\n', encoding='ascii')
+        except OSError:
+            pass
+        say(f'Nickname {name}: it has a new key, of this PC only')
+        return fresh
+    except (OSError, ValueError) as error:
+        say(f'Nickname {name}: could not check its key on {host} ({error})')
+        return key
+
+
 def set_ini_line(path, key, value):
     """key=value in an ini file: the line replaced, or added."""
     try:
@@ -889,6 +938,8 @@ def setup_online(env, config, data):
                         set_ini_line(config, key_name, name)
                     except OSError as error:
                         say(f'Nickname: could not save the new one in bbport.ini ({error})')
+            key = startup_call('online.own_key', own_key, data, host, auth_port, name, key, session=session) or key
+            env['BB_ONLINE_KEYHASH'] = key_hash(server_key(key, host))
             startup_call('online.claim_nick', claim_nick, host, auth_port, name, env['BB_ONLINE_KEYHASH'], session=session)
     # online_inventory=save: keep the Pit Stop items of this save (a "100%" save) online
     # instead of the ones bought on the server, which are tied to the nickname.
