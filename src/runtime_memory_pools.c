@@ -16,6 +16,10 @@
  * with "OOM [1]{3,String}" (2026-12-26). It is larger here: 128 MiB, which the block has room for, and
  * with the tracks' memory 128 more, which the block grows by (under 1 MiB stays after each race: more than 200 of them).
  * BB_TEXT_POOL_MB: another size (tests), 0 keeps the console's.
+ *
+ * "MP_TEMPORARY" is for what is needed for a moment: a save being written, a track's files being read. 34 MiB, and a large
+ * save (3 MB) written while a track loaded found no room: "OOM [1]{11,MP_TEMPORARY}->4808980" in the fifth Time Trial in a
+ * row (2026-12-26; a PC loads a track in a second and does both at once). It is 98 MiB here, which the block grows by.
  * USA and EU 1.21: 0xa952c0 and 0xad3de0 are the same, the block's function is 0x10 lower in EU.
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "runtime.h"
@@ -37,6 +41,7 @@
 #define LEVEL_SIZE 0xad3de0
 #define LEVEL_POOL MIB(940)
 #define TEXT_POOL_HERE 128 /* MiB */
+#define TEMPORARY_POOL MIB(34)
 
 /* With BB_MEMORY_EXTRA_MB=1: size in memoryconfiguration.igz -> size here. With the level's 596 MiB their sum (the
  * racers' pools 8 times) grows 1343 MiB, the rest of the 2048 is for what is in no pool. */
@@ -45,7 +50,7 @@ static const struct { uint64_t from, to; } GROWN[] = {
     {MIB(310), MIB(448)}, {MIB(137), MIB(256)},        /* always loaded, menus */
     {KIB(16784), MIB(32)},
     {MIB(26), MIB(48)}, {KIB(400), KIB(1024)}, {MIB(18), MIB(36)}, {KIB(256), KIB(1024)}, /* each racer, each kart */
-    {KIB(5312), MIB(12)}, {MIB(5), MIB(12)},
+    {KIB(5312), MIB(12)}, {MIB(5), MIB(12)}, {TEMPORARY_POOL, TEMPORARY_POOL + RUNTIME_MEMORY_TEMPORARY},
 };
 
 typedef void (ABI *OpenPool)(uint64_t bytes, void *pool);
@@ -54,10 +59,19 @@ static OpenPool native_open_pool;
 static uint64_t level_extra; /* added to the level's pool and to GlobalChunk */
 static int all_pools;
 
+/* A pool's name, as the game's "OOM" message has it */
+static int named(const void *pool, const char *name) {
+    const char *it = *(const char *const *)((const char *)pool + 0x88);
+    return it && !strcmp(it, name);
+}
+
 static void ABI open_pool(uint64_t bytes, void *pool) {
     const uint64_t asked = bytes;
     if (asked == LEVEL_POOL) bytes += level_extra + RUNTIME_MEMORY_CROSSWORLD; /* beside GlobalChunk, not in it */
-    else if (all_pools)
+    else if (asked == TEMPORARY_POOL && !all_pools && named(pool, "MP_TEMPORARY")) {
+        bytes += RUNTIME_MEMORY_TEMPORARY;
+        printf("Memory: %u MiB for the game's temporary memory, not 34\n", (unsigned)(bytes >> 20));
+    } else if (all_pools)
         for (size_t i = 0; i < sizeof GROWN / sizeof *GROWN; ++i)
             if (asked == GROWN[i].from) bytes = GROWN[i].to;
     native_open_pool(bytes, pool);
@@ -144,7 +158,7 @@ void runtime_memory_pools_start(unsigned char *image, size_t size, int pro) {
 #endif
     if (!stub || !writable(image + OPEN_POOL, sizeof prologue) || !writable(image + LEVEL_SIZE, 15)) return;
     all_pools = extra >= RUNTIME_MEMORY_ALL_EXTRA && !RUNTIME_MEMORY_TRACKS;
-    level_extra = all_pools ? MIB(1536) - LEVEL_POOL : extra - RUNTIME_MEMORY_CROSSWORLD - RUNTIME_MEMORY_TEXTS;
+    level_extra = all_pools ? MIB(1536) - LEVEL_POOL : extra - RUNTIME_MEMORY_CROSSWORLD - RUNTIME_MEMORY_TEXTS - RUNTIME_MEMORY_TEMPORARY;
     /* push rbp; mov rbp,rsp; mov rcx,[rdi+0x30] are copied; mov rax,[rip+d] becomes mov rax,imm64; mov rax,[rax] */
     int32_t data;
     memcpy(&data, image + LEVEL_SIZE + 11, sizeof data);

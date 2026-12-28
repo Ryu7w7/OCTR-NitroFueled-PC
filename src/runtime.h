@@ -328,6 +328,7 @@ void runtime_time_digits_start(unsigned char *image, size_t size);   /* race tim
 #define RUNTIME_MEMORY_TEXTS (RUNTIME_MEMORY_TRACKS ? UINT64_C(128) << 20 : 0)      /* more room for the texts that stay after each race */
 uint64_t runtime_crossworld_memory(int tracks);
 #ifdef _WIN32
+#define RUNTIME_MEMORY_TEMPORARY (UINT64_C(64) << 20)               /* more for what the game holds for a moment (runtime_memory_pools.c) */
 int runtime_memory_commit_fault(uintptr_t address, int write);      /* runtime_memory.c: memory committed as it is used */
 void runtime_memory_lazy_only(uintptr_t address, uint64_t size);
 uint64_t runtime_memory_committed(void);
