@@ -142,9 +142,15 @@ def button(data):
         for tag, site in list(f.sites_in(was, length)):
             f.sites[tag].remove(site)
 
-    # each object's count of references
+    # each object's count of references. A placeable's are two, the file's list and its parent's: its children, its
+    # neighbours and the buttons that lead to it do not count. With those counted too (v0.9.13) the menu was never
+    # destroyed, its scripts' types stayed registered in memory given back, and the next race closed the game (0x14a94d9)
     now = Counter(f.ref(s) for s in f.sites['ROFS'])
-    for o, _ in list(f.objects()):
+    for o, kind in list(f.objects()):
+        if kind == 'igGuiPlaceable':
+            if o >= before[0]:
+                f.set_u32(o + 8, f.u32(o + 8) & ~0x7FFFF | 2)
+            continue
         count = now[o] if o >= before[0] else (f.u32(o + 8) & 0x7FFFF) + now[o] - before[1][o]
         f.set_u32(o + 8, f.u32(o + 8) & ~0x7FFFF | count)
     return f.build()

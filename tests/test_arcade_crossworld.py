@@ -71,8 +71,10 @@ class MenuTests(unittest.TestCase):
     def test_every_reference_leads_to_something_and_is_counted(self):
         f, was = self.f, File(self.own)
         now, before = (Counter(z.ref(s) for z_ in (z,) for s in z_.sites['ROFS']) for z in (f, was))
-        for o, _ in f.objects():
-            if o in was.typed:
+        for o, kind in f.objects():
+            if kind == 'igGuiPlaceable':        # the game's are all two, whoever leads to them; more and the menu is never destroyed
+                self.assertEqual(f.u32(o + 8) & 0x7FFFF, 2, hex(o))
+            elif o in was.typed:
                 self.assertEqual((f.u32(o + 8) & 0x7FFFF) - (was.u32(o + 8) & 0x7FFFF), now[o] - before[o], hex(o))
             else:
                 self.assertEqual(f.u32(o + 8) & 0x7FFFF, now[o], hex(o))
