@@ -104,5 +104,12 @@ const Texture* Get(const std::uint32_t* tsharp);
 /// The sampler for an S# (4 dwords); `compare`: a depth comparison sampler.
 VkSampler Sampler(const std::uint32_t ss[4], bool compare, bool depth);
 
+/// Once per submission (Get's thread): near the budget, the textures long unused go a few at a time,
+/// before the room is needed. A new track needed the room of 200 at once, in one frame.
+void Collect();
+
+/// Textures made since the start, and their bytes.
+void Made(std::uint64_t* count, std::uint64_t* bytes);
+
 Stats GetStats();
 } // namespace BbNativeVk::Tex

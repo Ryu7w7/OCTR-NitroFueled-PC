@@ -5427,6 +5427,7 @@ void DrawFrom(u64 ctx, u64 dev, bool indexed, u32 count, u64 index_addr) {
 void SubmitNow() {
     submits_seen.fetch_add(1, std::memory_order_relaxed);
     Geo::Collect();
+    Tex::Collect();
     SubmitPacket& sp = Push(Op::Submit, open_batch->submits);
     sp.shown.clear();
     if (show) {
@@ -5557,6 +5558,9 @@ void NoteHitch() {
     static double average_ms = 0;
     static u64 last_skipped = 0, last_compiled = 0, last_wait = 0, last_print_ns = 0, hitches = 0;
     static u64 last_sections[SecCount]{};
+    static u64 last_made = 0, last_made_bytes = 0;
+    u64 made = 0, made_bytes = 0;
+    Tex::Made(&made, &made_bytes);
     u64 sections[SecCount];
     for (int i = 0; i < SecCount; ++i) {
         sections[i] = section_ns[i].load(std::memory_order_relaxed);
@@ -5590,12 +5594,16 @@ void NoteHitch() {
                 }
                 std::printf("Native Vulkan:   hitch time by section (capture thread, then | recorder):%s\n",
                             spent.empty() ? " none over 0.5 ms" : spent.c_str());
+                std::printf("Native Vulkan:   made in it: %llu textures (%.1f MiB)\n",
+                            (unsigned long long)(made - last_made), (made_bytes - last_made_bytes) / 1048576.0);
             }
         }
         average_ms = average_ms > 0 ? average_ms * 0.95 + std::min(ms, 100.0) * 0.05 : ms;
     }
     last = now;
     std::copy(std::begin(sections), std::end(sections), std::begin(last_sections));
+    last_made = made;
+    last_made_bytes = made_bytes;
     last_skipped = skipped;
     last_compiled = compiled;
     last_wait = wait;
