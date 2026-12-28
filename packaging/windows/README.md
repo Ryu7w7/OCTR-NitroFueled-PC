@@ -39,7 +39,7 @@ python tools/merge_update.py <path>/CUSA13795 <path>/CUSA13795-patch <path>/CUSA
 
 ## Launcher
 
-`CTR-NitroFueled-PC.exe` (`launcher/launcher.cpp`, target `ctr-launcher`; Dear ImGui on
+`Crash™ Team Racing Nitro-Fueled.exe` (`launcher/launcher.cpp`, target `ctr-launcher`; Dear ImGui on
 Win32 + Direct3D 11, linked statically, no DLLs) is what players open:
 
 - **Play**: base game and 1.21 update folders (told apart by `param.sfo`), merged with hard links
@@ -96,7 +96,7 @@ moves them).
 | SIGSEGV handler, `sigsetjmp` recovery | Vectored exception handler; `bb_setjmp`/`bb_longjmp` (`src/compat_win.c`). |
 | glibc sleeps, `CLOCK_MONOTONIC` condition variables | High-resolution waitable timers; semaphore and event flag deadlines on `CLOCK_REALTIME` (winpthreads rejects monotonic condition variables). |
 | `libbbgpu.so` | A static `libbbgpu.a` linked into `sacredfire.exe`, with a manifest for UTF-8 and long paths. |
-| `run.sh`, native Linux launcher | `run.py` and the Windows launcher (`CTR-NitroFueled-PC.exe`, above). |
+| `run.sh`, native Linux launcher | `run.py` and the Windows launcher (above). |
 | Save files replaced with `rename` | `MoveFileEx(MOVEFILE_REPLACE_EXISTING)`; all files opened in binary mode. |
 
 Not available on Windows: the PC memory model (`BB_PC_MODEL`/`BB_GUEST_IN_PLACE`, dma-buf guest
@@ -110,7 +110,8 @@ need them.
 `packaging/windows/make_portable.py` makes the portable ZIP (the file in Releases) from a finished
 build: `sacredfire.exe`, the DLLs it needs (found with `llvm-objdump`), the scripts, default
 `bbport.ini` (windowed, 60 FPS limit), launchers with CRLF line endings, `LICENSE` and a
-`THIRD-PARTY.txt` that names the MSYS2 package and license of every DLL.
+`THIRD-PARTY.txt` that names the MSYS2 package and license of every DLL. The program goes in `app\` and the
+player's files in `data\`: [docs/FOLDER_LAYOUT.md](../../docs/FOLDER_LAYOUT.md).
 
 The [manual build guide](../../docs/MANUAL_BUILDS.md) covers the full packaging sequence and checksum check. Run the packager in the MSYS2 CLANG64 shell:
 

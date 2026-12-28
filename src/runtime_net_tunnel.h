@@ -47,6 +47,10 @@ void tun_reset(void);
 /* Whether the game's packets to this address may need the tunnel: a public address that is
  * not the server itself. LAN, loopback and carrier-grade (100.64/10) ones go direct only. */
 int tun_candidate(uint32_t ip, uint32_t server_ip);
+/* One reply path for the home drill's co-located game. Never a direct peer,
+ * an EOS destination, a regional relay or a general LAN candidate. */
+int tun_home_reply(uint32_t ip, uint16_t port, uint32_t server_ip,
+                   uint16_t server_port, uint64_t now_ms);
 /* The game sends to a peer: the routes a wrapped copy takes (TUN_VIA_SERVER, TUN_VIA_RELAY
  * with *relay its index; 0: none), with *flags set to what this side tells the peer (bit 0:
  * its direct packets reach us). */

@@ -514,6 +514,7 @@ static float catchup_for_kart(void *kart) {
     return 0;
 }
 
+#include "blower.h"
 typedef int (ABI *ExhaustState)(void *);
 static ExhaustState native_exhaust_state;
 /* Native exhaust update copies this result to its replicated next-state field. */
@@ -522,6 +523,7 @@ static int ABI exhaust_state(void *self) {
     void *effects=race_handle((void **)((char *)self+0x18));
     void *entity=effects ? ptr(effects,0x18) : NULL;
     if (!entity) return state;
+    blower_exhaust(entity,state);
     for (unsigned i=0;i<8;++i) if (ai_physics[i].entity==entity &&
         registered_ai_level(ai_physics[i].kart)>=0) {
         const uint64_t now=runtime_ai_catchup_now();
@@ -913,6 +915,31 @@ static void wall_sent(void *kart, void *entity) {
     s->frame=(unsigned)integer(*timestep_clock,0x10);
 }
 
+/* State 2 is the airborne part of a hop. Authority also covers bots and
+ * reclaimed karts, so require an active local player as in replay identify(). */
+static int neutral_local_hop(unsigned char *kart, unsigned char *entity) {
+    if (!kart || !entity || integer(kart,0xe0)!=2 || kart[0x214] || !(entity[0x3b]&1) ||
+        kart[0x34] || kart[0x35] || kart[0x36] || real(kart,0x174)!=0 ||
+        !(real(kart,0x1a0)<=0) || ptr(kart,0xa0)) return 0;
+    const float air=real(kart,0x248);
+    if (!(air>=0 && air<=.35f) || !(fabsf(real(entity,0x68))<=1000) ||
+        !(hypotf(real(entity,0x60),real(entity,0x64))<=850)) return 0;
+    void *input=ptr(entity,0x1a0), *command=input ? ptr(input,0x10) : NULL;
+    if (!command || real(command,0x68)!=0 || !player_driving(kart)) return 0;
+    void *list=racer_manager && *racer_manager ? ptr(*racer_manager,0x10) : NULL;
+    int count=list ? integer(list,12) : 0;
+    unsigned char **racers=list ? ptr(list,0x20) : NULL;
+    if (!racers || count<1 || count>8) return 0;
+    for (int i=0;i<count;++i) {
+        unsigned char *r=racers[i];
+        if (!r || r[0x8c] || race_handle((void **)(r+0x20))!=entity) continue;
+        void *player=race_handle((void **)(r+0x10));
+        return player && (unsigned)integer(player,0x20)<8;
+    }
+    return 0;
+}
+static _Thread_local void *neutral_hop_kart;
+
 /* e46250 reads the per-kart boost contribution and its native speed limits.
  * Scale all three for this call, then restore them; reserves never change. */
 static void ABI kart_motion(void *kart, void *data, void *velocity) {
@@ -995,7 +1022,11 @@ static void ABI kart_motion(void *kart, void *data, void *velocity) {
     float met[2];
     if (level<0) frame_velocity_record(kart,data);
     const int altered=level<0 && wall_contact(kart,data,met);
+    void *saved_hop=neutral_hop_kart;
+    neutral_hop_kart=level<0 && !altered && entity==data && kart_motion_dt>0 && isfinite(kart_motion_dt) &&
+                     neutral_local_hop(kart,entity) ? kart : NULL;
     native_kart_motion(kart, data, velocity);
+    neutral_hop_kart=saved_hop;
     /* e46250 keeps the velocity it began with (+0xcc): the wall check (0xe91ee2) takes the boosts by it */
     if (altered) memcpy((unsigned char *)kart+0xcc,met,sizeof met);
     if (level<0) wall_sent(kart,data);
@@ -2393,6 +2424,15 @@ static void ABI scaled_clock_timestep(TimestepRegisters *r) {
     if (!timestep_clock || clock!=*timestep_clock) return;
     const float ticks=real(clock,0x18)*8192, scale=real(clock,0x2c);
     const float largest=(274.f/8192*scale)*8192;
+    if (ticks*scale>=274 && runtime_crossworld_starting()) {
+        /* As the karts of a Crossworld race come down on the grid no frame is longer than the PS4's: the game lets them
+         * last 0.1 s, and after loading seven tracks some do. */
+        const float dt=274.f/8192;
+        memcpy((char *)clock+0x24,&dt,sizeof dt);
+        scaled_clock_step.valid=0;
+        r->rax=(uint32_t)(dt*8192); r->resume+=4;
+        return;
+    }
     if (fabsf(real(clock,0x34))>5e-7f || !(ticks>=9 && ticks<273) || ticks!=floorf(ticks) ||
         !(scale>=0) || !(largest<2147483648.f)) {
         scaled_clock_step.valid=0; return;
@@ -2573,6 +2613,27 @@ native:
     return 0;
 }
 static void ABI ground_speed_project(TimestepRegisters *r) {
+    /* Both checked lateral paths load the temporary right vector from
+     * rbp-0x40. On a bank the solver retains (vx*rx+vy*ry+vz*rz)*right.xy
+     * while retaining vz separately. The repeated vz term drives an idle hop
+     * sideways. Omit only that term during a neutral hop at rest or rolling
+     * backwards. Keep the original XY weights, damping and vertical impulse. */
+    if (neutral_hop_kart && (void *)r->r14==neutral_hop_kart && r->rbp &&
+        !ground_speed_pending && r->ymm[8][0]==0 && r->ymm[0][0]<=50.f &&
+        r->ymm[0][0]>=-850.f) {
+        float right[3];
+        memcpy(right,(const void *)(r->rbp-0x40),sizeof right);
+        const float len2=right[0]*right[0]+right[1]*right[1]+right[2]*right[2];
+        if (fabsf(len2-1)<.002f && fabsf(right[2])>.0001f) {
+            const float zero=0;
+            memcpy((void *)(r->rbp-0x38),&zero,sizeof zero);
+            static _Thread_local int reported;
+            if (!reported && fabsf(right[2])>.05f) {
+                reported=1;
+                puts("Native kart: neutral banked hop corrected");
+            }
+        }
+    }
     motion_lateral_cap=r->rsi ? 1 : fmaxf(1,r->ymm[3][0]);
     if(ground_speed_pending) {
         r->ymm[0][0]=ground_speed_output;

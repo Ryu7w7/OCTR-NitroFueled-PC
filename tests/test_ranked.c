@@ -27,6 +27,8 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
 static char sent_target[256], sent_body[1024];
 static int sent;
 static int transfer_status = 200;
+static const char *post_replies[RANKED_RETRIES];
+static int start_new_race_at;
 static char transfer_reply[16384] = "{\"status\":\"resolved\",\"race\":7,\"delta\":45,\"mmr\":1045,\"placements\":4,\"tier\":\"Golden Wumpa\"}";
 static int tier_fetch_enabled, tier_revision, tier_gets, tier_legacy;
 static const char *status_reply = "{\"season\":2,\"enabled\":false,\"retry_after\":895}";
@@ -99,12 +101,16 @@ int runtime_ryunet_transfer(const char *method, const char *target, const void *
     }
     assert(!strcmp(method, "POST"));
     assert(max_reply == 16384);
+    assert(size == strlen(data));
+    if (sent && post_replies[0]) assert(!strcmp(sent_body, data));
     snprintf(sent_target, sizeof sent_target, "%s", target);
     snprintf(sent_body, sizeof sent_body, "%s", (const char *)data);
+    const char *answer = sent < RANKED_RETRIES && post_replies[sent] ? post_replies[sent] : transfer_reply;
     ++sent;
-    *reply = malloc(strlen(transfer_reply) + 1);
+    if (sent == start_new_race_at) runtime_ranked_race_begin();
+    *reply = malloc(strlen(answer) + 1);
     assert(*reply);
-    strcpy(*reply, transfer_reply);
+    strcpy(*reply, answer);
     *reply_size = strlen(*reply);
     return transfer_status;
 }
@@ -234,6 +240,8 @@ static struct ranked_outbox *make_outbox(void) {
 
 static void reset(void) {
     runtime_ranked_race_begin();
+    memset(post_replies, 0, sizeof post_replies);
+    start_new_race_at = 0;
     sent = 0;
 }
 
@@ -268,6 +276,25 @@ static void test_guest_pending_then_delta(void) {
     ranked_sender(make_outbox());
     assert(sent == RANKED_RETRIES + 1);
     assert(runtime_ranked_result_copy(&result) && result.delta == 30 && result.mmr == 1030);
+}
+
+static void test_migrated_pending_then_score(void) {
+    int span = 0;
+    for (int i = 1; i < RANKED_RETRIES; ++i)
+        span += ranked_retry_delay_ms(i, 1, 0);
+    assert(span > 12000 && RANKED_RETRIES == 8);
+    assert(ranked_retry_delay_ms(1, 1, 0) == 300);
+    assert(ranked_retry_delay_ms(1, 0, 0) == 3000);
+    assert(ranked_retry_delay_ms(2, 1, 1) == 1000);
+
+    reset();
+    post_replies[0] = "{\"status\":\"pending\",\"finish_ticks\":\"v1;1=930;2=940\"}";
+    post_replies[1] = "{\"status\":\"resolved\",\"mode\":0,\"delta\":-25,\"delta_applied\":-18,"
+        "\"ranked\":false,\"placements\":3,\"finish_ticks\":\"v1;1=930;2=940\"}";
+    ranked_sender(make_outbox());
+    struct runtime_ranked_result r;
+    assert(sent == 2 && runtime_ranked_result_copy(&r));
+    assert(!r.ranked && r.delta == -18 && r.placements == 3 && r.finish_count == 2);
 }
 
 static void test_room_change_clears_the_card(void) {
@@ -434,6 +461,90 @@ static void test_result_snapshot(void) {
     runtime_ranked_race_begin();
 }
 
+static void test_display_finishes(void) {
+    struct runtime_ranked_result r={0};
+    const char *wrong[]={"","v1;","v1;2=3;","v1;1=0","v1;0=1","v1;9=-1","v1;4=8;4=9",
+        "v1;12=34x","v1;1=2147483648","v1;18446744073709551616=1",
+        "v1;1=1;2=2;3=3;4=4;5=5;6=6;7=7;8=8;9=9"};
+    for (size_t i=0;i<sizeof wrong/sizeof wrong[0];++i) {
+        snprintf(transfer_reply,sizeof transfer_reply,"{\"finish_ticks\":\"%s\"}",wrong[i]);
+        assert(!read_display_finishes(transfer_reply,&r) && !r.finish_count);
+    }
+    assert(read_display_finishes("{\"finish_ticks\":\"v1;1=1;2=2;3=3;4=4;5=5;6=6;7=7;8=8\"}",&r)==8);
+    session_mode=0;
+    session_room=42;
+    const char *states[]={"pending","void","resolved"};
+    for (int i=0;i<3;++i) {
+        reset();
+        snprintf(transfer_reply,sizeof transfer_reply,
+            "{\"status\":\"%s\",\"finish_ticks\":\"v1;1844186030=1607113;1826982285=1734278\",\"delta\":15}",states[i]);
+        ranked_sender(make_outbox());
+        assert(runtime_ranked_result_copy(&r)==(i==2));
+        assert(r.finish_count==2 && r.finishes[0].pid==1844186030 && r.finishes[1].ticks==1734278);
+        assert(!strstr(sent_body,"1607113") && !strstr(sent_body,"1734278"));
+        session_room=43;
+        assert(!runtime_ranked_result_copy(&r) && !r.finish_count);
+        session_room=42;
+        session_mode=1;
+        assert(!runtime_ranked_result_copy(&r) && !r.finish_count);
+        session_mode=0;
+        struct ranked_outbox *old=make_outbox();
+        runtime_ranked_race_begin();
+        ranked_sender(old);
+        assert(!runtime_ranked_result_copy(&r) && !r.finish_count);
+    }
+}
+
+static void test_late_finish_evidence(void) {
+    const char *resolved = "{\"status\":\"resolved\",\"mode\":0,\"delta\":25,\"mmr\":1045,"
+        "\"tier\":\"Golden Wumpa\",\"finish_pending\":true,\"finish_ticks\":\"v1;1=930;2=940\"}";
+    const char *waiting = "{\"status\":\"pending\"}";
+    const char *voided = "{\"status\":\"void\",\"finish_pending\":true}";
+    struct runtime_ranked_result r;
+    reset();
+    post_replies[0] = resolved;
+    post_replies[1] = waiting; /* stale score state cannot undo the resolved delta */
+    post_replies[2] = "{\"status\":\"resolved\",\"delta\":-10,\"finish_ticks\":\"v1;2=940\"}";
+    ranked_sender(make_outbox());
+    assert(sent == 3 && runtime_ranked_result_copy(&r) && r.delta == 25 && r.mmr == 1045);
+    assert(r.finish_count == 1 && r.finishes[0].pid == 2 && !r.finishes[1].pid);
+
+    reset();
+    post_replies[0] = resolved;
+    post_replies[1] = "{\"status\":\"void\"}"; /* all witnesses contradicted */
+    ranked_sender(make_outbox());
+    assert(sent == 2 && runtime_ranked_result_copy(&r) && r.delta == 25 && !r.finish_count);
+
+    reset();
+    post_replies[0] = voided;
+    post_replies[1] = "{\"status\":\"void\",\"finish_pending\":false,\"finish_ticks\":\"v1;3=1777\"}";
+    ranked_sender(make_outbox());
+    assert(sent == 2 && !runtime_ranked_result_copy(&r) && r.finish_count == 1 && r.finishes[0].ticks == 1777);
+    assert(!strstr(sent_body, "1777"));
+
+    reset();
+    post_replies[0] = "{\"status\":\"void\",\"participants\":[{\"finish_pending\":true}]}";
+    ranked_sender(make_outbox());
+    assert(sent == 1 && !runtime_ranked_result_copy(&r));
+
+    reset();
+    post_replies[0] = resolved;
+    post_replies[1] = resolved;
+    start_new_race_at = 2;
+    ranked_sender(make_outbox());
+    assert(sent == 2 && !runtime_ranked_result_copy(&r) && !r.finish_count);
+
+    reset();
+    for (int i = 0; i < RANKED_RETRIES; ++i) post_replies[i] = i ? waiting : resolved;
+    ranked_sender(make_outbox());
+    assert(sent == 1 + RANKED_FINISH_POLLS && runtime_ranked_result_copy(&r) && !r.finish_count);
+    reset();
+    for (int i = 0; i < RANKED_RETRIES; ++i) post_replies[i] = i < RANKED_RETRIES - 2 ? waiting : voided;
+    ranked_sender(make_outbox());
+    assert(sent == RANKED_RETRIES && !runtime_ranked_result_copy(&r));
+    reset();
+}
+
 static void test_tier_cache_replaces_departed_players(void) {
     session_room=0;session_mode=0;tier_cache_reset(UINT64_MAX,0);
     for (int i=0;i<RANKED_TIER_MEMBERS;++i) {
@@ -470,10 +581,13 @@ int main(void) {
     test_status_refresh();
     test_resolution();
     test_guest_pending_then_delta();
+    test_migrated_pending_then_score();
     test_room_change_clears_the_card();
     test_gives_up_after_retries();
     test_rejected_report_drops_out();
     test_result_snapshot();
+    test_display_finishes();
+    test_late_finish_evidence();
     test_tier_batch_response();
     test_tier_before_first_race();
     test_best_badge();

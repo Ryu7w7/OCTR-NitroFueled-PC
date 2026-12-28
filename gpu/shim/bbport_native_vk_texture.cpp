@@ -44,15 +44,26 @@ using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 
-/// Past this much texture memory (BB_VK_TEXTURE_MB, default 1024) the textures unused longest
-/// are evicted before one is made; with none old enough it is made anyway.
-const u64 budget = [] {
+/// Past this much texture memory (BB_VK_TEXTURE_MB; by itself 1024, or two fifths of what a graphics
+/// card of its own has free, 3072 at most) the textures unused longest are evicted before one is made;
+/// with none old enough it is made anyway. A race over several tracks (runtime_crossworld.c) filled the
+/// 1024 with the first one, and each track after it came in as textures went and came back.
+u64 budget = 1024ull << 20;
+void SetBudget(const Vulkan::Instance& vulkan) {
     const char* env = std::getenv("BB_VK_TEXTURE_MB");
-    const long mb = env ? std::strtol(env, nullptr, 10) : 1024;
-    return u64(mb > 0 ? mb : 1024) << 20;
-}();
+    const long mb = env ? std::strtol(env, nullptr, 10) : 0;
+    if (mb > 0) {
+        budget = u64(mb) << 20;
+    } else if (!vulkan.IsIntegrated()) {
+        budget = std::clamp<u64>(vulkan.GetTotalMemoryBudget() / 5 * 2, 1024ull << 20, 3072ull << 20);
+    }
+    std::printf("Native Vulkan: up to %llu MiB of textures\n", (unsigned long long)(budget >> 20));
+}
 constexpr u64 MaxTextureBytes = 256ull << 20; // a single guest image larger than this is skipped
 constexpr u64 EvictAfter = 300;                // submissions unused before a texture may go
+constexpr u64 EvictRoom = 8ull << 20;          // room made at once for the textures that come after
+constexpr u64 AheadAfter = 1500;               // submissions unused before one goes ahead of need...
+constexpr u64 AheadEvery = 64;                 // ...looked for this often (submissions)
 constexpr u64 PageBits = 12;                   // the page manager's pages
 
 const Vulkan::Instance* instance = nullptr;
@@ -85,6 +96,7 @@ std::unordered_map<u64, VkSampler> samplers;
 std::unordered_set<u64> warned;             // T# keys logged as not converted
 
 std::atomic<u64> total_bytes{0}, uploads_done{0}, uploads_pending{0}, upload_batches{0};
+std::atomic<u64> made{0}, made_bytes{0}; // since the start
 std::atomic<u64> unsupported{0}, unreadable{0}, over_budget{0}, failed{0}, evicted{0}, remade{0};
 
 bool Read(u64 address, void* out, std::size_t size) {
@@ -997,19 +1009,35 @@ void WatchPages(u64 base, u64 size) {
     flush();
 }
 
-/// One fewer watched thing on those pages; pages with none lose our watch.
+/// One fewer watched thing on those pages; pages with none lose our watch, a run of them at a time
+/// (page by page, a texture of 1 MB was 256 protection calls).
 void UnwatchPages(u64 base, u64 size) {
     const u64 first = base >> PageBits, last = (base + size - 1) >> PageBits;
+    u64 run = 0, run_start = 0;
+    auto flush = [&] {
+        if (run) {
+            BbMem::Watch(run_start << PageBits, run << PageBits, false);
+            run = 0;
+        }
+    };
     for (u64 p = first; p <= last; ++p) {
         const auto it = page_watches.find(p);
         if (it == page_watches.end() || --it->second.textures) {
+            flush();
             continue;
         }
-        if (it->second.watched) {
-            BbMem::Watch(p << PageBits, u64(1) << PageBits, false);
-        }
+        const bool ours = it->second.watched;
         page_watches.erase(it);
+        if (!ours) {
+            flush();
+            continue;
+        }
+        if (!run) {
+            run_start = p;
+        }
+        ++run;
     }
+    flush();
 }
 
 void AnyWatched() {
@@ -1074,29 +1102,55 @@ void Retire(std::unique_ptr<Texture> texture) {
     host.retire(t);
 }
 
-/// Evicts the textures unused longest until `need` more bytes fit the budget (those unused for
-/// EvictAfter submissions and uploaded only).
-void Evict(u64 need, u64 now) {
-    std::vector<std::pair<u64, u64>> old; // last use, key
+/// Whether a texture may go: uploaded, and unused for `after` submissions.
+bool Idle(u64 key, const Texture& t, u64 after, u64 now) {
+    if (!t.ready.load(std::memory_order_acquire) || !t.image || t.last_used + after >= now) {
+        return false;
+    }
+    const auto next = replacements.find(key);
+    return next == replacements.end() || next->second->ready.load(std::memory_order_acquire);
+}
+
+/// The textures that may go, the one unused longest first: last use, key.
+std::vector<std::pair<u64, u64>> IdleTextures(u64 after, u64 now) {
+    std::vector<std::pair<u64, u64>> old;
     for (const auto& [key, t] : textures) {
-        const auto next = replacements.find(key);
-        if (t->ready.load(std::memory_order_acquire) && t->image && t->last_used + EvictAfter < now &&
-            (next == replacements.end() || next->second->ready.load(std::memory_order_acquire))) {
+        if (Idle(key, *t, after, now)) {
             old.emplace_back(t->last_used, key);
         }
     }
     std::sort(old.begin(), old.end());
-    for (const auto& [used, key] : old) {
-        if (total_bytes.load() + need <= budget) {
-            break;
+    return old;
+}
+
+void EvictOne(u64 key) {
+    if (const auto next = replacements.find(key); next != replacements.end()) {
+        Retire(std::move(next->second));
+        replacements.erase(next);
+    }
+    Retire(std::move(textures.at(key)));
+    textures.erase(key);
+    evicted.fetch_add(1, std::memory_order_relaxed);
+}
+
+/// Evicts the textures unused longest until `need` more bytes fit the budget (those unused for
+/// EvictAfter submissions and uploaded only). Finding them looks at every texture: where a track
+/// comes in with hundreds of new ones, once for a few of them, and not again in a submission
+/// where none was left.
+void Evict(u64 need, u64 now) {
+    static u64 none_left = ~u64(0);
+    if (none_left == now) {
+        return;
+    }
+    const u64 room = need + EvictRoom;
+    for (const auto& [used, key] : IdleTextures(EvictAfter, now)) {
+        if (total_bytes.load() + room <= budget) {
+            return;
         }
-        if (const auto next = replacements.find(key); next != replacements.end()) {
-            Retire(std::move(next->second));
-            replacements.erase(next);
-        }
-        Retire(std::move(textures.at(key)));
-        textures.erase(key);
-        evicted.fetch_add(1, std::memory_order_relaxed);
+        EvictOne(key);
+    }
+    if (total_bytes.load() + need > budget) {
+        none_left = now;
     }
 }
 } // namespace
@@ -1389,6 +1443,7 @@ void Realize(Job& job) {
 
 void Init(const Vulkan::Instance& vulkan) {
     instance = &vulkan;
+    SetBudget(vulkan);
     anisotropy = vulkan.IsAnisotropicFilteringSupported();
     const auto chain = vulkan.GetPhysicalDevice()
                            .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features>();
@@ -1529,6 +1584,8 @@ const Texture* Get(const std::uint32_t* tsharp) {
     tex.format = l.format;
     tex.bytes = bytes;
     total_bytes.fetch_add(bytes, std::memory_order_relaxed);
+    made.fetch_add(1, std::memory_order_relaxed);
+    made_bytes.fetch_add(bytes, std::memory_order_relaxed);
 
     // read, made and untiled on the upload thread (Realize, Plan, DetileInto): the capture thread,
     // which the game waits for, took up to 70 ms where a race started with new textures
@@ -1608,6 +1665,41 @@ VkSampler Sampler(const std::uint32_t ss[4], bool compare, bool depth) {
         return samplers[key] = VK_NULL_HANDLE;
     }
     return samplers[key] = sampler;
+}
+
+void Collect() {
+    if (!host.retire || !budget) {
+        return;
+    }
+    static std::vector<std::pair<u64, u64>> old; // as IdleTextures, the next to go last
+    static u64 looked = 0;
+    const u64 now = host.serial(), full = budget - budget / 8;
+    if (total_bytes.load(std::memory_order_relaxed) <= full) {
+        old.clear();
+        return;
+    }
+    if (old.empty()) {
+        if (now - looked < AheadEvery) {
+            return;
+        }
+        looked = now;
+        old = IdleTextures(AheadAfter, now);
+        std::reverse(old.begin(), old.end());
+    }
+    for (int gone = 0; gone < 2 && !old.empty();) {
+        const u64 key = old.back().second;
+        old.pop_back();
+        // used, or gone, since it was looked for
+        if (const auto it = textures.find(key); it != textures.end() && Idle(key, *it->second, AheadAfter, now)) {
+            EvictOne(key);
+            ++gone;
+        }
+    }
+}
+
+void Made(std::uint64_t* count, std::uint64_t* bytes) {
+    *count = made.load(std::memory_order_relaxed);
+    *bytes = made_bytes.load(std::memory_order_relaxed);
 }
 
 Stats GetStats() {

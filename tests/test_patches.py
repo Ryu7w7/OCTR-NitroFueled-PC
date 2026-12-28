@@ -282,6 +282,98 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(len(bytes.fromhex(patches.THEME_SIGNATURE.replace(' ', ''))), 14)
 
 
+class GrandPrixEndTests(unittest.TestCase):
+    """The Grand Prix's end, which the server announces, answered by the game's own function."""
+
+    def elf(self):
+        head, tail = (bytes.fromhex(s.replace('??', '00').replace(' ', '')) for s in patches.GP_END_SIGNATURES)
+        code = head + b'\x90' * (0xfb20b0 - 0xfb2001 - len(head)) + tail
+        return tiny_elf(b'\0' + code + b'\0' * 16, vaddr=0xfb2000)
+
+    def test_without_a_date_the_game_stays_as_it_is(self):
+        for value in ('', '0', 'soon', '-5', str(1 << 31)):
+            with patch.dict('os.environ', {'BB_GP_END': value}):
+                self.assertEqual(patches.gp_end_patches(), [])
+
+    def test_the_date_is_the_answer_for_the_gauge_only(self):
+        elf = self.elf()
+        with patch.dict('os.environ', {'BB_GP_END': '1801353600'}):      # 2027-01-31 00:00 UTC
+            writes = compile_external(patches.gp_end_patches(), eboot_segments(elf), elf)
+        (start, code), (end, nops) = writes
+        self.assertEqual((start, end), (0xfb2001, 0xfb20b0))
+        self.assertEqual(len(code), 18)                 # up to mov eax,esi, where the other kinds go on
+        self.assertEqual(code[:8], bytes.fromhex('4989fe83fe07750a'))
+        self.assertEqual(start + 8 + code[7], start + len(code))
+        self.assertEqual(int.from_bytes(code[9:13], 'little'), 1801353600)
+        leave = start + len(code) + int.from_bytes(code[14:18], 'little', signed=True)
+        self.assertEqual(leave, 0xfb20bd)               # add rsp,18h; the pops; ret
+        self.assertEqual(elf[elf.index(bytes.fromhex('4c89f04883c418')) + 3:][:4], bytes.fromhex('4883c418'))
+        self.assertEqual(nops, bytes.fromhex('0f1f40000f1f40006690'))
+
+
+class NitroBarTests(unittest.TestCase):
+    """With every reward won the gauge stays full: the next reward's points are the most there is, not 0."""
+
+    def test_the_next_rewards_points(self):
+        (_, _, meta), = patches.nitro_bar_patches()
+        line, = meta.iter('Line')
+        code, at = bytes.fromhex(line.get('Signature')), int(line.get('Address'), 0) - 0x400000
+        shift = int(line.get('SignatureOffset'), 0)
+        self.assertEqual(code[12:shift], bytes.fromhex('41c784249c000000'))    # mov dword [r12+0x9c], ...
+        elf = tiny_elf(b'\0' + code + b'\0' * 16, vaddr=at - shift - 1)
+        self.assertEqual(patches.locate(line, at, elf), at)
+        self.assertEqual(int.from_bytes(patches.encode(line), 'little', signed=True), 2 ** 31 - 1)
+
+
+class LapEventTests(unittest.TestCase):
+    """The lap message goes with the game's delivery guarantee: a lost packet left racers without finishing."""
+
+    def test_the_guarantee_argument(self):
+        (_, _, meta), = patches.lap_event_patches()
+        line, = meta.iter('Line')
+        code, at = bytes.fromhex(line.get('Signature')), int(line.get('Address'), 0) - 0x400000
+        shift = int(line.get('SignatureOffset'), 0)
+        self.assertEqual(code[shift:shift + 2], bytes.fromhex('31c9'))              # xor ecx,ecx: no guarantee
+        self.assertEqual(patches.encode(line), bytes.fromhex('b101'))               # mov cl,1
+        elf = tiny_elf(b'\0' + code + b'\0' * 16, vaddr=at - shift - 1)
+        self.assertEqual(patches.locate(line, at, elf), at)
+        self.assertEqual(compile_external(patches.lap_event_patches(), eboot_segments(elf), elf), [(at, b'\xb1\x01')])
+
+
+class FillUpTests(unittest.TestCase):
+    """Nitro Fill Up without a network config: allowed once the server announces the Grand Prix's end."""
+
+    def test_only_with_the_servers_date(self):
+        for value in ('', '0', 'soon'):
+            with patch.dict('os.environ', {'BB_GP_END': value}):
+                self.assertEqual(patches.fill_up_patches(), [])
+
+    def test_the_four_checks_ignore_the_missing_config(self):
+        # (where the site starts, what follows its new jump: where it must land)
+        asked = {0xb39968: 0xb3997a, 0x1105506: 0x110552c, 0x9c07ee: 0x9c0904, 0xaa2b34: 0xaa2b4f}
+        with patch.dict('os.environ', {'BB_GP_END': '1801353600'}):
+            (_, _, meta), = patches.fill_up_patches()
+        lines = list(meta.iter('Line'))
+        self.assertEqual(len(lines), len(asked))
+        for line, (at, target) in zip(lines, asked.items()):
+            self.assertEqual(int(line.get('Address'), 0) - 0x400000, at)
+            code = bytes(0 if b == '??' else int(b, 16) for b in line.get('Signature').split())
+            start = at - int(line.get('SignatureOffset'), 0)
+            elf = tiny_elf(b'\0' + code + b'\0' * 16, vaddr=start - 1)
+            self.assertEqual(patches.locate(line, at, elf), at)
+            new = patches.encode(line)
+            self.assertIn(new[0], (0xeb, 0xe9))                 # an unconditional jump
+            self.assertEqual(at + len(new) + int.from_bytes(new[1:], 'little', signed=True), target)
+
+    def test_every_mode_has_its_picture(self):
+        # drawn by the overlay beside the mode's name; they are not in the repository, and without them the name is alone
+        folder = Path(patches.__file__).resolve().parent / 'tacho_card' / 'modos'
+        if not folder.is_dir():
+            self.skipTest('the mode pictures are not in this checkout')
+        for name in ('normal', 'itemless', 'battle', 'nsane', 'elimination', 'crossworld'):
+            self.assertEqual((folder / f'{name}.png').read_bytes()[:4], b'\x89PNG', name)
+
+
 class GamePatchTests(unittest.TestCase):
     def test_blur_keeps_camera_call_for_live_shader_switching(self):
         found = external_patches(ROOT / 'patches')

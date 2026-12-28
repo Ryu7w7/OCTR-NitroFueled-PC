@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "bbport_write_log.h"
+#include "bbport_d3d11.h"
 #include "bbport_free_check.h"
 
 #include <array>
@@ -122,6 +123,7 @@ extern "C" void bbgpu_dump_guest_writes(void* ucontext) {
                                   std::uint64_t(g[REG_RSI]), std::uint64_t(g[REG_RDI]),
                                   std::uint64_t(g[REG_R14]), std::uint64_t(g[REG_R15])};
 #endif
+    BbD3d11::NoteCrash();
     BbFreeCheck::DumpAtFault(regs[0], regs[6]);
     if (Mode() == 0) {
         return;

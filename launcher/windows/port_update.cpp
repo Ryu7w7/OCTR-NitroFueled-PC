@@ -77,6 +77,9 @@ Version ParseVersion(const std::string& text) {
             describe = j > hex && j == suffix.size();
         }
         v.stage = describe ? 2 : 0;
+        if (!describe && suffix.rfind("-test", 0) == 0 && suffix.size() > 5 && suffix.size() <= 10 &&
+            std::all_of(suffix.begin() + 5, suffix.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+            v.test = std::stoi(suffix.substr(5));
     }
     return v;
 }
@@ -86,7 +89,8 @@ bool IsNewer(const Version& a, const Version& b) {
     if (b.major != a.major) return b.major > a.major;
     if (b.minor != a.minor) return b.minor > a.minor;
     if (b.patch != a.patch) return b.patch > a.patch;
-    return b.stage > a.stage;
+    if (b.stage != a.stage) return b.stage > a.stage;
+    return b.test > a.test;
 }
 
 // --- a small JSON reader (the release answer) ----------------------------------------------
@@ -339,6 +343,15 @@ std::optional<Release> ParseRelease(const std::string& json) {
     return std::nullopt;
 }
 
+std::string TestChannel(const Version& version, const std::string& text) {
+    if (!version.valid || version.test <= 0) return {};
+    const size_t a = text.find_first_not_of(" \t\r\n"), b = text.find_last_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    const std::string url = text.substr(a, b - a + 1);
+    const bool plain = std::all_of(url.begin(), url.end(), [](unsigned char c) { return c > ' ' && c < 0x7f; });
+    return plain && url.size() < 1000 && url.rfind("https://", 0) == 0 ? url : std::string{};
+}
+
 // --- which files an update writes ------------------------------------------------------------
 
 namespace {
@@ -359,7 +372,7 @@ bool IsProtected(const fs::path& relative) {
         // out/aerolib.inl is the package's (the symbol names it ships); the rest of out/ is generated.
         if (first == "out") return !(parts.size() == 2 && parts[1] == "aerolib.inl");
         // The player's data, the update's own work folder and game dumps kept next to the port.
-        static const char* const kFolders[] = {"user", "backups", "dlc", "logs", "update"};
+        static const char* const kFolders[] = {"data", "user", "backups", "dlc", "logs", "update"};
         for (const char* folder : kFolders)
             if (first == folder) return true;
         return first.rfind("cusa", 0) == 0;
@@ -383,6 +396,26 @@ std::vector<fs::path> PackageFiles(const fs::path& package) {
     }
     std::sort(files.begin(), files.end());
     return files;
+}
+
+fs::path LongPath(const fs::path& path) {
+    const std::wstring given = path.wstring();
+    if (given.rfind(L"\\\\?\\", 0) == 0) return path;
+    const DWORD need = GetFullPathNameW(given.c_str(), 0, nullptr, nullptr);
+    if (!need) return path;
+    std::wstring full(need, L'\0');
+    const DWORD got = GetFullPathNameW(given.c_str(), need, full.data(), nullptr);
+    if (!got || got >= need) return path;
+    full.resize(got);
+    if (full.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + full.substr(2));
+    return fs::path(L"\\\\?\\" + full);
+}
+
+std::string LastLine(const std::string& output) {
+    const size_t end = output.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos) return {};
+    const size_t before = output.find_last_of("\r\n", end);
+    return output.substr(before == std::string::npos ? 0 : before + 1, end - (before == std::string::npos ? 0 : before + 1) + 1);
 }
 
 std::string Install(const fs::path& package, const fs::path& port, const fs::path& rollback) {

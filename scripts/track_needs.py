@@ -159,3 +159,4 @@ NEEDS = {
         'textures/normalmap,textures@!vfx!distortion!fxt_distort_normal_default`tga,111.igz',
     ),
 }
+NEEDS['neo_cortex_city'] = NEEDS['neo_bowser_city']     # the same track, its id renamed (track_content.RENAMED)

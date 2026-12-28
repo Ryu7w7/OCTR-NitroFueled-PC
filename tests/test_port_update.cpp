@@ -52,6 +52,29 @@ static void Versions() {
     CHECK(!IsNewer(ParseVersion("v0.5.2-3-gabc1234-windows"), ParseVersion("v0.5.2")));
     CHECK(IsNewer(ParseVersion("v0.5.3-prueba-windows"), ParseVersion("v0.5.3")));
     CHECK(!IsNewer(ParseVersion("unknown"), ParseVersion("v0.5.3")));
+    // Numbered test builds come one after the other, all before the release.
+    CHECK(ParseVersion("v0.9.11-test3-windows").test == 3 && ParseVersion("v0.9.11-test3-windows").stage == 0);
+    CHECK(ParseVersion("v0.9.11-test").test == 0 && ParseVersion("v0.9.11-testing2").test == 0);
+    CHECK(ParseVersion("v0.9.11-test123456").test == 0 && ParseVersion("v0.9.11-test99999").test == 99999);
+    CHECK(ParseVersion("v0.9.11-rc4").test == 0 && ParseVersion("v0.9.11").test == 0);
+    CHECK(ParseVersion("v0.9.11-3-gabc1234").test == 0);
+    CHECK(IsNewer(ParseVersion("v0.9.11-test2-windows"), ParseVersion("v0.9.11-test3")));
+    CHECK(IsNewer(ParseVersion("v0.9.11-test9-windows"), ParseVersion("v0.9.11-test10")));
+    CHECK(!IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.11-test3")));
+    CHECK(!IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.11-test2")));
+    CHECK(IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.11")));
+    CHECK(!IsNewer(ParseVersion("v0.9.11-windows"), ParseVersion("v0.9.11-test3")));
+    CHECK(IsNewer(ParseVersion("v0.9.11-test3-windows"), ParseVersion("v0.9.12-test1")));
+}
+
+/// Only a numbered test build follows the address its package carries.
+static void Channel() {
+    const std::string url = "https://tests.example/a/latest.json";
+    CHECK(TestChannel(ParseVersion("v0.9.11-test2-windows"), url + "\r\n") == url);
+    for (const char* v : {"v0.9.11", "v0.9.11-windows", "v0.9.11-3-gabc1234-windows", "v0.9.11-rc1", "unknown", ""})
+        CHECK(TestChannel(ParseVersion(v), url).empty());
+    for (const char* text : {"", " \n", "http://tests.example/a.json", "https://a/b c", "https://a/b\nhttps://c/d", "file:///c:/x"})
+        CHECK(TestChannel(ParseVersion("v0.9.11-test2"), text).empty());
 }
 
 static void Releases() {
@@ -91,11 +114,15 @@ static void Protected() {
     for (const char* p : {"bbport.ini", "launcher.ini", "ryunet_online.key", "patches.json", "BBPORT.INI",
                           "user/savedata/1/x.bin", "backups/saves-1/a", "dlc/a.pkg", "logs/x.log", "update/x.zip",
                           "out/eboot.elf", "out/patches.bin", "CUSA13795-1.21/eboot.bin", "last_run_Ryu.log",
-                          "last_run.log", "../escape.txt", "ryunet_join.txt"})
+                          "last_run.log", "../escape.txt", "ryunet_join.txt",
+                          // 1.0.0: the player's folder (scripts/data_folder.py)
+                          "data/bbport.ini", "data/user/savedata/1/x.bin", "DATA/mods/m/mod.json"})
         CHECK(IsProtected(fs::path(reinterpret_cast<const char8_t*>(p))));
     for (const char* p : {"bin/sacredfire.exe", "bin/VERSION", "python/python.exe", "scripts/patches.py",
                           "patches/CrashTeamRacing.xml", "out/aerolib.inl", "run.py", "bbport.default.ini",
-                          "LEEME.txt", "art/menu.png"})
+                          "LEEME.txt", "art/menu.png",
+                          // 1.0.0: the program in app\, replaced whole
+                          "app/run.py", "app/bin/sacredfire.exe", "app/patches/CrashTeamRacing.xml"})
         CHECK(!IsProtected(fs::path(reinterpret_cast<const char8_t*>(p))));
 }
 
@@ -137,10 +164,41 @@ static void InstallRoundTrip() {
     fs::remove_all(base);
 }
 
-// --live [download]: asks GitHub for the latest release (and downloads its ZIP into %TEMP%).
-static int Live(bool download) {
+static void LongFolders() {
+    CHECK(LastLine("Traceback (most recent call last):\r\n  File \"<string>\"\r\nOSError: [Errno 28] No space left\r\n\r\n") ==
+          "OSError: [Errno 28] No space left");
+    CHECK(LastLine("one line") == "one line");
+    CHECK(LastLine("\n \n").empty());
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    CHECK(LongPath(L"C:/a/b").wstring() == L"\\\\?\\C:\\a\\b");
+    CHECK(LongPath(LongPath(L"C:/a/b")) == LongPath(L"C:/a/b"));
+    CHECK(LongPath(L"\\\\server\\share\\x").wstring() == L"\\\\?\\UNC\\server\\share\\x");
+    // A port whose folder leaves the package's deepest files past 260 characters, installed and cleaned.
+    const fs::path base = LongPath(fs::path(tmp) / L"port-update-long");
+    fs::remove_all(base);
+    const fs::path port = base / std::wstring(100, L'x') / std::wstring(80, L'y'), dir = port / L"data" / L"update";
+    // This form takes no "/", as the names the package is read with.
+    const fs::path deep = fs::path(L"scripts/widescreen_data/ultrawide-21x9/payloads/2560/"
+                                   L"juicedomain_startscreen.pak/520.delta.json").make_preferred();
+    Write(dir / L"staging" / L"package" / deep, "new");
+    Write(port / deep, "old");
+    CHECK((port / deep).wstring().size() > 260);
+    CHECK(PackageFiles(dir / L"staging" / L"package").size() == 1);
+    CHECK(Install(dir / L"staging" / L"package", port, dir / L"rollback").empty());
+    CHECK(Read(port / deep) == "new");
+    CHECK(Read(dir / L"rollback" / deep) == "old");
+    std::error_code ec;
+    fs::remove_all(dir / L"staging", ec);
+    CHECK(!ec && !fs::exists(dir / L"staging"));
+    fs::remove_all(base, ec);
+    CHECK(!ec && !fs::exists(base));
+}
+
+// --live [download] [address]: asks GitHub (or a test channel) for the latest release (and downloads its ZIP into %TEMP%).
+static int Live(bool download, const std::string& channel) {
     std::string error;
-    const std::string url = std::string("https://api.github.com/repos/") + kRepo + "/releases/latest";
+    const std::string url = !channel.empty() ? channel : std::string("https://api.github.com/repos/") + kRepo + "/releases/latest";
     const auto body = FetchText(std::wstring(url.begin(), url.end()), &error);
     if (!body) {
         std::fprintf(stderr, "fetch failed: %s\n", error.c_str());
@@ -168,11 +226,16 @@ static int Live(bool download) {
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::string(argv[1]) == "--live") return Live(argc > 2);
+    if (argc > 1 && std::string(argv[1]) == "--live") {
+        const bool download = argc > 2 && std::string(argv[2]) == "download";
+        return Live(download, argc > (download ? 3 : 2) ? argv[download ? 3 : 2] : "");
+    }
     Versions();
+    Channel();
     Releases();
     Protected();
     InstallRoundTrip();
+    LongFolders();
     if (failures) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

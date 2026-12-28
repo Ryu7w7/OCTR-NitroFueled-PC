@@ -39,19 +39,19 @@ COMPONENTS = {
     'dlss': [('bin/nvngx_dlss.dll', 58956912, 'd00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e')],
     'dxc': [('bin/dxc/dxc.exe', 1359640, 'aa7965b3763d9c710baaa5a28cedcc633449962a75d1391d161a85304a41b3e2'),
             ('bin/dxc/dxcompiler.dll', 22274872, '0689e2fee0a1c9df8662a59680469f24e2a3ad7ce6bbbcc9284f7a83172bfc59')],
-    'content-usa': [('content/packs/octr-content-usa-1.5.7.zip', 398178772,
-                     '875588dfbe6cc37570fe3cd66c58d5d254d5afdcfd71a22c8a8953cde6b63988')],
-    'content-eu': [('content/packs/octr-content-eu-1.5.7.zip', 400257207,
-                    '9c3be7ebc6a94e04210c7cd7180e9ba13ce82c564263ab7b5295d33148d17363')],
+    'content-usa': [('content/packs/octr-content-usa-1.5.17.zip', 435788732,
+                     '81ad030bee7953a5f4dfc76fbdc706d1bc477928a4cea7e99083017c98da7516')],
+    'content-eu': [('content/packs/octr-content-eu-1.5.17.zip', 437801940,
+                    '8818c5071121616f7dccb76cd3408363c142a36652e8aab1e5e48a7eae170b6d')],
 }
 # Linux's own (the same names): DLSS, and the content packages.
 LINUX_COMPONENTS = {
     'dlss': [('bin/libnvidia-ngx-dlss.so.310.9.16', 59481944,
               '30982c937afed85c96b8d313323de9a650a2eec6de1bb0f714b21750f4ce98f6')],
-    'content-usa': [('content/packs/octr-content-usa-1.5.7.zip', 398178772,
-                     '875588dfbe6cc37570fe3cd66c58d5d254d5afdcfd71a22c8a8953cde6b63988')],
-    'content-eu': [('content/packs/octr-content-eu-1.5.7.zip', 400257207,
-                    '9c3be7ebc6a94e04210c7cd7180e9ba13ce82c564263ab7b5295d33148d17363')],
+    'content-usa': [('content/packs/octr-content-usa-1.5.17.zip', 435788732,
+                     '81ad030bee7953a5f4dfc76fbdc706d1bc477928a4cea7e99083017c98da7516')],
+    'content-eu': [('content/packs/octr-content-eu-1.5.17.zip', 437801940,
+                    '8818c5071121616f7dccb76cd3408363c142a36652e8aab1e5e48a7eae170b6d')],
 }
 if os.name != 'nt':
     COMPONENTS = LINUX_COMPONENTS
@@ -171,8 +171,10 @@ def ensure(name, root=ROOT, log=print, tries=2):
             if not error:
                 break
         if error:
+            progress(log, None)   # the launcher's bar goes (the error says what happened)
             log(f'Components: {title} could not be downloaded ({error})')
             return False
+    progress(log, None)   # "@progress update done": without it the bar stayed at 100 % with the game open
     log(f'Components: {title} ready')
     return True
 

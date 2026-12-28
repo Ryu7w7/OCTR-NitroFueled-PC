@@ -118,7 +118,7 @@
     "name": "win_T_multiplayers_race_TRACKNAME",
     "coins": 125,
     "target": 3,
-    "track": "t927_bakuxmas"
+    "track": "t905_custom_map"
    },
    {
     "name": "finish_first_in_multiplayers_race_CHARACTER",

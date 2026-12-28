@@ -31,6 +31,7 @@ import zlib
 from pathlib import Path
 
 from mod_components import long_path
+import arcade_crossworld
 import quit_confirmation
 
 # Searched newest first: the first archive that has a file wins.
@@ -444,6 +445,10 @@ OPTIONAL['vsc/ui/octane_mainmenu/octane_mainmenu_root.igz'] = rename(
     b'Comp__Menu_ButtonWithIcon', b'Comp__Menu_ButtonWithIcoX')
 
 
+# The Local Arcade's Crossworld button (scripts/arcade_crossworld.py): added alone, so that a menu it does not know
+# (another mod's) keeps the rest of the changes.
+ARCADE = {arcade_crossworld.ASSET: arcade_crossworld.button}
+
 # The Ready material also references this texture, normally loaded only in online
 # menus/races. Graphics must be able to open from any frontend screen.
 WIDGET_RESOURCES = {
@@ -504,7 +509,7 @@ def build(game, dest, dump, *, asset_transform=None, tracks=None, menus=True):
                         target.write_bytes(archive.read(i))
                     except OSError as error:
                         print(f'Graphics tab: diagnostic copy of {logical} not written ({error})')
-                if (low in CHANGES or low in OPTIONAL or low in WIDGET_RESOURCES) and low not in found:
+                if (low in CHANGES or low in OPTIONAL or low in ARCADE or low in WIDGET_RESOURCES) and low not in found:
                     found[low] = (archive, i, name)
         files = []
         # graphics_tab=0: no menu of the Options tab or Quit (the engine leaves them alone, so the game's own
@@ -543,6 +548,16 @@ def build(game, dest, dump, *, asset_transform=None, tracks=None, menus=True):
                     print('Graphics tab: Quit Game button in the main menu')
                 except (ValueError, KeyError, IndexError, struct.error, ImportError) as error:
                     print(f'Graphics tab: no Quit Game button ({type(error).__name__}: {error})')
+            for low, change in ARCADE.items():
+                if low not in found:
+                    continue
+                archive, i, name = found[low]
+                full, logical = archive.names[i]
+                try:
+                    files.append((full, logical, archive.infos[i][1] & ~0xFF, change(source(archive, i, name, low))))
+                    print('Graphics tab: Crossworld button in the Local Arcade')
+                except (ValueError, KeyError, IndexError, StopIteration, struct.error, ImportError) as error:
+                    print(f'Graphics tab: no Crossworld button in the Local Arcade ({type(error).__name__}: {error})')
         # The port's new tracks (scripts/track_content.py): the track lists with them, their files.
         if tracks:
             taken = {f[1].lower() for f in files}
@@ -599,7 +614,8 @@ def main():
     folder = args.out / 'graphics-tab'
     scripts = Path(__file__).resolve().parent
     digest = hashlib.sha256(b''.join((scripts / name).read_bytes() for name in
-        ('graphics_tab.py', 'graphics_widgets.py', 'igz_file.py', 'quit_confirmation.py', 'game_fixes.py'))
+        ('graphics_tab.py', 'graphics_widgets.py', 'igz_file.py', 'quit_confirmation.py', 'game_fixes.py',
+         'arcade_crossworld.py', 'racer_registry.py'))
         + track_content.digest().encode()).hexdigest()[:16]
     menus = enabled(args.settings)
     dest = folder / f'update3-{digest}-{stamp}{"" if menus else "-tracks"}.pak'

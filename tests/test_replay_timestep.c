@@ -28,6 +28,7 @@ void *rr_find_component(void *entity, void *meta) {
 void *rr_handle_object(void **slot) { return *slot; }
 void *rr_kart_of(int i, int *id) { (void)id; return i == 0 ? project_data : NULL; }
 void *rr_component(void *kart, int meta) {
+    if(kart && kart==look_kart && meta==RR_D_KART_CONTROLLER_META) return move_data;
     if(kart && kart==look_kart && meta==0x2ac44e0) return look_part;
     if(kart && kart==look_kart && meta==0x2ac49b8) return look_custom;
     if (!kart || !test_items) return NULL;
@@ -45,6 +46,13 @@ void runtime_online_mode_note_frame(void) {}
 void runtime_presence_tick(void) {}
 void runtime_tips_tick(void) {}
 void runtime_item_lead_tick(int racing_now) { (void)racing_now; }
+uint64_t runtime_stutter_clock_us(void) { return 0; }
+void runtime_stutter_note(const char *what,uint64_t us) { (void)what; (void)us; }
+void runtime_stutter_frame(const char *where) { (void)where; }
+int runtime_elimination_ghost_kart(void *entity) { (void)entity; return 0; }
+void runtime_elimination_tick(void) {}
+void runtime_floor_items_tick(void) {}
+void runtime_save_inventory_tick(void) {}
 int rr_unpack_frame(struct rr_frame *f, const struct rr_frame *p1, const struct rr_frame *p2,
                     const uint8_t **in, const uint8_t *end, int version) {
     (void)f; (void)p1; (void)p2; (void)in; (void)end; (void)version;
@@ -174,6 +182,7 @@ static void ABI blink_flags(void *node,uint32_t mask,int set) {
     uint8_t *flags=(uint8_t *)node+0x20;
     if(set) *flags|=2;else *flags&=(uint8_t)~2;
 }
+static void ABI clear_missile(void *slot,void *obj) { assert(!obj); *(void **)slot=obj; }
 static void test_departed_blink(void) {
     unsigned char entities[7][0xb8]={{0}},renders[7][0x30]={{0}},nodes[7][0x30]={{0}};
     unsigned char racers[2][0x28]={{0}},list[0x28]={0},part[0x38]={0},custom[0x110]={0};
@@ -189,18 +198,37 @@ static void test_departed_blink(void) {
     dc_kart=look_kart=entities[0];look_part=part;look_custom=custom;
     node_flags_fn *saved=game.node_flags;game.node_flags=blink_flags;
     P.pending=0;
-    departed_look(1,.1f);assert(!blink_updates);
+    move_data[0x260]=0;
+    departed_look(1,.1f);assert(!blink_updates && move_data[0x260]==1);
+    unsigned char missile[0xb8]={0},body[0x40]={0};
+    make_handle_fn *saved_handle=game.make_handle;game.make_handle=clear_missile;
+    RR_AT(missile,0x18,void *)=body;
+    void **slot=&RR_AT(missile,0xb0,void *);
+    *slot=dc_kart;
+    rr_release_departed_missile(missile);assert(*slot==dc_kart);
+    body[0x3b]=1;
+    rr_release_departed_missile(missile);assert(!*slot);
+    *slot=entities[6];rr_release_departed_missile(missile);assert(*slot==entities[6]);
+    game.make_handle=saved_handle;
     departed_look(1,.5f);assert(blink_updates==6);
     for(int i=0;i<6;++i) assert(nodes[i][0x20]==10);
     assert(nodes[6][0x20]==8); /* A normal AI or connected player never blinks. */
     departed_look(1,.6f);assert(blink_updates==6);
     departed_look(1,.9f);assert(blink_updates==12);
+    assert(move_data[0x260]==1);
     for(int i=0;i<6;++i) assert(nodes[i][0x20]==8);
     departed_look(1,1.3f);assert(blink_updates==18);
     departed_look(0,1.3f);assert(blink_updates==24); /* Restore visibility when leaving the race. */
+    assert(!move_data[0x260]);
     for(int i=0;i<7;++i) assert(nodes[i][0x20]==8);
     departed_look(1,.5f);assert(blink_updates==30);
     dc_kart=NULL;departed_look(1,.5f);assert(blink_updates==36); /* Next-race identity reset. */
+    assert(!move_data[0x260]);
+    move_data[0x260]=1;
+    dc_kart=look_kart;departed_look(1,.1f);
+    dc_kart=NULL;departed_look(1,.1f);assert(move_data[0x260]==1);
+    move_data[0x260]=0;
+    puts("PASS disconnected ghost, live targets, missile authority, rejoin and native ghost ownership");
     look_kart=look_part=look_custom=NULL;game.node_flags=saved;
     RR_AT(project_data,0x10,void *)=NULL;
 }

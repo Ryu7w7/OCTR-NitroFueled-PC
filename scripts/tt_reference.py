@@ -240,8 +240,21 @@ def export(game, out):
         blob = iga.read_entry(f, *entry[1:])
         entries = [(track + "__" + tier, filename) for index, tier in enumerate(("tropy", "oxide", "velo", "developer"))
                    for track, filename in tt_entries(blob, index)]
-    decoded = {filename: decode((game / 'ghosts' / filename).read_bytes())
-               for _, filename in entries}
+    decoded, missing = {}, {}
+    for _, filename in entries:
+        if filename in decoded or filename in missing:
+            continue
+        try:
+            decoded[filename] = decode((game / 'ghosts' / filename).read_bytes())
+        except (OSError, ValueError, struct.error) as error:
+            missing[filename] = error
+    # A copy of the game without one ghost file (t134_dingo_canyon's developer ghost) used to lose the
+    # references of every track: only that one keeps the AI's native route guidance.
+    entries = [entry for entry in entries if entry[1] in decoded]
+    for filename, error in missing.items():
+        print(f'Time Trial references: {filename} left out ({type(error).__name__})')
+    if not entries:
+        raise ValueError('no readable Time Trial ghost in this game')
     out.mkdir(parents=True, exist_ok=True)
     binary = out / 'reference.bin'
     temporary = binary.with_suffix('.tmp')

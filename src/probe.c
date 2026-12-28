@@ -142,6 +142,23 @@ static long allocators_shift(void) {
     }
     return shift;
 }
+/* A list of graphics commands inside another one (opcode 0x2f, 0x13c55d8) that the game queued and whose buffer
+ * is gone: its size is still there, so the decoder reads its first command at address 0 (guest 0x13c54ef on
+ * igCommandStreamQueue, called from itself at 0x13c5638). Seen since v0.8.8 in the three engines, mostly on the
+ * way out of a race. That list is left out and the rest of the frame goes on: the address of the decoder's own
+ * end, which undoes its frame from rbp, or 0 when this is any other fault. USA 1.21, EU 0x10 earlier. */
+static uintptr_t skip_lost_command_list(uintptr_t rip, uintptr_t rbp, uintptr_t rax) {
+    static const unsigned char read_command[] = {0x8b,0x08,0xff,0xc9,0x83,0xf9,0x3b};
+    static const unsigned char done[] = {0x48,0x8b,0x05};
+    const long shift = image ? allocators_shift() : -1;
+    if (shift < 0 || rax >= 0x10000) return 0;
+    const unsigned char *base = image - shift;
+    if (rip != (uintptr_t)base + 0x13c54ef || memcmp(base + 0x13c54ef, read_command, sizeof read_command) ||
+        memcmp(base + 0x13c706e, done, sizeof done)) return 0;
+    uintptr_t caller;
+    memcpy(&caller, (const void *)(rbp + 8), sizeof caller);   /* its own stack frame */
+    return caller == (uintptr_t)base + 0x13c563d ? (uintptr_t)base + 0x13c706e : 0;
+}
 #ifdef _WIN32
 static void describe_address(char *out, size_t size, uintptr_t address) {
     HMODULE module=NULL;
@@ -404,6 +421,7 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
         }
     }
     if (code==EXCEPTION_ACCESS_VIOLATION && record->NumberParameters>=2) {
+        if (runtime_memory_commit_fault((uintptr_t)record->ExceptionInformation[1],record->ExceptionInformation[0]==1)) return EXCEPTION_CONTINUE_EXECUTION;
         /* GPU page tracking (write-protected guest pages) is resolved first. */
         if (gpu_enabled && bbgpu_handle_fault(info,(void *)record->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
         if (runtime_fault_recover) {
@@ -519,6 +537,20 @@ static LONG CALLBACK vectored_fault(EXCEPTION_POINTERS *info) {
                 c->Rip = (uintptr_t)image + (tlsf ? 0x1590eea : 0x14af709) - (uintptr_t)shift;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+        }
+        const uintptr_t after_list = skip_lost_command_list(c->Rip, c->Rbp, c->Rax);
+        if (after_list) {
+            static int count;
+            if (!count++) {
+                uint64_t words[12] = {0}, stream = 0;
+                ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)(c->Rbp - 0xd8), &stream, sizeof stream, NULL);
+                ReadProcessMemory(GetCurrentProcess(), (void *)(uintptr_t)stream, words, sizeof words, NULL);
+                fprintf(stderr, "Runtime: left out a list of graphics commands without its buffer (%p:", (void *)(uintptr_t)stream);
+                for (int i = 0; i < 12; ++i) fprintf(stderr, " %llx", (unsigned long long)words[i]);
+                fprintf(stderr, ")\n");
+            }
+            c->Rip = after_list;
+            return EXCEPTION_CONTINUE_EXECUTION;
         }
         if (image && c->Rip==(uintptr_t)image+0x40e5f9) {
             static int count=0;
@@ -756,6 +788,16 @@ static void fault(int sig, siginfo_t *info, void *context) {
     greg_t *g = uc->uc_mcontext.gregs;
     uintptr_t rip = (uintptr_t)g[REG_RIP];
     char line[512];
+    const uintptr_t after_list = sig == SIGSEGV ? skip_lost_command_list(rip, (uintptr_t)g[REG_RBP], (uintptr_t)g[REG_RAX]) : 0;
+    if (after_list) {
+        static int count;
+        if (!count++) {
+            const char said[] = "Runtime: left out a list of graphics commands without its buffer\n";
+            ssize_t written_ = write(2, said, sizeof said - 1); (void)written_;
+        }
+        g[REG_RIP] = (greg_t)after_list;
+        return;
+    }
     /* Host takeover can expose the same corrupt free already recovered on Windows. */
     const long shift = image ? allocators_shift() : -1;
     if (shift >= 0) {
@@ -1344,7 +1386,7 @@ int main(int argc, char **argv) {
         BbGpuConfig gpu={title,serial,user_dir ? user_dir : "user",(uint32_t)sdk,attributes,1920,1080,icon};
         gpu_enabled=1; /* page tracking starts while the rasterizer registers guest memory */
         if (bbgpu_init(&gpu)) fail("GPU initialization failed");
-        printf("GPU: window and Vulkan presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
+        printf("GPU: window and presenter ready; SDK 0x%08x, %u HLE symbols\n",(unsigned)sdk,bbgpu_symbol_count());
     }
     unsigned char *traps = allocate(round_page((import_count + 1) * 32));
     unsigned char *data_traps = allocate((import_count + 1) * page_size);
@@ -1452,8 +1494,10 @@ int main(int argc, char **argv) {
     if (!runtime_online_mode_start(image, size)) fail("native Online mode callback could not be installed");
     if (!runtime_race_options_start(image, size)) fail("native race option callback could not be installed");
     runtime_elimination_start(image, size); /* elimination mode (test): never fatal */
+    runtime_floor_items_start(image, size); /* items go with a moving floor: never fatal */
     runtime_profile_item_guard_start(image, size); /* a save's equipped item missing here: no stop in a room */
     runtime_save_inventory_start(image, size); /* BB_ONLINE_INVENTORY=save: the Grand Prix items too */
+    runtime_ranked_speed_start(image, size); /* Ranked: boost speed left over after a wall, the brake or grass goes away */
     runtime_hidden_object_trace_start(image, size); /* golden Wumpa / ghosts: the event manager's state in the log */
     runtime_meta_dump_start(image, size); /* BB_META_DUMP=1 (lab) */
     if (!runtime_public_itemless_start(image, size)) fail("native public Itemless callbacks could not be installed");
@@ -1465,8 +1509,17 @@ int main(int argc, char **argv) {
     runtime_party_server_init(); /* opt-in BB_PARTY_SERVER=1: server-backed private parties */
     /* After the replays: N.Sane chains through their item-box hook (runtime_nsane.c). */
     if (!runtime_nsane_start(image, size)) fail("native N.Sane item callbacks could not be installed");
+    runtime_crossworld_start(image, size); /* a track per lap (test: BB_CROSSWORLD), with the replays' helpers */
+    runtime_grid_count_start(size);        /* "Waiting for players... 4/8" */
+    runtime_grid_limit_start(image, size); /* private rooms: the start does not wait for ever for one who never loads */
+    runtime_own_songs_start(image, size); /* the classic music where a track has none */
     if (!runtime_hero_guard_start(image, size)) fail("start screen racer guard could not be installed");
     runtime_time_digits_start(image, size); /* race times with thousandths (BB_TIME_MS=0 off) */
+    if (getenv("BB_START_ONLY")) { /* a check without the game (with --cpu-only, without a window): what was hooked is in the log */
+        puts("Start only: the game's code is not entered");
+        fflush(NULL);
+        _exit(0);
+    }
     printf("Entering original x86-64 code at guest offset 0x%" PRIx64 "\n", entry);
     entered_game=1;
     struct { uint64_t argc; const char *argv[2]; } params = {1, {"/app0/eboot.bin", NULL}};

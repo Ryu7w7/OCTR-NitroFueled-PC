@@ -58,6 +58,8 @@
  * (8 Arcade), race kind [0x2acde48]+0xd4c (1 single race). */
 #define _GNU_SOURCE
 #include "runtime.h"
+#include "runtime_http.h"
+#include "runtime_np_online.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,9 +70,9 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
-#include <time.h>
 #include <unistd.h>
 #endif
+#include <time.h>
 
 #define ELIMINATION_SECONDS 80.0
 #define MAX_RACERS 8
@@ -351,9 +353,47 @@ static float *end_race_field(void) {
     return (float *)(config + offset);
 }
 
+/* The server's choice again, from the game itself: the launcher asks for it once, as it starts, and without an answer
+ * the game keeps its own 20 s. The race's host is the one who ends it: a host with 20 s in a room with 45 ended it for
+ * everyone while the others still saw 25 to go, and Ranked scored them as not finished (2026-12-24, races 19330 and
+ * 19422). Asked every ten minutes, so a change of the server's reaches the players who are playing too. */
+static int server_end_race;         /* seconds, 0: not known */
+static void *ask_end_race(void *unused) {
+    (void)unused;
+    char *body = malloc(65536);
+    if (!body) return NULL;
+    for (;;) {
+        int seconds = 0;
+        const char *me = runtime_np_get_online_name();
+        if (me && *me && runtime_ryunet_request("GET", "/ryunet/theme", body, 65536) == 200) {
+            const char *at = strstr(body, "\"end_race_timeout\":");
+            if (at) seconds = atoi(at + strlen("\"end_race_timeout\":"));
+        }
+        if (seconds >= 10 && seconds <= 120) __atomic_store_n(&server_end_race, seconds, __ATOMIC_RELAXED);
+        else seconds = 0;
+        const struct timespec pause = {seconds ? 600 : 15, 0};
+        nanosleep(&pause, NULL);
+    }
+}
+
+static void server_end_race_tick(float *field) {
+    static int asked;
+    if (!asked) {
+        pthread_t thread;
+        asked = 1;
+        if (pthread_create(&thread, NULL, ask_end_race, NULL) == 0) pthread_detach(thread);
+    }
+    const int seconds = __atomic_load_n(&server_end_race, __ATOMIC_RELAXED);
+    if (!seconds || !field || *field == (float)seconds) return;
+    printf("Online race-end countdown: %.0f s, the server's is %d s\n", *field, seconds);
+    fflush(stdout);
+    *field = (float)seconds;
+}
+
 static void short_end_race(int on) {
     static int active;
     static float saved;
+    if (!on && !active) server_end_race_tick(end_race_field());
     if (on == active) return;
     float *field = end_race_field();
     if (!field) return;
@@ -409,7 +449,25 @@ int runtime_elimination_holds_race(void *self) {
 
 static void ABI lap_started(void *self, unsigned char *racer, int lap) {
     if (self) rules = self;
+    /* The incoming lap message increments currentLap and appends its
+     * timestamp before this call. The local checkpoint path is distinct. */
+    const uintptr_t from = (uintptr_t)__builtin_return_address(0);
+    const int remote = game_image && (from == (uintptr_t)(game_image + 0xf9f545) ||
+                                    from == (uintptr_t)(game_image + 0xf9f535));
+    if (runtime_online_hold_crossing(racer, lap, remote)) return;
     native_lap_started(self, racer, lap);
+}
+
+/* Resolve the current world's rules on the game thread. A held finish must
+ * never capture a pointer into a previous world, or restart a finished race. */
+int runtime_elimination_confirm_remote(unsigned char *racer) {
+    if (!game_image || !native_reached_finish || !racer || racer[0x8c] || racer[0xb0] ||
+        elimination_race() || !runtime_replay_race_active()) return 0;
+    void *world=rr_world(), *meta=ptr(game_image,0x2ae2bd0);
+    unsigned char *active=world && meta ? rr_find_component(world,meta) : NULL;
+    if (!active || active[0x25]) return 0;
+    native_reached_finish(active,racer);
+    return 1;
 }
 
 static void new_race(void);
@@ -1296,7 +1354,10 @@ static void *ABI odds_table(void *weights, int position, int mode, int flag) {
             position = spread;
         }
     }
-    return native_odds_table(weights, position, mode, flag);
+    void *table = native_odds_table(weights, position, mode, flag);
+    unsigned char **every;
+    runtime_item_draw_note(table, position, racers(&every), flag);
+    return table;
 }
 
 static void install_item_odds(unsigned char *image) {

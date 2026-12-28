@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -36,8 +37,12 @@ RESTART_CODE = 75  # the game asks to be started again (in-game "Apply and resta
 RANGE_TAKEN_CODE = 25  # a program took part of the PS4 address range, a different place each start
 RANGE_TAKEN_TRIES = 8
 START_FAULT_CODE = 3  # a fault the game could not go on from (probe.c)
+GPU_LOST_CODE = 23
 START_FAULT_SECONDS = 45  # the title screen comes later than this
 START_FAULT_TRIES = 2
+# The longest folder the port works from: the engine and its GPU library open files up to 88 characters past it
+# (saves, their backups, the shader cache) and Windows stops at 259, unless the player turned long paths on.
+LONGEST_FOLDER = 170
 UNSUPPORTED_GPU_CODE = 24  # no Vulkan 1.3 or no sparse buffers: GPU, driver or loader (gpu/.../vk_platform.h)
 # Windows could not give the game its memory (RAM plus the page file): the game's "Runtime: cannot
 # commit ... (error 1455)" line, after which it stops a moment later on a fault (code 3). The
@@ -47,6 +52,7 @@ OUT_OF_MEMORY = re.compile(r'^Runtime: cannot commit \d+ MiB of guest memory \(e
 
 sys.path.insert(0, str(PORT / 'scripts'))
 import archive_patch  # noqa: E402  (scripts/)
+import data_folder  # noqa: E402
 import button_prompts  # noqa: E402
 import season_art  # noqa: E402
 import signed_in_name  # noqa: E402
@@ -70,6 +76,7 @@ import ryunet_session  # noqa: E402
 sys.path.pop(0)
 
 LOG = None  # last_run.log (or BB_SAVE_LOG's file): everything this launch prints
+EARLY = None  # its lines until that file is open (the online setup, the tracks' download); None: not launching yet
 PERF = None  # the performance diagnostic's collector (scripts/perf_report.py), fed the game's lines
 # Vulkan's start-up, from the game's lines: when its window opened, whether the GPU was opened
 # ("GPU: <name>, <n> MiB VRAM"), the layers installed. A player's game sat on a black window between
@@ -83,7 +90,29 @@ def fail(message, code=1):
     if LOG:
         LOG.write(message + '\n')
         LOG.flush()
+    else:
+        keep_early_log(message)
     sys.exit(code)
+
+
+def run_log_path(data):
+    """last_run.log, or last_run_<nickname>.log once the launch knows the player's."""
+    name = os.environ.get('BB_USER_NAME', os.environ.get('BB_ONLINE_NAME', ''))
+    return Path(data) / (f'last_run_{name}.log' if name and name != OFFLINE_NAME else 'last_run.log')
+
+
+def keep_early_log(message):
+    """A launch that stops before its log is open (the tracks' download, an antivirus, the processor) leaves one too:
+    after every such error the launcher said there was no log yet, and the player had nothing to send (25/12). Not when
+    another game holds this folder: the log is that one's."""
+    if EARLY is None:
+        return
+    try:
+        with open(run_log_path(os.environ.get('BB_DATA_DIR') or PORT), 'w', encoding='utf-8', errors='replace') as log:
+            log.write(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} (it stopped before the game)\n'
+                      f'{"".join(EARLY)}{message}\n')
+    except OSError:
+        pass
 
 
 def blocked(exe, error):
@@ -158,6 +187,11 @@ class ScriptLines:
 
 
 def emit(text):
+    if PERF:  # before the lines that stay out of the log: the report's frame times are among them
+        try:
+            PERF.feed(text)
+        except Exception:
+            pass
     if ((text.startswith('Guest write check:') and os.environ.get('BB_GUEST_WRITE_TRACE') != '1') or
         (text.startswith('Perf: frames ') and os.environ.get('BB_PERF_LOG') != '1') or
         (text.startswith('Presenter: per second:') and os.environ.get('BB_PRESENTER_TRACE') != '1') or
@@ -174,11 +208,8 @@ def emit(text):
             LOG.flush()
         except Exception:
             pass
-    if PERF:
-        try:
-            PERF.feed(text)
-        except Exception:
-            pass
+    elif EARLY is not None and len(EARLY) < 2000:
+        EARLY.append(text)
     for line in text.splitlines():
         if line.startswith('Window: ') and not VULKAN_START['window']:
             VULKAN_START['window'] = time.time()
@@ -218,10 +249,30 @@ def run_python(script, *args, capture=False, check=True):
     return result if capture else None
 
 
-def retry_failed_start(code, seconds, tries):
+def retry_failed_start(code, seconds, tries, d3d11=False):
     """Whether to start the game again because it stopped on a fault while starting. Two such faults
-    (a global object not there yet) are races: the same PCs start the next time."""
-    return code == START_FAULT_CODE and seconds < START_FAULT_SECONDS and tries < START_FAULT_TRIES
+    (a global object not there yet) are races: the same PCs start the next time. With DirectX 11 also
+    when the GPU was lost then, which ended as such a fault up to v0.9.9."""
+    return (code in ((START_FAULT_CODE, GPU_LOST_CODE) if d3d11 else (START_FAULT_CODE,)) and
+            seconds < START_FAULT_SECONDS and tries < START_FAULT_TRIES)
+
+
+def d3d11_on_demand(out):
+    """The file that says to make each DirectX 11 shader when it is first needed, none ahead."""
+    return out / 'd3d11-on-demand.txt'
+
+
+def d3d11_note_compiler(out, fault, driver):
+    """Intel's shader compiler (igc64.dll) crashes on some laptops while the engine makes every shader
+    ahead, at every start: from then on none is made ahead there, until the driver changes. Whether
+    that is what just happened."""
+    note = d3d11_on_demand(out)
+    if ((fault or {}).get('where') or '').startswith('igc64'):
+        note.write_text(driver or '', encoding='utf-8')
+        return True
+    if driver and note.is_file() and note.read_text(encoding='utf-8') != driver:
+        note.unlink()
+    return False
 
 
 def retry_taken_range(code, tries):
@@ -656,6 +707,55 @@ def follow_rename(host, port, name, khash, session=None):
     return new if isinstance(new, str) and nick_ok(new) else None
 
 
+def own_key(data, host, port, name, key, session=None):
+    """The key to play with: the server may answer that this nickname needs a new one ("shared_key"), and it gets one
+    of this PC's own (POST /ryunet/nick/rekey). The new one is written down among this PC's keys before it is asked for:
+    if the answer is lost, the nickname check finds it there."""
+    import urllib.parse
+    khash = key_hash(server_key(key, host))
+    signed = lambda m, t: {'X-RyuNET-Proof': proof_header(khash, m, t)}
+    try:
+        status, _ = ryunet_json(host, port, f'/ryunet/nick?{urllib.parse.urlencode({"name": name})}', 4, session=session,
+                                headers=signed)
+        if not isinstance(status, dict):
+            return key
+        if status.get('status') == 'taken':
+            for other in known_keys():  # another key of this PC, as the launcher's own check
+                if other != key:
+                    ohash = key_hash(server_key(other, host))
+                    answer, _ = ryunet_json(host, port, f'/ryunet/nick?{urllib.parse.urlencode({"name": name})}', 4, session=session,
+                                            headers=lambda m, t: {'X-RyuNET-Proof': proof_header(ohash, m, t)})
+                    if isinstance(answer, dict) and answer.get('status') == 'yours' and use_key(data, other):
+                        return other
+            say(f'Nickname {name}: it belongs to another player or PC on {host}. If it is yours, log in with Discord '
+                'in the launcher to get it back.')
+            return key
+        if status.get('status') != 'yours' or status.get('shared_key') is not True:
+            return key
+        fresh = secrets.token_hex(32)
+        remember_key(fresh)
+        if fresh not in known_keys():
+            return key  # it could not be written down
+        fhash = key_hash(server_key(fresh, host))
+        q = urllib.parse.urlencode({'name': name, 'bind': hashlib.sha256(fhash.encode('ascii')).hexdigest()})
+        answer, _ = ryunet_json(host, port, f'/ryunet/nick/rekey?{q}', 6, method='POST', session=session,
+                                headers=lambda m, t: {**signed(m, t), 'X-RyuNET-New-Key': fhash})
+        if not isinstance(answer, dict) or answer.get('status') != 'changed' or not use_key(data, fresh):
+            return key
+        store = key_store()
+        backup = store / 'ryunet_online.key' if store else None
+        try:  # the PC's copy too, or the next new folder starts with the shared one
+            if backup and backup.read_text(encoding='ascii', errors='replace').strip().lower() == key:
+                backup.write_text(fresh + '\n', encoding='ascii')
+        except OSError:
+            pass
+        say(f'Nickname {name}: it has a new key, of this PC only')
+        return fresh
+    except (OSError, ValueError) as error:
+        say(f'Nickname {name}: could not check its key on {host} ({error})')
+        return key
+
+
 def set_ini_line(path, key, value):
     """key=value in an ini file: the line replaced, or added."""
     try:
@@ -675,16 +775,34 @@ def set_ini_line(path, key, value):
     Path(path).write_text('\n'.join(out) + '\n', encoding='utf-8')
 
 
-def server_settings(host, port, session=None):
+def server_settings(host, port, session=None, nick=None):
     """What the server announces for every player (GET /ryunet/theme): the season theme, which
     scripts/patches.py loads in every level (THEME_VALUES), and the seconds an online race goes on
-    after the first player finishes (end_race_patches). {} when it does not answer."""
-    try:
-        settings, reply = ryunet_json(host, port, '/ryunet/theme', 3, session=session)
-    except (OSError, ValueError):
-        return {}
+    after the first player finishes (end_race_patches). With the nickname, also the Grand Prix
+    items it has won (gp_won). Asked twice; {} when it does not answer."""
+    import urllib.parse
+    target = '/ryunet/theme' + (f'?nick={urllib.parse.quote(nick)}' if nick else '')
+    for last in (False, True):
+        try:
+            settings, reply = ryunet_json(host, port, target, 4 if last else 3, session=session)
+            break
+        except (OSError, ValueError) as error:
+            if last:
+                say(f'The server did not answer with its settings ({error}); the game asks again by itself')
+                return {}
     note_server_clock(reply)
     return settings if isinstance(settings, dict) else {}
+
+
+def gp_locked_items(announced):
+    """The season's Grand Prix items (the server's gp_items) this player has not won (gp_won): a save
+    that has them did not get them from the server. [] when the server says nothing of them."""
+    def ids(value):
+        if not isinstance(value, list):
+            return []
+        return [v for v in value if isinstance(v, int) and not isinstance(v, bool) and 0 < v < 0x4000]
+    won = set(ids(announced.get('gp_won')))
+    return sorted(set(ids(announced.get('gp_items'))) - won)[:64]
 
 
 RELEASES_API = 'https://api.github.com/repos/Ryu7w7/OCTR-NitroFueled-PC/releases/latest'
@@ -692,7 +810,8 @@ RELEASES_API = 'https://api.github.com/repos/Ryu7w7/OCTR-NitroFueled-PC/releases
 
 def parse_version(text):
     """(major, minor, patch, stage) as the launchers compare versions (launcher/appimage_update.py,
-    launcher/windows/port_update.cpp): stage 0 a pre-release, 1 the release, 2 commits after it."""
+    launcher/windows/port_update.cpp): stage 0 a pre-release, 1 the release, 2 commits after it.
+    A numbered test build (-test3) adds its number: they come one after the other."""
     m = re.match(r'^\s*[vV]?(\d{1,5})\.(\d{1,5})(?:\.(\d{1,5}))?(.*?)\s*$', text or '')
     if not m:
         return None
@@ -705,7 +824,22 @@ def parse_version(text):
         else:
             break
     stage = 1 if not suffix else 2 if re.fullmatch(r'-\d+-g[0-9a-fA-F]+', suffix) else 0
-    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage
+    test = re.fullmatch(r'-test(\d{1,5})', suffix)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0), stage) + ((int(test[1]),) if test else ())
+
+
+def releases_url(version):
+    """Where a newer version is asked for: GitHub, or the address a numbered test build carries in UPDATES (only the
+    packages made for testers have one). Any other version follows GitHub, even with such a file."""
+    if any((parse_version(version) or ())[4:]):
+        for folder in (PORT / 'bin', PORT):
+            try:
+                url = (folder / 'UPDATES').read_text(encoding='ascii').strip()
+            except (OSError, ValueError):
+                continue
+            if re.fullmatch(r'https://\S+', url):
+                return url
+    return RELEASES_API
 
 
 def update_notice(env, version):
@@ -716,8 +850,8 @@ def update_notice(env, version):
         return
     import urllib.request
     try:
-        request = urllib.request.Request(RELEASES_API, headers={'Accept': 'application/vnd.github+json',
-                                                                'User-Agent': 'SacredFire-run.py'})
+        request = urllib.request.Request(releases_url(version), headers={'Accept': 'application/vnd.github+json',
+                                                                         'User-Agent': 'SacredFire-run.py'})
         with urllib.request.urlopen(request, timeout=3) as reply:
             tag = json.loads(reply.read(1 << 20)).get('tag_name', '')
     except (OSError, ValueError, AttributeError):
@@ -778,7 +912,7 @@ def setup_online(env, config, data):
     # The server's announcements (used below); its answer also tells its clock, before anything
     # is signed.
     with ryunet_session.Session() as session:
-        announced = startup_call('online.server_settings', server_settings, host, auth_port, session=session)
+        announced = startup_call('online.server_settings', server_settings, host, auth_port, session=session, nick=name)
         if announced.get('itemless_matchmaking') == 1:
             env['BB_PUBLIC_ITEMLESS'] = '1'
         if SERVER_CLOCK_OFFSET:
@@ -804,6 +938,8 @@ def setup_online(env, config, data):
                         set_ini_line(config, key_name, name)
                     except OSError as error:
                         say(f'Nickname: could not save the new one in bbport.ini ({error})')
+            key = startup_call('online.own_key', own_key, data, host, auth_port, name, key, session=session) or key
+            env['BB_ONLINE_KEYHASH'] = key_hash(server_key(key, host))
             startup_call('online.claim_nick', claim_nick, host, auth_port, name, env['BB_ONLINE_KEYHASH'], session=session)
     # online_inventory=save: keep the Pit Stop items of this save (a "100%" save) online
     # instead of the ones bought on the server, which are tied to the nickname.
@@ -811,6 +947,12 @@ def setup_online(env, config, data):
         env['BB_ONLINE_INVENTORY'] = 'save'
     else:
         env.pop('BB_ONLINE_INVENTORY', None)
+    # Those players' saves keep no Grand Prix item the server did not give (src/runtime_save_inventory.c).
+    locked = gp_locked_items(announced) if env.get('BB_ONLINE_INVENTORY') == 'save' else []
+    if locked:
+        env['BB_GP_LOCKED'] = ','.join(map(str, locked))
+    else:
+        env.pop('BB_GP_LOCKED', None)
     account_id = env.get('BB_ONLINE_ACCOUNT_ID', ini_values.get('online_account_id', ''))
     if account_id:
         env['BB_ONLINE_ACCOUNT_ID'] = account_id
@@ -866,10 +1008,25 @@ def setup_online(env, config, data):
     if not env.get('BB_GOLDEN_ODDS') and isinstance(odds, list) and len(odds) == 3 and \
             all(isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1 for v in odds):
         env['BB_GOLDEN_ODDS'] = ','.join(str(float(v)) for v in odds)
+    # Without an answer, the last one: the host's countdown ends the race for the whole room, and the
+    # game's own 20 s cut it short for players who still saw more (src/runtime_elimination.c asks too).
     end_race = announced.get('end_race_timeout')
+    end_race_file = data / 'out' / 'end_race.txt'
+    try:
+        if end_race is None:
+            end_race = float(end_race_file.read_text(encoding='ascii'))
+        elif isinstance(end_race, (int, float)):
+            end_race_file.parent.mkdir(parents=True, exist_ok=True)
+            end_race_file.write_text(f'{end_race}\n', encoding='ascii')
+    except (OSError, ValueError):
+        pass
     if not env.get('BB_END_RACE_TIMEOUT') and isinstance(end_race, (int, float)) and 10 <= end_race <= 120:
         env['BB_END_RACE_TIMEOUT'] = str(end_race)
         say(f'Online race end countdown from the server: {end_race} s')
+    # When the Grand Prix ends (scripts/patches.py: the menus' countdown, and "is over" from then on).
+    gp_end = announced.get('gp_end')
+    if not env.get('BB_GP_END') and isinstance(gp_end, int) and not isinstance(gp_end, bool) and gp_end > 0:
+        env['BB_GP_END'] = str(gp_end)
     # The item-box rules (odds, cooldowns) the server's administrators chose, for every player
     # (scripts/item_rules.py); none: the game's own.
     items = announced.get('items')
@@ -1004,6 +1161,10 @@ def main():
         wait_for(int(args[1]))
         args = args[2:]
     os.chdir(PORT)  # as run.sh: relative paths are from the port
+    # 1.0.0's folder (scripts/data_folder.py): the program in app\, the player's in data\ beside it.
+    layout = data_folder.split(PORT)
+    if layout and 'BB_DATA_DIR' not in os.environ:
+        os.environ['BB_DATA_DIR'] = str(layout[1])
     try:
         with launch_lock.session(Path(os.environ.get('BB_DATA_DIR', PORT))):
             return launch(args, restarted)
@@ -1089,15 +1250,44 @@ def remove_obsolete_files():
         say(f'Removed {removed} file(s) an older version left behind')
 
 
+def check_folder(folder):
+    """A folder too deep says so: it used to end in "check your internet connection" (the tracks' files are there,
+    Windows does not open them), or to start without the Grand Prix."""
+    size = len(os.path.abspath(folder))
+    if size <= LONGEST_FOLDER:
+        return
+    fail(f'This folder has too long a name for Windows: {size} characters, and SacredFire needs {LONGEST_FOLDER} or less.\n'
+         f'  {folder}\n'
+         'Move the whole launcher folder to a shorter one, such as C:\\OCTR, and start it from there. Your settings and '
+         'saves are inside it and move with it.\n'
+         f'La ruta de esta carpeta es demasiado larga para Windows: {size} letras, y SacredFire necesita {LONGEST_FOLDER} o menos.\n'
+         'Mueve la carpeta completa del launcher a una más corta, por ejemplo C:\\OCTR, y ábrelo desde ahí. Tus ajustes y '
+         'partidas van dentro de ella y se mueven con ella.')
+
+
 def launch(args, restarted=False):
+    global LOG, EARLY
+    EARLY = []
     env = os.environ
+    for folder in (PORT, env.get('BB_DATA_DIR') or PORT):
+        check_folder(folder)
     env.setdefault('BB_WINDOW_ICON', str(PORT / 'launcher/io.github.sacredfire.Launcher.png'))
     # The game's title font for the room's members by team (the overlay's own font otherwise).
     env.setdefault('BB_TEAM_FONT', str(PORT / 'art/ctr-title.ttf'))
     remove_obsolete_files()
     data = Path(env.get('BB_DATA_DIR', PORT))
-    out = data / 'out'
+    from mod_components import deep_work
+    out = deep_work(data / 'out')
     out.mkdir(parents=True, exist_ok=True)
+    layout = data_folder.split(PORT)
+    if layout and data.resolve() == layout[1].resolve():
+        # 1.0.0's folder: the player's data in data\ beside the program, so the patch files are in data\patches
+        # (the package's kept there beside the player's own) and the downloads in data\content. Another data
+        # folder (a tool's own session, scripts/mod_shaders.py) keeps the port's, as before.
+        data_folder.prepare(PORT, data, log=say)
+        env.setdefault('BB_PATCHES_DIR', str(data / 'patches'))
+        env.setdefault('BB_MOD_LIBRARY_DIR', str(data / 'patches'))
+        env.setdefault('BB_CONTENT_DIR', str(data / 'content'))
     env.setdefault('BB_CONFIG', str(data / 'bbport.ini'))
     config = env['BB_CONFIG']
     # A portable package ships bbport.default.ini, so a new version unzipped over an old one keeps
@@ -1146,12 +1336,12 @@ def launch(args, restarted=False):
         blocked(probe, error)
     if features.returncode == 20:
         print(features.stdout, end='', flush=True)
+        keep_early_log(features.stdout.strip())
         sys.exit(20)
     missing = parse_cpu_features(features.stdout)
 
     # The output of every launch also goes to last_run.log (an in-game restart appends to it);
     # BB_SAVE_LOG=1 writes logs/<time>.log instead.
-    global LOG
     if env.get('BB_SAVE_LOG') == '1':
         logs = data / 'logs'
         logs.mkdir(parents=True, exist_ok=True)
@@ -1163,14 +1353,14 @@ def launch(args, restarted=False):
         LOG_LIMIT.SAME = LOG_LIMIT.MAX = float('inf')  # asked for everything
         say(f'Log: {logs / (stamp + ".log")}')
     else:
-        user_name = env.get('BB_USER_NAME', env.get('BB_ONLINE_NAME', ''))
-        log_name = f'last_run_{user_name}.log' if user_name and user_name != OFFLINE_NAME else 'last_run.log'
         try:
-            LOG = open(data / log_name, 'a' if restarted else 'w', encoding='utf-8', errors='replace')
+            LOG = open(run_log_path(data), 'a' if restarted else 'w', encoding='utf-8', errors='replace')
         except OSError:
             LOG = open(data / f'last_run_{os.getpid()}.log', 'w', encoding='utf-8', errors='replace')
         LOG_LIMIT.written = LOG.tell()
     say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")}{" (restart)" if restarted else ""}')
+    LOG.write(LOG_LIMIT(''.join(EARLY)))   # the console has them already
+    EARLY = None
     if not isinstance(sys.stdout, ScriptLines):
         sys.stdout = ScriptLines()
     aspect_ratio.MESSAGES = aspect_ratio.widescreen.MESSAGES = sys.stdout   # they kept the console
@@ -1189,13 +1379,19 @@ def launch(args, restarted=False):
         if (game / 'Image0' / 'eboot.bin').is_file():
             fail(f'{game} has the PS4 PKG Tool layout (Image0 and Sc0): prepare it in the launcher first.')
         fail(f'No eboot.bin in {game} (set BB_GAME_DIR to your {TITLE_ID} folder).')
+    from mod_components import deep_game, plain_path
+    game = deep_game(game)
     # The game check compares the executable image with the supported one (CTR NF 1.21).
     check = startup_call('game_check', subprocess.run, [sys.executable, '-X', 'utf8', str(PORT / 'scripts' / 'game_check.py'), str(game)],
                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True, encoding='utf-8', errors='replace', creationflags=no_console())
     if check.returncode:
         fail(check.stdout.strip() or 'Game check failed.', 2)
-    env['BB_GAME_PROFILE'] = check.stdout.strip() or 'ctr'
+    # The last line is the profile; before it, what the check says about the files (an empty archive).
+    *notes, profile = check.stdout.strip().splitlines() or ['ctr']
+    for note in notes:
+        say(note)
+    env['BB_GAME_PROFILE'] = profile
     # The game's own title ID and version (the EU edition, CUSA14876 1.00, has its own patches).
     info = run_python('scripts/game_check.py', '--info', game, capture=True).stdout.split()
     title_id, app_version = (info + [TITLE_ID, APP_VERSION][len(info):])[:2]
@@ -1283,7 +1479,8 @@ def launch(args, restarted=False):
             if result.returncode == 0:
                 isa_args = ['--isa-rewrite', str(isa_out / 'isa-rewrite.bin')]
         # Symbol names for the eboot's host-side imports (shadPS4's aerolib list, fetched once).
-        run_python('tools/gen_import_names.py', '--out', out, '--boot-dir', boot)
+        run_python('tools/gen_import_names.py', '--out', out, '--boot-dir', boot,
+                   *(['--aerolib', PORT / 'out' / 'aerolib.inl'] if (PORT / 'out' / 'aerolib.inl').is_file() else []))
         # DLC (optional): the player's add-on packages in dlc\ (BB_DLC_DIR), reported installed.
         run_python('scripts/content_profile.py', game, '--out', out, '--sku', env.get('BB_CONTENT_SKU', 'full'),
                    '--dlc-dir', env.get('BB_DLC_DIR') or data / 'dlc')  # empty: dlc\, as run.sh
@@ -1311,6 +1508,11 @@ def launch(args, restarted=False):
         except (OSError, ValueError, KeyError):
             ranked_only = []
         env['BB_RANKED_ONLY_TRACKS'] = ','.join(ranked_only)
+        # those that older versions do not have: a private room with one of them in it does not start them
+        try:
+            env['BB_NEWER_TRACKS'] = ','.join(track_content.newer_zones())
+        except (OSError, ValueError, KeyError):
+            env['BB_NEWER_TRACKS'] = ''
         run_python('scripts/online_playlist.py', game, '--out', out)
         playlist_patch = out / 'online_playlist.bbpatch'
         base_patches = {}
@@ -1527,9 +1729,13 @@ def launch(args, restarted=False):
                 if (shaders / 'shaders.idx').is_file():
                     env.setdefault('BB_D3D11_SHADERS', str(shaders))
                     env.setdefault('BB_D3D11_ORDER', str(D3D11_ORDER))  # what the game compiles first
-                    say('Direct3D 11 (experimental)')
+                    say('Direct3D 11')
+                    if d3d11_on_demand(out).is_file():
+                        env.setdefault('BB_D3D11_PRELOAD', '0')
+                        say('Direct3D 11: shaders are made as the game needs them (the graphics driver '
+                            'crashed making them ahead; a newer driver may not)')
                 else:
-                    say('Direct3D 11 (experimental): no shaders in out/d3d11-shaders, so no picture of the game')
+                    say('Direct3D 11: no shaders in out/d3d11-shaders, so no picture of the game')
             if (ini_value(config, 'renderer') or 'shadps4') == 'native' and 'BB_NATIVE_VK' not in env:
                 if not native_shaders.supported(title_id, app_version):
                     say(f'Native Vulkan: only the USA or EU 1.21 game (CUSA13795, CUSA14876) for now; this is {title_id} '
@@ -1553,6 +1759,8 @@ def launch(args, restarted=False):
                             fail(components.missing_message(error))
                         emit(f'@progress native-shaders done {"ok" if built else "failed"}\n')
                     if native_shaders.ready(shaders, game):
+                        import portal_lens
+                        portal_lens.ensure(PORT, shaders, native_shaders.find_dxc(PORT), say)
                         env.update(native_shaders.environment(shaders, ini_value(config, 'temporal') or ''))
                         say('Graphics engine: native Vulkan')
                     else:
@@ -1570,7 +1778,7 @@ def launch(args, restarted=False):
         env.pop('BB_RESTART_COMMAND', None)
         command = [str(probe), str(boot / 'boot-linked.bin'), '--import-names', str(out / 'import_names.txt'),
                    '--content-profile', str(out / 'content.bin'), '--patches', str(out / 'patches.bin'),
-                   '--app0', str(game), '--user', str(user_dir),
+                   '--app0', str(plain_path(game)), '--user', str(user_dir),
                    '--timeout', env.get('BB_TIMEOUT', '0'), *isa_args, *args]
         progress_dir = Path(env.get('BB_PROGRESS_DIR') or user_dir)
         startup_call('online.cloud_sync', cloud_sync_game, env, config, progress_dir, title_id, False)
@@ -1683,7 +1891,12 @@ def launch(args, restarted=False):
                 say(f'--- SacredFire launch {time.strftime("%Y-%m-%d %H:%M:%S")} '
                     f'(the memory the game needs was taken: try {range_tries + 1} of {RANGE_TAKEN_TRIES + 1})')
                 continue
-            if retry_failed_start(code, time.monotonic() - start_time, start_tries):
+            d3d11 = env.get('BB_D3D11') == '1'
+            if d3d11 and PERF and d3d11_note_compiler(out, PERF.fault, PERF.gpu.get('driver')):
+                env['BB_D3D11_PRELOAD'] = '0'
+                say('Direct3D 11: the graphics driver crashed making a shader; from now on they are made as '
+                    'the game needs them')
+            if retry_failed_start(code, time.monotonic() - start_time, start_tries, d3d11):
                 start_tries += 1
                 finish_perf_report(env, config, data, version, title_id, code)  # each failed start is counted
                 PERF = perf_report.Collector()
@@ -1698,7 +1911,10 @@ def launch(args, restarted=False):
                     say('--- Another program keeps taking the memory the game needs (see the "Module from '
                         'outside" lines above): close overlays and tuning tools, and exclude the game folder '
                         'from your antivirus.')
-                if code == UNSUPPORTED_GPU_CODE:
+                if code == UNSUPPORTED_GPU_CODE and env.get('BB_D3D11') == '1':
+                    say('--- DirectX 11 could not start on this PC (the STOP line above says why). Update the '
+                        'graphics driver, or choose another graphics engine in the launcher.')
+                elif code == UNSUPPORTED_GPU_CODE:
                     say('--- This GPU or its driver lacks what the game needs from Vulkan (version 1.3 and '
                         'sparse buffers; the STOP line above says which). Update the graphics driver; if it '
                         'is already the latest, the GPU is too old for this system.')
@@ -1716,3 +1932,5 @@ if __name__ == '__main__':
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
+    except Exception:   # a fault of the port's own: in the log too, so that the player has it to send
+        fail(traceback.format_exc().rstrip())

@@ -26,6 +26,7 @@ inline constexpr const char* kPackageFolder = "CTR-NitroFueled-PC-portable";  //
 struct Version {
     int major = 0, minor = 0, patch = 0;
     int stage = 1;  // 0 before the tag (test build), 1 the tag itself, 2 after it (git describe)
+    int test = 0;   // N of a numbered test build (v0.9.11-test3), which come one after the other; 0 in any other
     bool valid = false;
 };
 Version ParseVersion(const std::string& text);
@@ -42,11 +43,23 @@ struct Release {
 /// answer is not one, it is a draft or pre-release, or no asset ends in "-windows.zip".
 std::optional<Release> ParseRelease(const std::string& json);
 
+/// Where a numbered test build asks for the next one: the address in its bin\UPDATES (given as text), an answer in the
+/// form of GitHub's. Only the packages made for testers carry that file. "" for any other version, which always follows
+/// GitHub even with such a file, and for a text that is not an https address.
+std::string TestChannel(const Version& version, const std::string& text);
+
 /// Paths (relative to the port folder) an update never writes: the player's settings and data.
 bool IsProtected(const std::filesystem::path& relative);
 
 /// The files of an unpacked package (relative paths), protected ones left out.
 std::vector<std::filesystem::path> PackageFiles(const std::filesystem::path& package);
+
+/// The absolute path in Windows' extended form (\\?\C:\...), without the 260-character limit. One already in it, or
+/// that has no absolute form, is returned as it is.
+std::filesystem::path LongPath(const std::filesystem::path& path);
+
+/// The last line with text of a program's output: of a Python traceback, the error itself.
+std::string LastLine(const std::string& output);
 
 /// Copies the package's files over the port. Each existing file is moved to rollback\<path>
 /// first (a running launcher can be moved, not overwritten); on any failure everything is put

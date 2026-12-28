@@ -99,6 +99,20 @@ def plain_path(path):
         return Path('\\\\' + text[8:])
     return Path(text[4:]) if text.startswith('\\\\?\\') else Path(text)
 
+DEEP_GAME = 180   # the game's own files go up to 65 characters past its folder
+
+def deep_game(game):
+    """The game folder in extended-length form when its files pass Windows' 259 characters (a game unpacked several
+    folders deep did not start: "[WinError 3]", then "Mod overlays require filesystem links"). The launch reads it
+    through its view in out/, whose path is the launcher's."""
+    return long_path(game) if os.name == 'nt' and len(os.path.abspath(game)) > DEEP_GAME else Path(game)
+
+DEEP_WORK = 120   # the longest files the launch makes in out/ are some 130 characters past the launcher's folder
+
+def deep_work(folder):
+    """The launch's work folder (out/), in extended-length form when the launcher's own folder is deep"""
+    return long_path(folder) if os.name == 'nt' and len(os.path.abspath(folder)) > DEEP_WORK else Path(folder)
+
 def safe_path(value):
     if not isinstance(value, str) or not value or '\\' in value or (':' in value):
         raise ValueError('Expected a relative slash-separated path: ' + str(value))

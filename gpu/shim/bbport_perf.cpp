@@ -18,10 +18,12 @@ struct Window {
     unsigned counts[Buckets] = {};
 };
 
+/// On unless BB_PERF_LOG=0: the performance report is made of these lines (run.py keeps them out of the log).
+/// From v0.9.5 to v0.9.9 only BB_PERF_LOG=1 printed them, and no report had any frame rate.
 bool Enabled() {
     static const bool on = [] {
         const char* v = std::getenv("BB_PERF_LOG");
-    return v && v[0] == '1';
+        return !(v && v[0] == '0');
     }();
     return on;
 }

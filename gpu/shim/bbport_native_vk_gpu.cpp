@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
+#include "bbport_low_latency.h"
 #include "bbport_native_vk_gpu.h"
 
 #include <algorithm>
@@ -466,9 +467,15 @@ void SubmitFrame(bool early) {
     (void)f.cmd.end();
     f.ring_end = ring_head;
     const u64 value = timeline_submitted.load(std::memory_order_relaxed) + 1;
-    const vk::TimelineSemaphoreSubmitInfo timeline_info{.signalSemaphoreValueCount = 1,
+    // Low latency: the frame the game is submitting
+    const u64 frame_id = BbLatency::GuestFrame();
+    BbLatency::RenderStart(frame_id);
+    const vk::LatencySubmissionPresentIdNV latency_id{.presentID = frame_id};
+    const void* const next = instance->HasLowLatency() ? &latency_id : nullptr;
+    const vk::TimelineSemaphoreSubmitInfo timeline_info{.pNext = next,
+                                                        .signalSemaphoreValueCount = 1,
                                                         .pSignalSemaphoreValues = &value};
-    const vk::SubmitInfo submit{.pNext = timeline ? &timeline_info : nullptr,
+    const vk::SubmitInfo submit{.pNext = timeline ? static_cast<const void*>(&timeline_info) : next,
                                 .commandBufferCount = count,
                                 .pCommandBuffers = cmds.data(),
                                 .signalSemaphoreCount = timeline ? 1u : 0u,

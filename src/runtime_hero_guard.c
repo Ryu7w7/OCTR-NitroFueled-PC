@@ -76,9 +76,18 @@ int runtime_hero_guard_start(unsigned char *image, size_t size) {
      * RIP-relative operand), then mov r12,[rip+...] */
     static const unsigned char prologue[] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,
                                              0x48,0x81,0xec,0xd0,0x00,0x00,0x00,0x4c,0x8b,0x25};
-    static const unsigned char getter[] = {0x55,0x48,0x89,0xe5};
-    if (size < 0xc08300 || memcmp(image + 0xc08280, prologue, sizeof prologue) ||
-        memcmp(image + 0x9b9ec0, getter, sizeof getter)) {
+    /* call systemData; mov rax,[rax+0x10] (at 0xc082a6). Until 22/12 this looked for the usual prologue at
+     * 0x9b9ec0, which starts with mov rax,[rip+...]: the guard never went in on any game. The getter's address
+     * comes from the call itself. */
+    static const unsigned char table[] = {0x48,0x8b,0x40,0x10};
+    int32_t to = 0;
+    size_t getter = 0;
+    if (size >= 0xc08300) {
+        memcpy(&to, image + 0xc082a7, sizeof to);
+        getter = (size_t)(0xc082ab + (int64_t)to);
+    }
+    if (size < 0xc08300 || memcmp(image + 0xc08280, prologue, sizeof prologue) || image[0xc082a6] != 0xe8 ||
+        memcmp(image + 0xc082ab, table, sizeof table) || getter >= size) {
         puts("Hero guard: not this game's code; left out");
         return 1; /* not fatal */
     }
@@ -92,11 +101,12 @@ int runtime_hero_guard_start(unsigned char *image, size_t size) {
     memcpy(stub, image + 0xc08280, 18);
     jump(stub + 18, image + 0xc08280 + 18);
     native_hero_name = (HeroName)stub;
-    system_data = (SystemData)(image + 0x9b9ec0);
+    system_data = (SystemData)(image + getter);
     jump(image + 0xc08280, (void *)hero_name);
 #ifdef _WIN32
     FlushInstructionCache(GetCurrentProcess(), NULL, 0);
 #endif
+    puts("Hero guard: on");
     return 1;
 }
 
@@ -276,7 +286,7 @@ static void type_name_copy(ReadCache *c, const char *name, char *out, size_t n) 
     out[i] = 0;
 }
 static int interesting_type(const char *name) {
-    return strstr(name, "TurboPad") || strstr(name, "KartBoost") || strstr(name, "NeoBowser");
+    return strstr(name, "TurboPad") || strstr(name, "KartBoost") || strstr(name, "NeoBowser") || strstr(name, "NeoCortexCity");
 }
 
 /* The registered types now, sorted by address (NULL when the list is not usable). */
@@ -324,12 +334,14 @@ static int port_track_level(const char *level) {
     return 0;
 }
 
+int runtime_crossworld_tracks(void);       /* runtime_crossworld.c: in the race that was left */
 /* At "LOADING LEVEL" after a level was left: its script types still registered, unregistered. 1 when any. */
 static int release_left_types(const TypeSeen *now, int n, const char *left_level) {
     static int off = -1;
     if (off < 0) { const char *e = getenv("BB_TYPE_RELEASE"); off = e && e[0] == '0'; }
     if (!types_leaving || !types_loading) return 0;
-    const TypeSeen *left[64];
+    enum { MOST = 256 };
+    const TypeSeen *left[MOST];
     int count = 0;
     for (int i = 0; i < n; ++i) {
         const TypeSeen *was = find_type(types_leaving, types_leaving_count, &now[i]);
@@ -338,14 +350,15 @@ static int release_left_types(const TypeSeen *now, int n, const char *left_level
             continue;
         const unsigned char *type = now[i].type;
         if (!host_readable(type) || !host_readable(type + 0x80)) continue;
-        if (count == 64) {
-            printf("Type guard: more than 64 script types left by the level that was left; none unregistered\n");
+        if (count == MOST) {
+            printf("Type guard: more than 256 script types left by the level that was left; none unregistered\n");
             return 0;
         }
         left[count++] = &now[i];
     }
     if (!count) return 0;
-    const int release = !off && type_unregister && port_track_level(left_level);
+    const int mixed = runtime_crossworld_tracks() > 1;      /* a game level with the port's tracks added to it */
+    const int release = !off && type_unregister && (mixed || port_track_level(left_level));
     int done = 0;
     for (int i = 0; i < count; ++i) {
         unsigned char *type = (unsigned char *)left[i]->type;

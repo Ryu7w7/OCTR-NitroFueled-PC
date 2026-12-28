@@ -10,7 +10,7 @@ with the same modules, so the Linux launch has what the Windows one has:
   tacho_pack      Pack Tacho: its HUD, reserves bar, leaders list and main menu files. Its executable
                   patches (scripts/tacho_pack/patches) only work with these files: without them a
                   race crashed while loading (guest 0x1469081 USA, 0x1469071 EU).
-  track_names     the tracks' own names for the Discord presence
+  track_names     the tracks' own names and pictures for the Discord presence
 Each step keeps the patches made before it for the same archive, as in run.py.
 
 Output, one item a line: patch=<archive patch> (every patch of the launch, the --base ones first,
@@ -65,6 +65,10 @@ def main():
         track_names.prepare(a.game, presence.parent)
     except (OSError, ValueError, KeyError) as error:
         print(f'Track names for Discord: {error}', flush=True)
+    try:  # and the tracks' pictures (the content bucket's presence/ folder)
+        track_names.presence_images(presence.parent)
+    except (OSError, ValueError, KeyError) as error:
+        print(f'Track pictures for Discord: {error}', flush=True)
     for patch in base.values():
         print(f'patch={patch}', flush=True)
     for key, value in env.items():

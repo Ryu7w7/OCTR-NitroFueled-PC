@@ -19,21 +19,27 @@ class RestartTests(unittest.TestCase):
         renderer = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == 'apply_renderer')
         sys.path.insert(0, str(ROOT / 'scripts'))
         import native_shaders
+        import portal_lens
         settings = {'renderer': 'native', 'temporal': 'fsr3'}
         env = {'USER_OVERRIDE': 'kept'}
         scope = dict(env=env, os=SimpleNamespace(name='posix'), renderer_changes={}, ini_value=lambda _, key: settings.get(key),
                      config=None, title_id='CUSA13795', app_version='01.21', data=Path('/data'), game=Path('/game'),
-                     native_shaders=native_shaders, say=lambda _: None, out=Path('/out'))
+                     native_shaders=native_shaders, say=lambda _: None, out=Path('/out'), PORT=ROOT)
         exec(compile(ast.Module(body=[renderer], type_ignores=[]), 'run', 'exec'), scope)
-        with mock.patch.object(native_shaders, 'ready', return_value=True):
+        with mock.patch.object(native_shaders, 'ready', return_value=True), \
+             mock.patch.object(native_shaders, 'find_dxc', return_value=Path('/dxc')), \
+             mock.patch.object(portal_lens, 'ensure') as lens:
             scope['apply_renderer']()
             self.assertEqual(env['BB_TEMPORAL'], 'fsr1')
+            self.assertEqual((lens.call_count, lens.call_args[0][0], str(lens.call_args[0][1])), (1, ROOT, env['BB_VK_SHADERS']))
             settings['temporal'] = 'dlss'
             scope['apply_renderer']()
             self.assertNotIn('BB_TEMPORAL', env)
             self.assertEqual(env['BB_NATIVE_VK'], '1')
             settings['renderer'] = 'shadps4'
+            lens.reset_mock()
             scope['apply_renderer']()
+            lens.assert_not_called()
             self.assertNotIn('BB_NATIVE_VK', env)
             self.assertNotIn('BB_VK_SHADERS', env)
             self.assertEqual(env, {'USER_OVERRIDE': 'kept'})

@@ -1,87 +1,128 @@
-/* cc -D_GNU_SOURCE -std=c11 -O2 -ffunction-sections -fdata-sections -Isrc
- * tests/test_item_lead_bomb.c -Wl,--gc-sections -lm -lpthread -o /tmp/test-item-lead-bomb
- * Another player's bomb (src/runtime_item_lead.c): led at its own rolling speed (+0x8c), not at the
- * network steps' speed, by a lead of its own, and not at all with BB_ITEM_LEAD_BOMB=0. */
+/* No game/network. Exercise the actual remote bomb rendering path.
+ * gcc -std=gnu11 -pthread -O2 -fwhole-program -ffunction-sections
+ * -fdata-sections -Isrc tests/test_item_lead_bomb.c -Wl,--gc-sections -lm */
 #include <assert.h>
-#include <time.h>
-static double test_time;
-static int test_clock_gettime(clockid_t clock, struct timespec *ts) {
-    (void)clock;
-    ts->tv_sec = (time_t)test_time;
-    ts->tv_nsec = (long)((test_time - ts->tv_sec) * 1e9 + 0.5);
-    return 0;
-}
-#define clock_gettime test_clock_gettime
 #include "../src/runtime_item_lead.c"
-#undef clock_gettime
-
-void *rr_ptr(size_t offset) { (void)offset; return NULL; }
-void *rr_handle_object(void **slot) { (void)slot; return NULL; }
-void *rr_racer_of(void *kart) { (void)kart; return NULL; }
-int runtime_replay_playing(void) { return 0; }
-int runtime_net_ping_view(PingPeer *out, int max) { (void)out; (void)max; return 0; }
-
-/* The network moves the bomb along x at `steps` units/s, 60 frames a second, for `seconds`; returns how
- * far ahead of the network's position it was drawn at the end. */
-static float run(char *component, char *entity, float rolls, float steps, int bombs, double seconds) {
-    memset(items, 0, sizeof items);
-    memset(component, 0, 0xc0);
-    memset(entity, 0, 0x40);
-    RR_AT(component, 0x18, void *) = entity;
-    RR_AT(component, 0x8c, float) = rolls;
-    Tracked *t = &items[0];
-    t->component = component, t->entity = entity, t->kind = BOMB, t->cap = BOMB_FALLBACK_CAP;
-    cfg.on = 1, cfg.bombs = bombs;
-    test_time = 0;
-    float network = 0.0f;
-    for (int i = 1; i <= (int)(seconds * 60); i++) {
-        test_time = i / 60.0;
-        network = steps * (float)test_time;
-        RR_AT(entity, 0x20, float) = network;   /* this frame's position from the network */
-        lead_item(component, BOMB);
-    }
-    return RR_AT(entity, 0x20, float) - network;
+typedef unsigned char Block[512];
+static _Alignas(16) Block entity,component,model,kart,racer,player,table,gens;
+static uint16_t generation[2];
+static void *slots[2];
+static int replay,ms,duplicate,missing;
+void *rr_ptr(size_t offset) { return offset==D_ENTITY_TABLE ? table : NULL; }
+void *rr_handle_object(void **slot) { return *slot; }
+void *rr_racer_of(void *k) { return k==kart ? racer : NULL; }
+void *rr_component(void *e,int meta) { assert(meta==0x2acf5d8); return e==entity&&!missing ? model : NULL; }
+int runtime_replay_playing(void) { return replay; }
+int runtime_net_ping_view(PingPeer *out,int max) {
+    assert(max>=3);
+    out[0]=(PingPeer){"unrelated",390};
+    out[1]=(PingPeer){"Player",ms};
+    out[2]=(PingPeer){"player",100};
+    return duplicate ? 3 : 2;
 }
-
-int main(void) {
-    _Alignas(16) char component[0xc0], entity[0x40];
-    cfg.fixed_ms = 200;
-    /* network steps say 6000 a second, the bomb rolls at 4000: drawn 4000 x 0.2 s ahead, not 6000 x 0.2 */
-    float ahead = run(component, entity, 4000.0f, 6000.0f, 1, 1.0);
-    assert(fabsf(ahead - 800.0f) < 20.0f);
-    assert(items[0].rolls == 4000.0f && items[0].jumps == 0);
-    /* thrown backwards: the speed is negative, its size counts */
-    ahead = run(component, entity, -4000.0f, 4000.0f, 1, 1.0);
-    assert(fabsf(ahead - 800.0f) < 20.0f);
-    /* its speed unknown: no faster than the fallback cap */
-    ahead = run(component, entity, 0.0f, 9000.0f, 1, 1.0);
-    assert(ahead <= BOMB_FALLBACK_CAP * 0.2f + 20.0f);
-    /* a network burst (two frames' steps late, then 700 units at once): not a jump, the lead stays */
-    ahead = run(component, entity, 4000.0f, 4000.0f, 1, 1.0);
-    const int jumps = items[0].jumps;
-    float network = RR_AT(entity, 0x20, float) - ahead;
-    test_time += 1 / 60.0;
-    RR_AT(entity, 0x20, float) = network;           /* stalled */
-    lead_item(component, BOMB);
-    test_time += 1 / 60.0;
-    network += 700.0f;
-    RR_AT(entity, 0x20, float) = network;           /* the burst */
-    lead_item(component, BOMB);
-    assert(items[0].jumps == jumps);
-    assert(RR_AT(entity, 0x20, float) - network > 600.0f);
-    /* a real teleport (spawn, removal): a jump, and the drawn offset is kept meanwhile */
-    test_time += 1 / 60.0;
-    network += 20000.0f;
-    RR_AT(entity, 0x20, float) = network;
-    lead_item(component, BOMB);
-    assert(items[0].jumps == jumps + 1);
-    assert(RR_AT(entity, 0x20, float) - network > 600.0f);
-    /* BB_ITEM_LEAD_BOMB=0: where the network has it */
-    ahead = run(component, entity, 4000.0f, 4000.0f, 0, 1.0);
-    assert(ahead == 0.0f);
-    /* no fixed lead and no round trip known (no ping list): not led */
-    cfg.fixed_ms = -1;
-    ahead = run(component, entity, 4000.0f, 4000.0f, 1, 1.0);
-    assert(ahead == 0.0f);
-    puts("item lead bomb: ok");
+static void setup(void) {
+    memset(items,0,sizeof items);
+    memset(entity,0,sizeof entity);
+    memset(model,0,sizeof model);
+    memset(component,0,sizeof component);
+    generation[1]=0x8001;
+    slots[1]=entity;
+    RR_AT(table,0x20,void **)=slots;
+    RR_AT(table,0x28,void *)=gens;
+    RR_AT(gens,0xc,int)=2;
+    RR_AT(gens,0x20,uint16_t *)=generation;
+    RR_AT(component,0x18,void *)=entity;
+    RR_AT(component,0x28,void *)=kart;
+    RR_AT(component,0x8c,float)=4000;
+    RR_AT(racer,0x10,void *)=player;
+    RR_AT(player,0x68,const char *)="Player";
+    RR_AT(entity,0xa8,void *)=model;
+    RR_AT(model,0x18,void *)=entity;
+    RR_AT(model,0xc8,float)=7;
+    model[0xd5]=1;
+    ms=80;
+    replay=missing=duplicate=0;
+    cfg.fixed_ms=-1;
+    bomb_view_racing=1;
+}
+static float step(float x,double now) {
+    RR_AT(entity,0x20,float)=x;
+    Block before,physics;
+    memcpy(before,entity,sizeof before);
+    memcpy(physics,component,sizeof physics);
+    bomb_view(component,now);
+    assert(!memcmp(before,entity,sizeof before));
+    assert(!memcmp(physics,component,sizeof physics));
+    assert(!RR_AT(model,0xcc,float) && !RR_AT(model,0xd0,float));
+    return RR_AT(model,0xc8,float)-7;
+}
+static float run(int hz,float speed) {
+    float d=0;
+    for(int i=0;i<=hz;i++) d=step(speed*i/hz,(double)i/hz);
+    return d;
+}
+static unsigned char *image;
+unsigned char *rr_game(size_t off) { return image+off; }
+int main(int argc,char **argv) {
+    if (argc==2) {
+        FILE *f=fopen(argv[1],"rb");
+        image=malloc(0x1000000);
+        assert(image && f && !fseek(f,0x4000,SEEK_SET));
+        assert(fread(image,1,0x1000000,f)==0x1000000);
+        fclose(f);
+        assert(bomb_layout(0));
+        image[0xe00fb6]^=1;
+        assert(!bomb_layout(0));
+        free(image);
+    }
+    const int rates[]={30,60,90,120,144,240};
+    for(unsigned i=0;i<sizeof rates/sizeof *rates;++i) {
+        setup();
+        float lead=run(rates[i],4000);
+        assert(fabsf(lead-4000.f*(.04f+1.f/60))<.1f);
+        assert(fabsf(step(4000,1)-lead)<.1f); /* no accumulation */
+        assert(step(4000,1.11)==0); /* no stale flight */
+        setup();
+        RR_AT(component,0x8c,float)=-4000;
+        assert(fabsf(run(rates[i],-4000)+lead)<.1f);
+    }
+    setup(); ms=800; assert(fabsf(run(60,6000)-400)<.1f);
+    assert(step(5950,1.016)==0); /* bounce */
+    for(int i=1;i<=12;++i) step(5950-i*60.f,1.016+i/60.);
+    assert(RR_AT(model,0xc8,float)<7);
+    assert(step(30000,1.24)==0); /* teleport */
+    assert(step(NAN,1.25)==0);
+    setup(); cfg.bombs=0; assert(!run(60,4000)); cfg.bombs=1;
+    setup(); ms=-1; assert(!run(60,4000));
+    setup(); duplicate=1; assert(!run(60,4000));
+    setup(); model[0xd4]=1; assert(!run(60,4000));
+    setup(); model[0xd5]=0; assert(!run(60,4000));
+    setup(); entity[0x3b]=1; assert(!run(60,4000));
+    setup(); replay=1; assert(!run(60,4000));
+    setup(); bomb_view_racing=0; assert(!run(60,4000));
+    setup(); missing=1; assert(!run(60,4000));
+    setup(); generation[1]=0; assert(!run(60,4000));
+    setup(); cfg.fixed_ms=0; assert(!run(60,4000));
+    setup(); assert(run(60,4000)>0);
+    RR_AT(kart,0x20,float)=4400;
+    bomb_compare_hit(0,kart,0,1);
+    bomb_compare_hit(0,kart,1,1);
+    assert(bomb_damage[0].exploding && RR_AT(kart,0x20,float)==4400);
+    bomb_restore(items); assert(RR_AT(model,0xc8,float)==7);
+    assert(step(4070,1.017)>0);
+    RR_AT(model,0xc8,float)=29; /* changed by engine */
+    bomb_restore(items); assert(RR_AT(model,0xc8,float)==29);
+    assert(step(4140,1.034)>22);
+    ++generation[1];
+    float newer=RR_AT(model,0xc8,float);
+    bomb_restore(items); assert(RR_AT(model,0xc8,float)==newer);
+    RR_AT(model,0xc8,float)=7;
+    assert(step(4200,1.05)==0 && items[0].samples==1);
+    /* Delayed owner and uneven 30 Hz snapshots on a 120 Hz display. */
+    setup(); RR_AT(component,0x28,void *)=NULL;
+    assert(!run(120,4000));
+    RR_AT(component,0x28,void *)=kart;
+    for(int i=0;i<=120;i++) step(4000+4000.f*(i/4)/30.,1+i/120.);
+    assert(RR_AT(model,0xc8,float)>7 && items[0].farthest<=400.01f);
+    puts("PASS render offset, 30-240 Hz, stale/rollback, generation, bounce, lag and authority");
 }

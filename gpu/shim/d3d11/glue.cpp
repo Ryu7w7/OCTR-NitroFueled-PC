@@ -2,13 +2,14 @@
 // bbport: what the Direct3D 11 renderer asks of its host (glue.h).
 #include "glue.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
-#include <set>
 #include <string_view>
 #include <unordered_map>
 
+#include "../bbport_low_latency.h"
 #include "../bbport_native_memory.h"
 #include "core/libraries/kernel/process.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
@@ -31,8 +32,17 @@ struct Page {
 // write, which marks it (the write itself goes on), and watched again when the copy is refreshed.
 std::mutex g_pages_mutex;
 std::unordered_map<u64, Page> g_pages;
-std::set<u64> g_written_pages;  // the pages with `written` set: a check looks here, not page by page
 std::atomic<u64> g_writes{1};
+
+// When each page was last written, as g_writes counts. Every copy remembers since when it holds what is
+// there and compares: one mark for all, which the first copy to look took down, left the others that share
+// the page (small meshes and textures do) with the old bytes. In blocks: most have nothing new.
+constexpr u64 kBlockPages = 256;
+struct Block {
+    u64 newest = 0;
+    u64 pages[kBlockPages] = {};
+};
+std::unordered_map<u64, Block> g_written_at;
 
 // Consecutive pages in one call.
 struct WatchRun {
@@ -61,7 +71,8 @@ void Written(Page& page, u64 p, WatchRun& run) {
         run.Add(p);
     }
     page.written = true;
-    g_written_pages.insert(p);
+    Block& block = g_written_at[p / kPage / kBlockPages];
+    block.newest = block.pages[p / kPage % kBlockPages] = g_writes.load(std::memory_order_relaxed) + 1;
     if (page.target) {
         page.target->store(true, std::memory_order_release);
     }
@@ -112,15 +123,13 @@ void OnUnmapped(u64 addr, u64 size) {
 void Arm(u64 addr, u64 size) {
     const u64 first = addr & ~(kPage - 1), last = (addr + size - 1) & ~(kPage - 1);
     WatchRun run{true};
+    const bool all_mapped = BbMem::IsMapped(first, last - first + kPage); // asked once, not page by page
     for (u64 p = first; p <= last; p += kPage) {
         Page& page = g_pages[p];
-        if (page.written) {
-            page.written = false;
-            g_written_pages.erase(p);
-        }
+        page.written = false;
         page.first = first;
         page.last = last;
-        if (!page.watched && BbMem::IsMapped(p, kPage)) {
+        if (!page.watched && (all_mapped || BbMem::IsMapped(p, kPage))) {
             page.watched = true;
             run.Add(p);
         }
@@ -188,6 +197,10 @@ bool PageMapped(u64 page, u64 generation) {
 }
 } // namespace
 
+bool GuestLowLatency() {
+    return BbLatency::Active();
+}
+
 bool GuestReadable(u64 addr, u64 size) {
     if (addr >= g_image_base && addr + size <= g_image_base + g_image_size) {
         return true;
@@ -219,20 +232,38 @@ bool GuestReadable(u64 addr, u64 size) {
     return true;
 }
 
-bool GuestWrittenSince(u64 addr, u64 size, bool reset) {
-    const u64 first = addr & ~(kPage - 1), last = (addr + size - 1) & ~(kPage - 1);
+bool GuestWrittenSince(u64 addr, u64 size, u64 since, bool* shared) {
+    const u64 first = addr / kPage, last = (addr + size - 1) / kPage;
     std::lock_guard lk(g_pages_mutex);
-    const auto it = g_written_pages.lower_bound(first);
-    const bool written = it != g_written_pages.end() && *it <= last;
-    if (written && reset) {
-        Arm(addr, size);
+    bool written = false, marked = false;
+    for (u64 b = first / kBlockPages; b <= last / kBlockPages; b++) {
+        const auto it = g_written_at.find(b);
+        if (it == g_written_at.end() || it->second.newest <= since) {
+            continue;
+        }
+        const u64 from = std::max(first, b * kBlockPages), to = std::min(last, b * kBlockPages + kBlockPages - 1);
+        for (u64 p = from; p <= to; p++) {
+            if (it->second.pages[p % kBlockPages] <= since) {
+                continue;
+            }
+            written = true;
+            if (!shared) {
+                return true;
+            }
+            const auto page = g_pages.find(p * kPage);
+            marked |= page != g_pages.end() && page->second.written;
+        }
+    }
+    if (shared) {
+        *shared = written && !marked;
     }
     return written;
 }
 
-void GuestResetWritten(u64 addr, u64 size) {
+u64 GuestWatch(u64 addr, u64 size) {
     std::lock_guard lk(g_pages_mutex);
     Arm(addr, size);
+    return g_writes.load(std::memory_order_relaxed);
 }
 
 u64 GuestWriteCount() {

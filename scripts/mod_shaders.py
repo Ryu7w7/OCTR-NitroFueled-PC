@@ -68,16 +68,31 @@ def close_owned_game(parent_pid,executable):
     user.EnumWindows.argtypes=[callback,w.LPARAM];user.EnumWindows(visit,0)
     return bool(requested)
 
+def family(pid):
+    """Linux: pid and every process started from it (from /proc/<pid>/stat, whose name may hold spaces)"""
+    children={}
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit():continue
+        try:parent=int((entry/'stat').read_text(errors='replace').rpartition(')')[2].split()[1])
+        except (OSError,ValueError,IndexError):continue   # it ended meanwhile
+        children.setdefault(parent,[]).append(int(entry.name))
+    found=[pid]
+    for at in found:found+=children.get(at,[])
+    return found
+
 def close_owned_game_posix(pid,executable):
-    """Linux: the setup's run.sh becomes the engine (exec, same PID). Once /proc names our engine,
-    SIGTERM, which SDL turns into a quit request: the game closes as from its window's close
-    button and ends with code 0 (gpu/shim/window.cpp). False while run.sh is still preparing."""
+    """Linux: the engine among the processes of the setup's run.sh (scripts/launch_lock.py's supervisor, the script
+    and the game). Once /proc names our engine, SIGTERM, which SDL turns into a quit request: the game closes as from
+    its window's close button and ends with code 0 (gpu/shim/window.cpp). Only the engine gets it: the supervisor
+    would stop the launch as failed. False while run.sh is still preparing."""
     import signal
-    try:
-        if Path(f'/proc/{pid}/exe').resolve()!=Path(executable).resolve():return False
-        os.kill(pid,signal.SIGTERM)
-    except OSError:return False
-    return True
+    for member in family(pid):
+        try:
+            if Path(f'/proc/{member}/exe').resolve()!=Path(executable).resolve():continue
+            os.kill(member,signal.SIGTERM)
+        except OSError:continue
+        return True
+    return False
 
 def wait_for_setup(process,user,operations,executable,status,clock=time.monotonic,sleep=time.sleep,closer=close_owned_game):
     """Close normally after inputs remain complete for three seconds; never force kill."""
@@ -123,7 +138,7 @@ def ensure_shaders(root,state,game,user,plan,environment,status,prepare_only=Fal
     # Linux: BB_PREBUILT keeps run.sh on the package's engine (else it would build one); the
     # screen and controller choices let it be played on a Steam Deck in game mode.
     # BB_PROGRESS_DIR: the agreement accepted here goes to the player's own save.
-    kept=('BB_LANGUAGE','BB_ONLINE_NAME','BB_USER_NAME','BB_PROGRESS_DIR')+(() if os.name=='nt' else ('BB_PREBUILT','BB_FULLSCREEN','BB_DISPLAY','BB_GAMEPAD'))
+    kept=('BB_LANGUAGE','BB_MENU_LANGUAGE','OCTR_ORIGINAL_LC_ALL','BB_ONLINE_NAME','BB_USER_NAME','BB_PROGRESS_DIR')+(() if os.name=='nt' else ('BB_PREBUILT','BB_FULLSCREEN','BB_DISPLAY','BB_GAMEPAD'))
     for key in kept:
         if key in environment:env[key]=environment[key]
     env.update(BB_MOD_PACKAGES_SKIP='1',BB_GAME_DIR=str(baseline['game']),BB_USER_DIR=str(setup_user),BB_DATA_DIR=str(data),

@@ -32,6 +32,9 @@ struct runtime_ranked_result {
     uint64_t room, generation;
     int mode, ready, ranked, ranked_before;
     int mmr, before, delta, tier, tier_before, placements;
+    /* Display only. Can be populated even while ready is false. */
+    int finish_count;
+    struct { uint64_t pid; int ticks; } finishes[8];
 };
 void runtime_ranked_race_begin(void);
 int runtime_ranked_result_copy(struct runtime_ranked_result *out);

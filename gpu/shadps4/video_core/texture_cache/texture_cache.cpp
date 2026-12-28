@@ -575,7 +575,9 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
                 // We need to have a larger, already allocated image to copy this one into
                 if (merged_image_id) {
                     auto& merged_image = slot_images[merged_image_id];
-                    runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+                    if (cache_image.HasPictureOfItsOwn()) { // as in ExpandImage
+                        runtime.CopyMip(&cache_image, &merged_image, mip, slice);
+                    }
                     FreeImage(cache_image_id);
                 }
             }
@@ -593,7 +595,11 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     auto& new_image = slot_images[new_image_id];
 
     RefreshImage(new_image);
-    runtime.CopyImage(&src_image, &new_image);
+    // bbport: only what the GPU alone has is copied. The memory of a texture that is gone can hold another with
+    // more levels (a course's floor over a driver's fur map): the old picture then stayed over the new one.
+    if (src_image.HasPictureOfItsOwn()) {
+        runtime.CopyImage(&src_image, &new_image);
+    }
 
     if (src_image.binding.is_bound || src_image.binding.is_target) {
         src_image.binding.needs_rebind = 1u;
@@ -1006,6 +1012,9 @@ void TextureCache::RefreshImage(Image& image) {
     }
 
     runtime.UploadImage(&image, buffer, image_copies);
+    if (!is_gpu_modified) {
+        image.gpu_picture = false; // all of it comes from the memory now
+    }
 }
 
 vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,

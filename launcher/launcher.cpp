@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <array>
@@ -453,15 +454,23 @@ FolderInfo Analyze(const fs::path& dir) {
 
 fs::path ExeDir();
 
-/// The port folder: the launcher's own (portable package), or the source tree above out\.
+/// The port folder: app\ beside the launcher (1.0.0's package, scripts/data_folder.py), the launcher's own
+/// (0.9.9 and earlier), or the source tree above out\.
 fs::path FindRoot() {
     fs::path dir = ExeDir();
     for (int i = 0; i < 3 && !dir.empty(); ++i) {
         std::error_code ec;
+        if (i == 0 && fs::is_regular_file(dir / L"app" / L"run.py", ec)) return dir / L"app";
         if (fs::is_regular_file(dir / L"run.py", ec)) return dir;
         dir = dir.parent_path();
     }
     return ExeDir();
+}
+
+/// The installation's own folder: the one holding app\ and data\ (1.0.0), else the port folder itself.
+fs::path TopFolder(const fs::path& root) {
+    std::error_code ec;
+    return root.filename() == L"app" && fs::is_regular_file(root / L"run.py", ec) ? root.parent_path() : root;
 }
 
 std::wstring Quote(const std::wstring& s) {
@@ -622,6 +631,7 @@ struct App {
     std::string update_version;          // the version it names ("" = the package's own is unknown)
     unsigned long exit_code = 0;
     bool show_exit = false, stopped = false;
+    fs::file_time_type play_started{};   // when Play was pressed (KeepStartLog)
 
     // Monitors and controllers (bb-gpu-capabilities).
     std::vector<std::pair<std::string, std::string>> displays;  // value (number), label
@@ -643,6 +653,7 @@ struct App {
     // Patches tab.
     std::vector<PatchInfo> patches;
     std::vector<std::string> patch_enabled, patch_disabled;
+    std::vector<std::string> mod_order;  // patches.json's: the package that wins a shared file first
     // Saves tab.
     std::vector<SaveSlot> saves;
     std::vector<Backup> backups;
@@ -1506,51 +1517,12 @@ int GpuIndex(const std::vector<App::Gpu>& gpus, const std::string& name, int nth
 bool UpdateBusy();
 
 void LaunchGameProcess();
-bool SpawnSecondInstance(const std::string& nick);
+void KeepStartLog();
 void FormNote(const char* text);
 void BeginGameEnv();
 void SetPlatformGameEnv();
 void ApplyPlatformCapabilities();
 void PlatformSettings();
-/// A second player on this PC (issue #287): a second game with its own data folder, nickname,
-/// controllers and port (scripts/second_instance.py), started while the main one runs, with its
-/// environment. The two can join the same room online, each on a screen with a controller.
-void SecondPlayerPanel() {
-    App& a = g_app;
-    static char nick[17] = "";
-    static bool loaded = false;
-    static std::string message;
-    static bool error = false;
-    if (!loaded) {
-        loaded = true;
-        std::snprintf(nick, sizeof nick, "%s", a.launcher.Get("second_nick").c_str());
-    }
-    if (!ImGui::TreeNode(T("Segundo jugador en este PC", "Second player on this PC"))) return;
-    FormNote(T("Abre otra ventana del juego para un segundo jugador, con su propio apodo, mandos y partidas guardadas. "
-               "Los dos podéis entrar a la misma sala online. Configura su mando dentro de esa ventana (Insert / L3+R3).",
-               "Opens another game window for a second player, with their own nickname, controllers and saves. "
-               "Both of you can join the same online room. Set up their controller in that window (Insert / L3+R3)."));
-    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 10.0f);
-    ImGui::InputText(T("Apodo del 2.º jugador##second", "Player 2 nickname##second"), nick, sizeof nick,
-                     ImGuiInputTextFlags_CallbackCharFilter, NickFilter);
-    const std::string chosen = Trim(nick);
-    const std::string main_nick = Trim(a.online_name_buf);
-    const bool same = !chosen.empty() && Lower(chosen) == Lower(main_nick);
-    ImGui::BeginDisabled(chosen.size() < 3 || same);
-    if (ImGui::Button(T("Abrir segunda instancia", "Open a second instance"))) {
-        a.launcher.Set("second_nick", chosen);
-        SaveLauncher();
-        error = !SpawnSecondInstance(chosen);
-        message = error ? T("No se pudo abrir la segunda instancia.", "Could not open the second instance.")
-                        : T("Abriendo la segunda instancia... (tarda como el primer arranque)",
-                            "Opening the second instance... (it takes as long as a first start)");
-    }
-    ImGui::EndDisabled();
-    if (same) ImGui::TextColored(kYellow, "%s", T("Usa un apodo distinto al tuyo.", "Use a nickname other than yours."));
-    if (!message.empty()) ImGui::TextColored(error ? kRed : kGreen, "%s", message.c_str());
-    ImGui::TreePop();
-}
-
 void StartGame() {
     App& a = g_app;
     if (!a.python || a.game_running || UpdateBusy()) return;
@@ -1565,6 +1537,7 @@ void StartGame() {
         a.log.clear();
         a.last_status.clear();
     }
+    a.play_started = fs::file_time_type::clock::now();
     {
         // The EOS bridge, when this network reaches the server only through it.
         std::string map, ip, peers;
@@ -1596,7 +1569,7 @@ void StartGame() {
     }
     SetEnv(L"BB_PRESENT_MODE", a.launcher.Get("present_mode", "Mailbox"));
     SetEnv(L"BB_GAMEPAD", a.launcher.Get("gamepad"));
-    SetEnv(L"BB_MENU_LANGUAGE", g_spanish ? "es" : "en");  // the in-game menu follows the launcher
+    SetEnv(L"BB_MENU_LANGUAGE", g_language);  // auto uses the desktop UI, including regional variants
     SetEnv(L"BB_SAVE_LOG", a.launcher.Flag("save_log", false) ? "1" : "");
     // Discord presence: the game writes what the player does there (src/runtime_presence.c), and
     // run.py the tracks' own names beside it (scripts/track_names.py).
@@ -2258,6 +2231,7 @@ void PollJobs() {
         // one opened (20/11).
         if (!LauncherVisible()) BringLauncherToFront();
         a.show_exit = true;
+        KeepStartLog();
         RefreshGameSettings(true);
         SyncOnlineBuffers();
         {
@@ -2713,7 +2687,7 @@ std::vector<PatchInfo> LoadPatches(bool scan = true) {
     return list;
 }
 
-/// patches.json's "enabled" and "disabled" string lists (the file only holds those).
+/// patches.json's "enabled", "disabled" and "mod_order" string lists (the file only holds those).
 void ReadPatchConfig(std::vector<std::string>& enabled, std::vector<std::string>& disabled) {
     enabled.clear();
     disabled.clear();
@@ -2736,6 +2710,8 @@ void ReadPatchConfig(std::vector<std::string>& enabled, std::vector<std::string>
     };
     read_list("enabled", enabled);
     read_list("disabled", disabled);
+    g_app.mod_order.clear();
+    read_list("mod_order", g_app.mod_order);
 }
 
 void WritePatchConfig(const std::vector<std::string>& enabled, const std::vector<std::string>& disabled) {
@@ -2752,7 +2728,8 @@ void WritePatchConfig(const std::vector<std::string>& enabled, const std::vector
         return out + "]";
     };
     WriteTextAtomic(g_app.data / L"patches.json",
-                    "{\n  \"enabled\": " + list(enabled) + ",\n  \"disabled\": " + list(disabled) + "\n}\n");
+                    "{\n  \"enabled\": " + list(enabled) + ",\n  \"disabled\": " + list(disabled) +
+                        ",\n  \"mod_order\": " + list(g_app.mod_order) + "\n}\n");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3103,7 +3080,6 @@ void PlayTab() {
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.20f, 0.28f, 1.0f));
         if (ImGui::Button(T("Cerrar el juego", "Stop the game"), ImVec2(-FLT_MIN, play_height))) StopGame();
         ImGui::PopStyleColor(2);
-        SecondPlayerPanel();
     } else {
         ImGui::BeginDisabled(!ready || busy || !a.python);
         ImGui::PushFont(g_ctr_font, ImGui::GetStyle().FontSizeBase * 1.5f);
@@ -3140,13 +3116,20 @@ void PlayTab() {
             version = a.update_version;
         }
         const int percent = a.update_percent.load();
-        if (version.empty())
+        if (percent >= 100) {   // downloaded: its "done" line takes the line away (scripts/components.py progress)
+            if (version.empty())
+                ImGui::TextColored(kGreen, "%s", T("Actualización de OCTR descargada.", "OCTR update downloaded."));
+            else
+                ImGui::TextColored(kGreen, T("Actualización OCTR v%s descargada.", "OCTR update v%s downloaded."), version.c_str());
+        } else if (version.empty())
             ImGui::TextColored(kYellow, "%s", T("Descargando actualización de OCTR...", "Downloading an OCTR update..."));
         else
             ImGui::TextColored(kYellow, T("Descargando actualización OCTR v%s", "Downloading OCTR update v%s"), version.c_str());
-        char overlay[16];
-        std::snprintf(overlay, sizeof overlay, "%d %%", percent);
-        ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
+        if (percent < 100) {
+            char overlay[16];
+            std::snprintf(overlay, sizeof overlay, "%d %%", percent);
+            ImGui::ProgressBar(percent / 100.0f, ImVec2(-FLT_MIN, 0), overlay);
+        }
     } else if (a.game_running) {
         ImGui::TextColored(kYellow, "%s", T("El juego está abierto. El primer arranque compila shaders y tarda un poco.",
                                             "The game is running. The first start compiles shaders and takes a while."));
@@ -3593,7 +3576,7 @@ void GraphicsSettings() {
         static constexpr Choice kRenderer[] = {{"Vulkan (shadPS4)", "Vulkan (shadPS4)", "shadps4"},
                                                {"Vulkan nativo", "Native Vulkan", "native"},
                                                #ifdef _WIN32
-                                               {"DirectX 11 (experimental)", "DirectX 11 (experimental)", "d3d11"},
+                                               {"DirectX 11", "DirectX 11", "d3d11"},
 #endif
         };
         if (GameChoiceCombo(T("Motor gráfico", "Graphics engine"), "renderer", kRenderer, "shadps4", 16.0f)) SaveGameIni();
@@ -5075,6 +5058,83 @@ void SetModOn(const PatchInfo& p, bool on) {
     WritePatchConfig(a.patch_enabled, a.patch_disabled);
 }
 
+/// The installed packages as the launch ranks them (scripts/mod_packages.py in_order): the player's order first,
+/// then the others by their id. Of two that change the same file, the first has it.
+std::vector<const PatchInfo*> RankedMods() {
+    std::vector<const PatchInfo*> list;
+    for (const auto& p : g_app.patches) if (VisibleMod(p) && !PackagePatchId(p).empty()) list.push_back(&p);
+    const auto& order = g_app.mod_order;
+    const auto place = [&](const PatchInfo* p) { return std::find(order.begin(), order.end(), PackagePatchId(*p)) - order.begin(); };
+    std::stable_sort(list.begin(), list.end(), [&](const PatchInfo* x, const PatchInfo* y) {
+        const auto i = place(x), j = place(y);
+        return i != j ? i < j : Lower(PackagePatchId(*x)) < Lower(PackagePatchId(*y));
+    });
+    return list;
+}
+
+/// Moves a package one place up (-1) or down (1) in that order.
+void MoveMod(const std::string& id, int by) {
+    std::vector<std::string> order;
+    for (const PatchInfo* p : RankedMods()) order.push_back(PackagePatchId(*p));
+    const auto at = std::find(order.begin(), order.end(), id);
+    const auto to = at - order.begin() + by;
+    if (at == order.end() || to < 0 || to >= std::ptrdiff_t(order.size())) return;
+    std::iter_swap(at, order.begin() + to);
+    g_app.mod_order = std::move(order);
+    WritePatchConfig(g_app.patch_enabled, g_app.patch_disabled);
+}
+
+/// What the last launch took from a mod (mod-state/conflicts.txt, scripts/mod_packages.py save_notes).
+struct ModClash { std::string mod, kind, other, files; int count = 0; };
+const std::vector<ModClash>& ModClashes() {
+    static std::vector<ModClash> list;
+    static std::string last;
+    static double next = 0;
+    if (ImGui::GetTime() < next) return list;
+    next = ImGui::GetTime() + 1.0;
+    std::error_code ec;
+    const fs::path path = g_app.data / L"mod-state" / L"conflicts.txt";
+    std::string text = fs::is_regular_file(path, ec) ? ReadText(path) : std::string();
+    if (text == last) return list;
+    last = text;
+    list.clear();
+    for (size_t at = 0; at < text.size();) {
+        const size_t end = std::min(text.find('\n', at), text.size());
+        std::vector<std::string> f;
+        for (size_t i = at; i <= end;) {
+            const size_t tab = std::min(text.find('\t', i), end);
+            f.push_back(Trim(text.substr(i, tab - i)));
+            i = tab + 1;
+        }
+        if (f.size() >= 5) list.push_back({f[0], f[1], f[2], f[4], std::atoi(f[3].c_str())});
+        at = end + 1;
+    }
+    return list;
+}
+
+void ModClashLines(const std::string& id) {
+    for (const ModClash& c : ModClashes()) {
+        if (c.mod != id) continue;
+        char line[512];
+        if (c.kind == "files")
+            std::snprintf(line, sizeof line, T("Última partida: %d archivo(s) los puso «%s», que está más arriba. El resto de este mod se usó.",
+                          "Last launch: %d file(s) came from \"%s\", which is higher in the list. The rest of this mod was used."), c.count, c.other.c_str());
+        else if (c.kind == "needs")
+            std::snprintf(line, sizeof line, T("Última partida: no se cargó, porque necesita «%s».",
+                          "Last launch: not loaded, as it needs \"%s\"."), c.other.c_str());
+        else if (c.other.empty())
+            std::snprintf(line, sizeof line, "%s", T("Última partida: no se cargó; su código choca con el de otro mod o parche.",
+                          "Last launch: not loaded; its code clashes with another mod or patch."));
+        else
+            std::snprintf(line, sizeof line, T("Última partida: no se cargó; choca con «%s». Súbelo en la lista para darle prioridad.",
+                          "Last launch: not loaded; it clashes with \"%s\". Move it up in the list to give it priority."), c.other.c_str());
+        ImGui::PushStyleColor(ImGuiCol_Text, kYellow);
+        ImGui::TextWrapped("%s", line);
+        ImGui::PopStyleColor();
+        if (!c.files.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", c.files.c_str());
+    }
+}
+
 void ModHeading(const char* title) {
     if (g_font_heading) ImGui::PushFont(g_font_heading, ImGui::GetStyle().FontSizeBase * 1.12f);
     ImGui::TextUnformatted(title);
@@ -5238,7 +5298,8 @@ bool ModConfigureIcon() {
     return clicked;
 }
 
-bool ModCard(const PatchInfo& p) {
+/// rank, ranked: its place among the packages and how many there are (arrows with two or more); move: where it goes
+bool ModCard(const PatchInfo& p, int rank = 0, int ranked = 0, int* move = nullptr) {
     const bool package = !PackagePatchId(p).empty();
     bool on = ModIsOn(p), remove = false;
     ImGui::PushID(p.key.c_str());
@@ -5257,7 +5318,8 @@ bool ModCard(const PatchInfo& p) {
     const float right = ImGui::GetWindowContentRegionMax().x;
     static std::set<std::string> expanded;
     const bool details = expanded.count(p.key) != 0;
-    const float action_width = package ? (p.mod_options.empty()?76.0f:112.0f) : 32.0f;
+    const bool arrows = move && ranked > 1;
+    const float action_width = (package ? (p.mod_options.empty()?76.0f:112.0f) : 32.0f) + (arrows ? 72.0f : 0.0f);
     // A separate text child wraps long names/metadata without colliding with actions.
     ImGui::BeginChild("summary", ImVec2(std::max(80.0f,right-text_x-action_width-12),0), ImGuiChildFlags_AutoResizeY,
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
@@ -5281,6 +5343,7 @@ bool ModCard(const PatchInfo& p) {
     const bool unlock = p.ini_key && std::strcmp(p.ini_key,"patch_unlock_all")==0;
     if (unlock) description = T("Desbloquea el contenido que el juego concede al cumplir sus condiciones, con el interruptor de las demos E3/PAX.",
                                "Unlocks what the game normally grants for meeting its unlock conditions, using the same switch as the E3/PAX demos.");
+    if (package && on) ModClashLines(PackagePatchId(p));
     if (details && description) ImGui::TextWrapped("%s",description);
     if (unlock && details) {
         ImGui::Spacing();
@@ -5309,6 +5372,19 @@ bool ModCard(const PatchInfo& p) {
     ImGui::SetCursorPos(ImVec2(right-action_width,top));
     if (package) {
         ImGui::BeginDisabled(g_app.game_running || !g_app.python);
+        if (arrows) for (const int by : {-1, 1}) {
+            ImGui::BeginDisabled(by < 0 ? rank == 0 : rank == ranked - 1);
+            if (ImGui::Button(by < 0 ? "##up" : "##down", ImVec2(32,25))) *move = by;
+            const ImVec2 r0=ImGui::GetItemRectMin();
+            const float x=r0.x+16, y=r0.y+12.5f, k=float(by);
+            const ImU32 arrow=ImGui::GetColorU32(ImGuiCol_Text);
+            ImGui::GetWindowDrawList()->AddLine({x-5,y-2.5f*k},{x,y+2.5f*k},arrow,1.6f);
+            ImGui::GetWindowDrawList()->AddLine({x,y+2.5f*k},{x+5,y-2.5f*k},arrow,1.6f);
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", T("Orden: si dos mods cambian el mismo archivo, se usa el del que está más arriba.",
+                                                                  "Order: when two mods change the same file, the one higher in the list is used."));
+            ImGui::EndDisabled();
+            ImGui::SameLine(0,4);
+        }
         if (!p.mod_options.empty()) {
             if(ModConfigureIcon()){g_mod_configuration.mod=p;g_mod_configuration.open=true;g_mod_configuration.advanced=false;}
             ImGui::SameLine(0,4);
@@ -5428,9 +5504,15 @@ void ModsTab() {
     ImGui::EndGroup();
     ImGui::Spacing();
     std::string remove_id, remove_hash;
-    for (const auto& p : a.patches) if (VisibleMod(p) && !p.ini_key) {
-        if (ModCard(p)) { remove_id=PackagePatchId(p); remove_hash=p.mod_hash; }
+    const auto ranked=RankedMods();
+    std::string move_id; int move_by=0;
+    for (size_t i=0;i<ranked.size();++i) {
+        int move=0;
+        if (ModCard(*ranked[i],int(i),int(ranked.size()),&move)) { remove_id=PackagePatchId(*ranked[i]); remove_hash=ranked[i]->mod_hash; }
+        if (move) { move_id=PackagePatchId(*ranked[i]); move_by=move; }
     }
+    for (const auto& p : a.patches) if (VisibleMod(p) && !p.ini_key && PackagePatchId(p).empty()) ModCard(p);
+    if (move_by) MoveMod(move_id,move_by);
     ImGui::PushStyleColor(ImGuiCol_ChildBg,ImVec4(0.015f,0.13f,0.32f,0.82f));
     ImGui::PushStyleColor(ImGuiCol_Border,ImVec4(.18f,.29f,.44f,1));
     ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding,11);
@@ -8243,6 +8325,22 @@ fs::path LatestRunLog() {
     return latest;
 }
 
+/// A start that ended before run.py (run.sh) had its log open, with Python blocked or a script taken away by an
+/// antivirus, leaves what the launcher read from it: the player had "no run log yet" and nothing to send. In a file of
+/// its own, because last_run.log may be another open game's.
+void KeepStartLog() {
+    App& a = g_app;
+    if (a.exit_code == 0 || a.stopped) return;
+    std::error_code ec;
+    const fs::path latest = LatestRunLog();
+    // FAT32 keeps a file's time in steps of two seconds
+    if (!latest.empty() && fs::last_write_time(latest, ec) + std::chrono::seconds(2) >= a.play_started && !ec) return;
+    std::ofstream out(a.data / L"last_run_launcher.log", std::ios::binary | std::ios::trunc);
+    out << "SacredFire " << a.version << ": the start ended with code " << a.exit_code << "\n";
+    std::scoped_lock lock{a.mutex};
+    for (const std::string& line : a.log) out << line << "\n";
+}
+
 void OpenRunLog() {
     const auto path = LatestRunLog();
     if (!path.empty()) OpenInShell(path);
@@ -8257,10 +8355,10 @@ void ToolsDataPage() {
     ImGui::BeginDisabled(g_import.state == ImportState::Copying || a.game_running);
     if (ImGui::Button(T("Traer ajustes de otra instalación...", "Bring settings from another installation..."))) {
         if (const auto dir = PickFolder(a.hwnd, L"Otra instalación del port / Another installation of the port",
-                                        a.root.parent_path())) {
+                                        TopFolder(a.root).parent_path())) {
             std::error_code ec;
-            if (SettingsImport::IsUsedInstall(*dir) && !fs::equivalent(*dir, a.root, ec)) {
-                g_import.from = {*dir};
+            if (SettingsImport::IsUsedInstall(*dir) && !fs::equivalent(SettingsImport::DataOf(*dir), a.data, ec)) {
+                g_import.from = {SettingsImport::DataOf(*dir)};
                 g_import.choice = 0;
                 g_import.ask = true;
             } else {
@@ -8421,11 +8519,9 @@ ContentState g_content;
 fs::path ContentFolder() {
     const auto override = Env("BB_CONTENT_DIR");
     if (!override.empty()) return TextPath(override);
-#ifdef _WIN32
-    return g_app.root / L"content";    // run.py: content/ beside scripts/ (track_content.content_root)
-#else
-    return g_app.data / L"content";    // run.sh: BB_CONTENT_DIR=$data/content
-#endif
+    // run.py and run.sh: BB_CONTENT_DIR = the data folder's content\ (0.9.9 and earlier on Windows: the port's,
+    // which was its data folder too)
+    return g_app.data / L"content";
 }
 
 void ContentRun(bool repair, bool keep_message = false) {

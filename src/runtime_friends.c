@@ -68,6 +68,8 @@ static void push_event_locked(int kind, const char *name) {
     snprintf(s_events[at].name, RF_NAME, "%s", name);
 }
 
+#include "runtime_dm.inc"
+
 static int in_list(char (*list)[RF_NAME], int count, const char *name) {
     for (int i = 0; i < count; i++)
         if (!_stricmp(list[i], name)) return 1;
@@ -207,6 +209,7 @@ static void refresh(const char *me) {
     s_view.state = RF_READY;
     s_view.friend_count = next->friend_count;
     memcpy(s_view.friends, next->friends, sizeof next->friends);
+    dm_refresh_locked();
     s_view.incoming_count = next->incoming_count;
     memcpy(s_view.incoming, next->incoming, sizeof next->incoming);
     s_view.outgoing_count = next->outgoing_count;
@@ -439,6 +442,7 @@ void runtime_friends_start(void) {
     pthread_mutex_unlock(&s_lock);
     if (!start) return;
     pthread_t thread;
+    if (pthread_create(&thread, NULL, dm_thread, NULL) == 0) pthread_detach(thread);
     if (pthread_create(&thread, NULL, friends_thread, NULL) == 0) {
         pthread_detach(thread);
         runtime_net_trace("Friends: started");

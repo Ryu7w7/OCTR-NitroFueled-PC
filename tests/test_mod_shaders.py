@@ -1,7 +1,7 @@
 """The shader setup's Linux side (scripts/mod_shaders.py): the setup game is closed through a quit
 request only once it is our engine, and the setup then ends normally."""
 from paths import ROOT
-import itertools, os, subprocess, sys, tempfile, unittest
+import itertools, os, subprocess, sys, tempfile, time, unittest
 from pathlib import Path
 import mod_shaders
 
@@ -23,6 +23,22 @@ class PosixSetupTests(unittest.TestCase):
         self.assertIsNone(child.poll())
         self.assertTrue(mod_shaders.close_owned_game_posix(child.pid, sys.executable))
         self.assertEqual(child.wait(10), 0)
+
+    def test_closes_the_engine_under_the_supervisor(self):
+        """run.sh's game is a grandchild of the process the setup started, which must end by itself."""
+        import shutil
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = Path(temporary) / 'engine'
+            shutil.copy(shutil.which('bash'), engine)
+            child = subprocess.Popen(['bash', '-c', 'bash -c \'"$0" -c "sleep 30; :" & wait $!; exit 5\' "$0"; exit 6', str(engine)])
+            self.addCleanup(child.kill)
+            for _ in range(100):
+                if mod_shaders.close_owned_game_posix(child.pid, engine):
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail('the engine was not found')
+            self.assertEqual(child.wait(10), 6)
 
     def test_setup_waits_for_the_cache_then_closes(self):
         with tempfile.TemporaryDirectory() as temporary:

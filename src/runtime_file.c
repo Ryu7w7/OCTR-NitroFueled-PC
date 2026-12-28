@@ -641,13 +641,17 @@ static int private_race_session(void) {
            runtime_online_mode_private_cup_race();
 }
 
+/* The mode of the private race that loads or runs was confirmed with its host (runtime_room_mode_begin_race): the session's
+ * flag may be off by then (the game deletes its old session while it is a guest), and its guest had boxes in Itemless */
+static int race_confirmed(void) { return runtime_room_mode_race_frozen() && !runtime_public_match_active(); }
+
 int runtime_speed_race_active(void) {
     /* A server-confirmed public Itemless lobby, or Itemless chosen for the private room. This
      * predicate gates both archive assets and seasonal pickup spawning; a remembered private
      * selection alone never enables it outside an active eligible room. */
     return runtime_public_itemless_active() ||
            (runtime_speed_mode_enabled() &&
-            (runtime_private_match_active() ||
+            (runtime_private_match_active() || race_confirmed() ||
              (runtime_private_room_active() && private_race_session())));
 }
 
@@ -666,7 +670,7 @@ int runtime_nsane_mode_enabled(void) {
 
 int runtime_nsane_race_active(void) {
     return runtime_nsane_mode_enabled() && !runtime_public_itemless_active() &&
-           (runtime_private_match_active() ||
+           (runtime_private_match_active() || race_confirmed() ||
             (runtime_private_room_active() && private_race_session()));
 }
 

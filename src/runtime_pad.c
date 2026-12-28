@@ -1077,7 +1077,9 @@ static void touch_ids(PadData *d) {
 }
 static void sample(PadData *d) {
     sample_host(d);
-    if (bbgpu_overlay_captures_input()) return;
+    static int lab=-1;           /* its races by themselves go on with the menu open */
+    if (lab<0) { const char *on=getenv("BB_CROSSWORLD_LAB"); lab=on && *on; }
+    if (!lab && bbgpu_overlay_captures_input()) return;
     record_sample(d);
     read_inject();
     replay_sample(d);

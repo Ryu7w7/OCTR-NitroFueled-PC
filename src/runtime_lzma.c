@@ -11,6 +11,8 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 #include <lzma.h>
@@ -20,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 typedef int (ABI *Decode)(void *, void *, size_t *, const void *, size_t *, int *);
 static Decode original_decode;
@@ -126,14 +129,20 @@ static void cache_evict_oldest(void) {
     atomic_fetch_add_explicit(&cache_evicted, 1, memory_order_relaxed);
 }
 
-/* Copies a kept block into `out`; 1 when it was there. */
+/* The hash's seed: the decoder's properties (lc, lp, pb, dictionary) and the size that comes out. */
+static uint64_t block_seed(const unsigned *properties, size_t size) {
+    return ((uint64_t)properties[0] << 56) ^ ((uint64_t)properties[1] << 48) ^ ((uint64_t)properties[2] << 40) ^
+           ((uint64_t)properties[3] << 8) ^ (uint64_t)size;
+}
+
+/* Copies a kept block into `out` (NULL: only whether it is there); 1 when it was there. */
 static int cache_get(uint64_t a, uint64_t b, size_t size, void *out) {
     int found = 0;
     pthread_mutex_lock(&cache_lock);
     for (int e = cache_buckets[a & (uint64_t)cache_bucket_mask]; e != -1; e = cache_entries[e].next) {
         const CacheEntry *entry = &cache_entries[e];
         if (entry->a == a && entry->b == b && entry->size == size) {
-            memcpy(out, entry->data, size);
+            if (out) memcpy(out, entry->data, size);
             found = 1;
             break;
         }
@@ -202,10 +211,7 @@ static ABI __attribute__((noinline)) int decode_block(void *state, void *output,
         uint64_t a = 0, b = 0;
         const int cached = cache_entries && *input_size <= 65536 && *output_size <= 32768;
         if (cached) {
-            const uint64_t seed = ((uint64_t)properties[0] << 56) ^ ((uint64_t)properties[1] << 48) ^
-                                  ((uint64_t)properties[2] << 40) ^ ((uint64_t)properties[3] << 8) ^
-                                  (uint64_t)*output_size;
-            block_hash(input, *input_size, seed, &a, &b);
+            block_hash(input, *input_size, block_seed(properties, *output_size), &a, &b);
             if (cache_get(a, b, *output_size, output)) {
                 *status = 4;
                 atomic_fetch_add_explicit(&cached_blocks, 1, memory_order_relaxed);
@@ -223,6 +229,226 @@ static ABI __attribute__((noinline)) int decode_block(void *state, void *output,
     }
     atomic_fetch_add_explicit(&fallback_blocks, 1, memory_order_relaxed);
     return original_decode(state, output, output_size, input, input_size, status);
+}
+
+/* ---- decoding ahead -------------------------------------------------------------------------
+ * A Warped race loads up to seven tracks one after another (runtime_crossworld.c), and the game's four job workers
+ * decode for the whole load. The processor's other threads decode the next tracks' archives meanwhile, into the cache above:
+ * the game finds those blocks done. Never more of them than the cache keeps, below normal priority, one read at a
+ * time in big pieces (a hard disk). An archive that is not a plain one is left to the game. BB_LZMA_AHEAD=0: off. */
+enum { AHEAD_FILES = 8, AHEAD_WORKERS = 6, AHEAD_READ = 4 << 20, AHEAD_SPARE = 65536 + 16 };
+typedef struct { uint64_t at; uint32_t size; } AheadBlock;
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    char *paths[AHEAD_FILES];
+    int files, workers, current;             /* the file that the game is loading */
+    unsigned race;                           /* another list of files: what is left of the one before is forgotten */
+    int file, open_file;                     /* being decoded; the one that `blocks` is of, -1 */
+    AheadBlock *blocks;
+    int block_count, next_block;
+    uint64_t sizes[AHEAD_FILES];             /* decoded */
+    int version;
+    FILE *in;
+    unsigned long begun_decoded, begun_cached;
+    struct timespec begun;
+} ahead = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER, .open_file = -1};
+static atomic_ulong ahead_blocks;
+
+static int ahead_seek(FILE *f, uint64_t at) {
+#ifdef _WIN32
+    return _fseeki64(f, (long long)at, SEEK_SET);
+#else
+    return fseeko(f, (off_t)at, SEEK_SET);
+#endif
+}
+
+static uint32_t le32(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+
+static int by_place(const void *a, const void *b) {
+    const uint64_t x = ((const AheadBlock *)a)->at, y = ((const AheadBlock *)b)->at;
+    return (x > y) - (x < y);
+}
+
+/* An archive's LZMA blocks in the order they are in it (the layout of scripts/archive_reader.py). 0: none to decode */
+static int ahead_index(FILE *f, AheadBlock **blocks, int *count, int *version, uint64_t *decoded) {
+    unsigned char head[56], *index = NULL;
+    *blocks = NULL, *count = 0, *decoded = 0;
+    if (fread(head, 1, sizeof head, f) != sizeof head || le32(head) != 0x1a414749) return 0;
+    const uint64_t files = le32(head + 12), sector = le32(head + 16);
+    const uint64_t tables[3] = {le32(head + 28), le32(head + 32), le32(head + 36)};        /* 4, 2 and 1 bytes each */
+    const uint64_t length = files * 20 + tables[0] * 4 + tables[1] * 2 + tables[2];
+    *version = (int)le32(head + 4);
+    if (!files || files > 200000 || !sector || length > (64u << 20) || !(index = malloc((size_t)length)) ||
+        fread(index, 1, (size_t)length, f) != length) { free(index); return 0; }
+    const unsigned char *four = index + files * 20, *two = four + tables[0] * 4, *one = two + tables[1] * 2;
+    size_t room = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        size_t n = 0;
+        for (uint64_t i = 0; i < files; i++) {
+            const unsigned char *entry = index + files * 4 + i * 16;
+            const uint64_t offset = le32(entry) | (uint64_t)(entry[4]) << 32;
+            const uint32_t size = le32(entry + 8), how = le32(entry + 12), first = how & 0xfffffff;
+            if (how == 0xffffffff || how >> 28 != 2 || !size) continue;
+            const uint32_t many = (uint32_t)(((uint64_t)size + 32767) / 32768);
+            const int kind = size <= 127 * sector ? 2 : size <= 32767 * sector ? 1 : 0;
+            if ((uint64_t)first + many > tables[kind]) continue;
+            for (uint32_t k = 0; k < many; k++) {
+                uint32_t e;
+                if (kind == 2) e = one[first + k];
+                else if (kind == 1) { uint16_t v; memcpy(&v, two + 2 * (size_t)(first + k), 2); e = v; }
+                else e = le32(four + 4 * (size_t)(first + k));
+                const int shift = kind == 2 ? 7 : kind == 1 ? 15 : 31;
+                if (!(e >> shift)) continue;                         /* kept as it is */
+                if (pass) {
+                    (*blocks)[n].at = offset + (uint64_t)(e & ((1u << shift) - 1)) * sector;
+                    (*blocks)[n].size = k + 1 < many ? 32768 : size - k * 32768;
+                    *decoded += (*blocks)[n].size;
+                }
+                n++;
+            }
+        }
+        room = n;
+        if (!room || (!pass && !(*blocks = malloc(room * sizeof **blocks)))) break;
+    }
+    free(index);
+    if (!room || !*blocks) return 0;
+    qsort(*blocks, room, sizeof **blocks, by_place);
+    *count = (int)room;
+    return 1;
+}
+
+/* One block as it is in an archive: its length, 5 bytes of properties, the data. 1: decoded now, and kept */
+static int ahead_block(const unsigned char *p, size_t there, int version, uint32_t size, unsigned char *out) {
+    const size_t prefix = version >= 13 ? 4 : 2;
+    if (there < prefix + 5) return 0;
+    size_t length = 0;
+    memcpy(&length, p, prefix);
+    p += prefix;
+    if (!length || length > 65536 || there < prefix + 5 + length || p[0] >= 225) return 0;
+    unsigned dictionary = le32(p + 1);
+    if (dictionary < 4096) dictionary = 4096;                        /* what the game's decoder keeps in its state */
+    const unsigned properties[4] = {p[0] % 9u, p[0] / 9u % 5u, p[0] / 45u, dictionary};
+    uint64_t a, b;
+    block_hash(p + 5, length, block_seed(properties, size), &a, &b);
+    if (cache_get(a, b, size, NULL)) return 0;
+    if (!runtime_lzma_block(properties[0], properties[1], properties[2], properties[3], p + 5, length, out, size)) return 0;
+    cache_put(a, b, out, size);
+    atomic_fetch_add_explicit(&ahead_blocks, 1, memory_order_relaxed);
+    return 1;
+}
+
+/* The next blocks to decode (ahead.lock held): 0 when there is nothing for now */
+static int ahead_take(int *first, int *last) {
+    for (; ahead.file < ahead.files; ahead.file++) {
+        const int f = ahead.file;
+        if (f < ahead.current || !f) continue;                       /* the game is past it, or began with it */
+        if (ahead.open_file != f) {
+            if (ahead.in) fclose(ahead.in);
+            free(ahead.blocks);
+            ahead.blocks = NULL, ahead.block_count = ahead.next_block = 0, ahead.open_file = f;
+            ahead.in = fopen(ahead.paths[f], "rb");
+            if (!ahead.in || !ahead_index(ahead.in, &ahead.blocks, &ahead.block_count, &ahead.version, &ahead.sizes[f])) continue;
+        }
+        if (ahead.next_block >= ahead.block_count) continue;
+        uint64_t kept = 0;
+        for (int i = ahead.current; i <= f; i++) kept += ahead.sizes[i] ? ahead.sizes[i] : i < f ? 300u << 20 : 0;
+        if (f > ahead.current + 1 && kept > cache_budget / 4 * 3) return 0;     /* they would push out what is still to be used */
+        *first = *last = ahead.next_block;
+        const uint64_t from = ahead.blocks[*first].at;
+        while (*last < ahead.block_count && ahead.blocks[*last].at - from < AHEAD_READ) ++*last;
+        ahead.next_block = *last;
+        return 1;
+    }
+    return 0;
+}
+
+static void *ahead_work(void *unused) {
+    (void)unused;
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__linux__)
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 5);
+#endif
+    unsigned char *in = malloc(AHEAD_READ + AHEAD_SPARE), *out = malloc(32768);
+    AheadBlock *mine = malloc((AHEAD_READ / 512) * sizeof *mine);
+    pthread_mutex_lock(&ahead.lock);
+    while (in && out && mine) {
+        int first, last;
+        if (!ahead_take(&first, &last)) { pthread_cond_wait(&ahead.wake, &ahead.lock); continue; }
+        const unsigned race = ahead.race;
+        const int file = ahead.file, version = ahead.version;
+        int n = last - first;
+        if (n > AHEAD_READ / 512) n = AHEAD_READ / 512;
+        memcpy(mine, ahead.blocks + first, (size_t)n * sizeof *mine);
+        /* read with the lock held: one at a time, and nobody closes the file meanwhile */
+        const size_t got = ahead_seek(ahead.in, mine[0].at) ? 0 : fread(in, 1, AHEAD_READ + AHEAD_SPARE, ahead.in);
+        pthread_mutex_unlock(&ahead.lock);
+        for (int i = 0; i < n; i++) {
+            const size_t at = (size_t)(mine[i].at - mine[0].at);
+            if (at >= got) break;
+            if (!(i & 15)) {
+                pthread_mutex_lock(&ahead.lock);
+                const int over = ahead.race != race || ahead.current > file;
+                pthread_mutex_unlock(&ahead.lock);
+                if (over) break;
+            }
+            ahead_block(in + at, got - at, version, mine[i].size, out);
+        }
+        pthread_mutex_lock(&ahead.lock);
+    }
+    pthread_mutex_unlock(&ahead.lock);
+    free(in), free(out), free(mine);
+    return NULL;
+}
+
+/* The archives that the game is about to load, in its order; the first one it loads by itself. `files` 0: forget them */
+void runtime_lzma_ahead(const char *const *paths, int files) {
+    const char *setting = getenv("BB_LZMA_AHEAD");
+#ifdef _WIN32
+    const long cpus = (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#else
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+    /* the game's four workers and its main thread have theirs */
+    const int wanted = cpus < 7 ? 0 : cpus - 5 > AHEAD_WORKERS ? AHEAD_WORKERS : (int)cpus - 5;
+    if (!original_decode || !cache_entries || cache_budget < (512u << 20) || !wanted || (setting && setting[0] == '0')) return;
+    pthread_mutex_lock(&ahead.lock);
+    for (int i = 0; i < ahead.files; i++) free(ahead.paths[i]), ahead.paths[i] = NULL;
+    if (ahead.in) fclose(ahead.in), ahead.in = NULL;
+    free(ahead.blocks), ahead.blocks = NULL;
+    memset(ahead.sizes, 0, sizeof ahead.sizes);
+    ahead.block_count = ahead.next_block = ahead.file = ahead.current = ahead.files = 0, ahead.open_file = -1, ahead.race++;
+    for (int i = 0; i < files && i < AHEAD_FILES; i++)
+        if ((ahead.paths[ahead.files] = strdup(paths[i]))) ahead.files++;
+    ahead.begun_decoded = atomic_load(&decoded_blocks), ahead.begun_cached = atomic_load(&cached_blocks);
+    atomic_store(&ahead_blocks, 0);
+    clock_gettime(CLOCK_MONOTONIC, &ahead.begun);
+    while (ahead.files && ahead.workers < wanted) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, ahead_work, NULL)) break;
+        pthread_detach(thread);
+        ahead.workers++;
+    }
+    pthread_cond_broadcast(&ahead.wake);
+    pthread_mutex_unlock(&ahead.lock);
+}
+
+/* The game is loading number `file` of them now; past the last one: over */
+void runtime_lzma_ahead_at(int file) {
+    pthread_mutex_lock(&ahead.lock);
+    const int over = ahead.files && file >= ahead.files && ahead.current < ahead.files;
+    if (ahead.files && file > ahead.current) ahead.current = file, pthread_cond_broadcast(&ahead.wake);
+    if (over) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        printf("Archive decoder: %d archives in %.1f s: %lu blocks decoded by the game's workers, %lu by %d more ahead of them, %lu found done\n",
+               ahead.files, (double)(now.tv_sec - ahead.begun.tv_sec) + (double)(now.tv_nsec - ahead.begun.tv_nsec) * 1e-9,
+               atomic_load(&decoded_blocks) - ahead.begun_decoded, atomic_load(&ahead_blocks), ahead.workers,
+               atomic_load(&cached_blocks) - ahead.begun_cached);
+        fflush(stdout);
+    }
+    pthread_mutex_unlock(&ahead.lock);
 }
 
 static void absolute_jump(unsigned char *where, const void *target) {

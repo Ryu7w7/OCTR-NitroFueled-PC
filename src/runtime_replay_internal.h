@@ -48,6 +48,8 @@ uint32_t rr_world_id(void);
 int rr_hook_entry(size_t usa, void (*stub)(void), void **cont);
 /* 6 known bytes at `at` replaced by a jump to `stub` (which runs them itself); *cont = at + 6 */
 int rr_hook_bytes(size_t at, const unsigned char *expected, void (*stub)(void), void **cont);
+/* What was under that jump, to be called: those 6 bytes and on to `cont` (runtime_crossworld.c), 0 without memory */
+void *rr_original(const unsigned char *first, void *cont);
 /* Tacho: the Sound page's "Menu music" selector (runtime_menu_music.c) */
 void runtime_menu_music_install(int eu);
 /* Tacho: the loadouts' file, written at once (runtime_loadouts.c) */
@@ -61,6 +63,9 @@ void *rr_racer_of(void *kart);              /* the CRacer of a kart entity, 0 no
 /* remote missiles and bombs drawn ahead, race timing log (runtime_item_lead.c) */
 void runtime_item_lead_install(int eu);
 void runtime_item_lead_tick(int racing);
+/* Tacho: a track's pieces that are there on some laps only (runtime_lap_pieces.c) */
+void runtime_lap_pieces_install(void);
+void runtime_lap_pieces_tick(void);
 /* loading-screen tips from RyuNET (runtime_tips.c) */
 void runtime_tips_install(int eu);
 void runtime_tips_tick(void);

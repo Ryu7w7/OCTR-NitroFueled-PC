@@ -40,6 +40,7 @@ struct Frame {
     u64 ready_tick;
     bool is_hdr{false};
     u8 id{};
+    u64 present_id = 0; ///< SacredFire: the flip it shows (bbport_low_latency.h), 0: none
 
 };
 

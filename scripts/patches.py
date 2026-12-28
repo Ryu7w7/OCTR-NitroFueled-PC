@@ -233,6 +233,90 @@ def end_race_patches():
     return [(f'end_race/{seconds:g}',None,meta)]
 
 
+# The Grand Prix's end. 1.21 repeats its last one for ever: the end comes from the first gauge challenge's period (84
+# days, again and again), in 0xfb1ff0 (eboot.elf; kind 7 is the gauge's), which the menus' countdown, "is it on?" and
+# the "is over" screens ask. The RyuNET server has its own dates, so BB_GP_END (run.py: what it announces, unix time)
+# answers for kind 7, past or not; other kinds go on as before. The answer takes the room of the function's stack
+# check, which goes: mov r14,rdi; cmp esi,7; jne +10; mov eax,<end>; jmp <its return>.
+GP_END_SIGNATURES=('4c 8b 2d ?? ?? ?? ?? 49 89 fe 49 8b 45 00 48 89 45 d0 89 f0 89 75 c4 c1 e0 0f 49 8b 7e 38',
+                   '49 8b 45 00 48 3b 45 d0 75 17 4c 89 f0 48 83 c4 18 5b 41 5c 41 5d 41 5e 41 5f 5d c3 45 31 f6 eb df')
+
+
+def gp_end_patches():
+    """The built-in patch element for the Grand Prix's end (none when the server announces no date)."""
+    try:
+        end=int(os.environ.get('BB_GP_END') or 0)
+    except ValueError:
+        return []
+    if not 1_500_000_000<=end<1<<31:
+        return []
+    meta=ET.Element('Metadata',Name=f'Grand Prix end {end}',AppVer=APP_VERSION,AppElf='eboot.bin')
+    lines=ET.SubElement(meta,'PatchList')
+    answer='4989fe83fe07750ab8'+struct.pack('<I',end).hex()+'e9aa000000'
+    for address,value,signature in zip(('0x013b2001','0x013b20b0'),(answer,'0f1f4000'+'0f1f4000'+'6690'),
+                                       GP_END_SIGNATURES):
+        ET.SubElement(lines,'Line',Type='bytes',Address=address,Value=value,Signature=signature,SignatureOffset='0x0')
+    return [(f'gp_end/{end}',None,meta)]
+
+
+# Nitro Fill Up after the Grand Prix, a tab of the Pit Stop: the game offers it when its network config allows it
+# (CNetworkConfig _nitroFillUpEnabled, +0x12) and no Grand Prix is on (0xfe6760). The RyuNET server sends no network
+# config, and without one, or with the game's own (off), the tab never showed. Four places read the flag, each on its
+# own: the menus' scripts (getFillUpEnabled_VSC -> 0xb39950), the tab (CGuiOctanePitstopTabFill's "is it shown?",
+# 0x1105500), the list of tabs, which opens the Pit Stop on it until it was seen (0x9c0630), and the purchase, which
+# otherwise does nothing (0xaa2b20: the event fillup_commit). With the server's date the first three go straight to
+# their Grand Prix check, so during the season the page stays off, and the purchase is always sent.
+FILL_UP_SITES=(    # address in the image, new bytes, signature, where in it
+    ('0x00f39968','eb10','48 85 c0 74 24 48 8b 80 30 01 00 00 80 78 12 00 74 17 e8','0x0'),
+    ('0x01505506','eb24','80 7f 18 00 74 20 48 8b 05 ?? ?? ?? ?? 48 8b 40 40 48 85 c0 74 13 48 8b 80 30 01 00 00 '
+                         '80 78 12 00 75 09 31 c0 c3','0x6'),
+    ('0x00dc07ee','e911010000','48 8b 05 ?? ?? ?? ?? 48 8b 40 40 48 85 c0 0f 84 42 ff ff ff 48 8b 80 30 01 00 00 '
+                               '80 78 12 00 0f 84 31 ff ff ff e9 ec 00 00 00','0x0'),
+    ('0x00ea2b34','eb19','48 8b 05 ?? ?? ?? ?? 41 89 f6 48 89 fb 48 8b 40 40 48 85 c0 74 12 48 8b 80 30 01 00 00 '
+                         '80 78 12 00 75 05 5b 41 5e 5d c3','0xd'))
+
+
+def fill_up_patches():
+    """The built-in patch element for Nitro Fill Up once the season is over (none without the server's date)."""
+    if not gp_end_patches():
+        return []
+    meta=ET.Element('Metadata',Name='Nitro Fill Up without a network config',AppVer=APP_VERSION,AppElf='eboot.bin')
+    lines=ET.SubElement(meta,'PatchList')
+    for address,value,signature,shift in FILL_UP_SITES:
+        ET.SubElement(lines,'Line',Type='bytes',Address=address,Value=value,Signature=signature,SignatureOffset=shift)
+    return [('gp_end/fill_up',None,meta)]
+
+
+# The Grand Prix's nitro gauge with every reward won: the game takes 0 points for "the next reward's" (0x12729c0), so what
+# the bar shows of the way there is less than nothing, and it went down with each point more. The most there is instead:
+# the bar stays full.
+NITRO_BAR_SIGNATURE='41 c7 84 24 94 00 00 00 00 00 00 00 41 c7 84 24 9c 00 00 00 00 00 00 00 eb b8'
+
+
+def nitro_bar_patches():
+    """The built-in patch element for the nitro gauge once every reward is won."""
+    meta=ET.Element('Metadata',Name='Nitro gauge full with every reward won',AppVer=APP_VERSION,AppElf='eboot.bin')
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x016729c8',Value='ffffff7f',
+                  Signature=NITRO_BAR_SIGNATURE,SignatureOffset='0x14')
+    return [('nitro_bar/full',None,meta)]
+
+
+# A racer's lap reaches the others in one message the game sends once, with no delivery guarantee (0xa90530's fourth
+# argument, 0 at 0xff1f0e): one packet lost on its way to the host, which passes it on, and nobody else counts that lap,
+# so they all see that racer not finish while the racer's own game says they did. With the guarantee, which 40 of the
+# game's 49 events ask for, it is sent again until it arrives; the host passes it on the same way.
+LAP_EVENT_SIGNATURE='be 05 00 00 00 ba 03 00 00 00 31 c9 45 31 c0 45 31 c9 48 89 df 89 43 30'
+
+
+def lap_event_patches():
+    """The built-in patch element for the lap message, which gets the game's delivery guarantee."""
+    meta=ET.Element('Metadata',Name='Laps reach every game',AppVer=APP_VERSION,AppElf='eboot.bin')
+    # xor ecx,ecx -> mov cl,1: the callee takes the low byte only
+    ET.SubElement(ET.SubElement(meta,'PatchList'),'Line',Type='bytes',Address='0x013f1f0e',Value='b101',
+                  Signature=LAP_EVENT_SIGNATURE,SignatureOffset='0xa')
+    return [('lap_event/guaranteed',None,meta)]
+
+
 def read_settings(path):
     """bbport.ini as a dict (key=value lines; # comments)."""
     settings={}
@@ -698,7 +782,8 @@ def main():
         sys.exit(3)
     writes=compile_external(external_selection(found,a.patches_config,settings)
                             +pack+render_patches(settings)
-                            +theme_patches(settings)+end_race_patches(),
+                            +theme_patches(settings)+end_race_patches()+gp_end_patches()+fill_up_patches()
+                            +nitro_bar_patches()+lap_event_patches(),
                             segments,elf,strict=a.strict_overlap,applied=applied)
     write_blob(a.out,writes)
     # run.py reads it: the 60 FPS vblank only when the 60 FPS patch is really in.

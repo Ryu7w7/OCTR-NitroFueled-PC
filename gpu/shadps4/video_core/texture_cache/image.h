@@ -118,6 +118,13 @@ struct Image {
         return True(flags & ImageFlagBits::GpuModified) && False(flags & (ImageFlagBits::Dirty));
     }
 
+    /// bbport: its picture is only here, and the game's memory has nothing newer: a larger image that takes its
+    /// place needs it copied. Any other picture is read from the memory again.
+    bool HasPictureOfItsOwn() const {
+        return (True(flags & ImageFlagBits::GpuModified) || gpu_picture) &&
+               False(flags & ImageFlagBits::Dirty);
+    }
+
     void AssociateDepth(ImageId depth_image_id, u64 depth_image_uid) {
         depth_id = depth_image_id;
         depth_uid = depth_image_uid;
@@ -153,6 +160,7 @@ public:
         u32 depth_target : 1;
         u32 vo_surface : 1;
     } usage{};
+    bool gpu_picture = false; ///< bbport: the GPU copied or cleared part of it (no GpuModified for that)
     bool scene_proxy = false; ///< bbport: SceneTargets holds a reduced-size proxy of it
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;

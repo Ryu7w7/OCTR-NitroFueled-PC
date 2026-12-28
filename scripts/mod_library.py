@@ -150,7 +150,7 @@ def scan(root,patchdir,builtin=()):
     root=Path(root);root.mkdir(parents=True,exist_ok=True);patchdir=Path(patchdir)
     cache=storage(root)/'packages';cache.mkdir(parents=True,exist_ok=True)
     kept_digests(storage(root)/'digests.json')
-    found={};messages=sync_xml(root,patchdir);candidates={}
+    found={};digests=set();messages=sync_xml(root,patchdir);candidates={}
     for source in [*builtin,*sorted(root.iterdir(),key=lambda p:p.name.casefold())]:
         if not source.is_dir() and source.suffix.lower() not in ('.zip','.pak'):continue
         try:
@@ -165,6 +165,7 @@ def scan(root,patchdir,builtin=()):
                 if source.suffix.lower()=='.zip':
                     inspected=fmt.inspect_zip(source)
                     if inspected:manifest,_=inspected
+            digests.add(digest)
             ident=manifest['id'] if manifest else ident_for(source)
             dest=cache/digest/ident
             if not dest.exists():
@@ -213,7 +214,7 @@ def scan(root,patchdir,builtin=()):
             item['version_notice']='Using '+item['version']+'. Other copies retained: '+', '.join(i['source']+' ('+i['version']+')' for i in items if i is not item)
         found[ident]=item
     save_digests()
-    result={'entries':found,'messages':messages};save_json(storage(root)/'library.json',result)
+    result={'entries':found,'messages':messages,'digests':sorted(digests)};save_json(storage(root)/'library.json',result)
     # Display-only catalog: native UI records only the first TitleID and would
     # hide a multi-ID catalog on the other edition. Executable XML is checked separately.
     xml=ET.Element('Patch')
@@ -235,6 +236,18 @@ def scan(root,patchdir,builtin=()):
     if not target.exists() or target.read_bytes()!=payload:
         tmp=target.with_suffix('.tmp');tmp.write_bytes(payload);os.replace(tmp,target)
     return result
+
+def prune_packages(root,catalog,log=print):
+    """Deletes the unpacked copies of packages that are no longer there (each new version of the port's content left
+    almost 1 GB behind). catalog: scan()'s, with every package of this launch. Only under the launch lock: a game that
+    is running reads its files from here. With a package that could not be read nothing is deleted."""
+    if catalog['messages']:return []
+    from cache_cleanup import discard_tree,linked
+    cache=storage(root)/'packages';deleted=[]
+    for folder in cache.iterdir() if cache.is_dir() and not linked(cache) else ():
+        if re.fullmatch('[0-9a-f]{64}',folder.name) and folder.name not in catalog['digests'] and folder.is_dir() and not linked(folder):
+            discard_tree(folder,log);deleted.append(folder.name)
+    return deleted
 
 def remove(root,patchdir,ident,expected_sha256):
     """Move precisely the displayed file/folder to recoverable mod-state storage."""

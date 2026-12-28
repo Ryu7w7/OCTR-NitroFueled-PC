@@ -19,6 +19,7 @@ void runtime_stutter_frame(const char *where);
 #define STUTTER_TIMED(name, call) do { const uint64_t t0_ = runtime_stutter_clock_us(); call; \
     runtime_stutter_note(name, runtime_stutter_clock_us() - t0_); } while (0)
 #include "runtime_replay_list.h"
+#include "runtime_time_text.h"
 #include "runtime_net_ping.h"
 #include "runtime_clan_tags.h"
 #include "runtime.h"
@@ -76,6 +77,7 @@ typedef void ABI vector_fn(void *placeable, const float *v);
 typedef void ABI opacity_fn(void *placeable, float opacity);
 typedef void ABI color_fn(void *placeable, const uint8_t *rgba);
 typedef void ABI hud_style_fn(void *hud, int player);
+typedef void ABI ghost_racer_fn(void *racers, const char *driver, const char *kart, void *ghost, int checked);
 
 static struct {
     ghost_new_fn *ghost_new, *move_key_new, *input_key_new;
@@ -114,6 +116,8 @@ static struct {
     opacity_fn *set_opacity;
     color_fn *set_color;
     hud_style_fn *hud_style_next;
+    ghost_racer_fn *ghost_racer;
+    ghost_new_fn *ghost_item_new, *ghost_header_new;
 } game;
 
 #define D_HUD_META 0x2ad4940
@@ -188,6 +192,8 @@ static struct {
     uint32_t input_frame[RR_RACERS];    /* the next frame to make input keys from */
     int input_last[RR_RACERS];
     uint32_t laps_scanned;
+    struct rr_lap_reader lap_reader[RR_RACERS];
+    uint8_t laps_timed[RR_RACERS];
     int hero_told;                      /* runtime_replay_hero() logged for this replay */
     int skip_set, flyby_seen;          /* skip_intro(): the cutscene manager's flag is ours; the fly-over came anyway */
     uint8_t skip_was;
@@ -324,6 +330,7 @@ static int load(const char *path) {
     }
     free(packed);
     P.header.level[sizeof P.header.level - 1] = 0;
+    rr_level_now(P.header.level);
     clean_text(P.header.player, sizeof P.header.player);
     clean_text(P.header.track, sizeof P.header.track);
     for (int i = 0; i < RR_RACERS; i++) {
@@ -605,6 +612,32 @@ static void cast_player(int ask) {
     }
 }
 
+/* ---- a replay starts at GO ----
+ * It is loaded as a local race is, so the character screen's "3, 2, 1" would sound in the menus: that countdown is
+ * silent from the moment the replay is asked (0x28a6b0, every sound's start, gets no sound for it). The start
+ * lights' own, on the track, is part of the race and is heard. */
+#define D_SOUND_NAME 0x2a22520                  /* CSound's name field (the banks' own lookup reads it): +0x14 its offset */
+static int starting(void) { return P.step != STEP_NONE || P.pending == 1 || (P.pending == 2 && !P.started); }
+
+static int countdown_name(const char *name) {
+    static const char *const COUNTDOWNS[] = {"UI_Customization_Countdown", "UI_Menu_Countdown"};
+    for (int i = 0; name && i < 2; i++)
+        if (!strncasecmp(name, COUNTDOWNS[i], strlen(COUNTDOWNS[i]))) return 1;
+    return 0;
+}
+
+/* 1: a replay is starting and this is the menus' countdown's sound */
+int ABI runtime_replay_quiet_sound(void **sound) {
+    if (!starting() || !sound) return 0;
+    char *field = rr_ptr(D_SOUND_NAME), *object = rr_handle_object(sound);
+    if (!field || !object) return 0;
+    const char *name = RR_AT(object, RR_AT(field, 0x14, uint16_t), const char *);
+    if (!countdown_name(name)) return 0;
+    printf("Replay: countdown sound left out: %s\n", name);
+    fflush(stdout);
+    return 1;
+}
+
 /* Direct start, without the menus, as the race settings and character screens do it */
 static void direct_start(void) {
     char *settings = rr_ptr(RR_D_RACE_SETTINGS), *g = rr_ptr(RR_D_GAME);
@@ -676,7 +709,8 @@ static void list_append(void *list, void *object) {
     RR_AT(list, 0x20, void **)[n] = object;
 }
 
-static void *build_ghost(int slot) {
+/* limit: 0, or the ghost time it ends at (a ghost to race against, whose time is then its finish time) */
+static void *build_ghost(int slot, float limit) {
     struct rr_racer *r = &P.header.racer[slot];
     void *ghost = game.ghost_new(0);
     if (!ghost) return 0;
@@ -685,7 +719,8 @@ static void *build_ghost(int slot) {
     set_string(ghost, 0x20, r->driver);
     float end = ghost_time(&P.frames[P.count - 1]);
     if (end > 650.0f) end = 650.0f;
-    RR_AT(ghost, 0x28, float) = end + 60.0f;
+    if (limit > 0.0f && end > limit) end = limit;
+    RR_AT(ghost, 0x28, float) = limit > 0.0f ? limit - RACE_START : end + 60.0f;
     RR_AT(ghost, 0x48, int32_t) = -1;
     void *moves = RR_AT(ghost, 0x30, void *), *inputs = RR_AT(ghost, 0x38, void *);
     game.list_reserve(moves, (int)(end * 100.0f) / KEY_STEP + 2, 8);
@@ -1675,8 +1710,7 @@ static void hud(void) {
         if (!P.line_copy[i]) continue;
         game.set_hidden(P.line_copy[i], i >= shown || P.time <= 0.0f);
         if (i >= shown) continue;
-        const int cs = (int)(lines[i] * 100.0f + 0.5f);
-        snprintf(text, sizeof text, "%d:%02d:%02d", cs / 6000, cs / 100 % 60, cs % 100);
+        race_time_text(text, sizeof text, lines[i]);
         game.set_text(P.line_copy[i], text);
     }
     show_pad(project, root);
@@ -1835,10 +1869,172 @@ static void ABI ai_load(void *manager) {
     game.ai_load(manager);
 }
 
+/* ---- the ghost kept from the Leaderboards (runtime_ttrun.c) ----
+ * Time Trial's track screen lists the ghosts to race against under "Ghost player": the player's own best and the ones
+ * of the track's challenges. 0x9e23d0 fills that list (runtime_replay_ghost_list runs after it) with a title and a row
+ * for each: the row's item (0x11047c0) holds the driver at +0x80 and +0x90, the time at +0x88, the challenge at +0x98
+ * and at +0xa0 whether it is the player's own. Neither of the two is set on ours: the game then shows it and ticks it
+ * like the others, and does nothing else with it. With no ghost at all the list has a line saying so, last. */
+static int ghost_picked;
+static char ghost_name[40], ghost_driver[64];
+
+/* The recorded player of a kept run, -1 when the file is none. */
+static int ghost_header(const char *path, struct rr_header *h) {
+    FILE *f = fopen(path, "rb");
+    const int ok = f && fread(h, 1, sizeof *h, f) == sizeof *h && !memcmp(h->magic, RR_MAGIC, 8);
+    if (f) fclose(f);
+    for (int i = 0; ok && i < RR_RACERS; i++)
+        if (h->racer[i].kind == RR_LOCAL && h->racer[i].finished && h->racer[i].finish_time > 0.0f) return i;
+    return -1;
+}
+
+static void *ghost_drivers(void) {
+    char *racers = rr_ptr(RR_D_RACER_MANAGER);
+    return racers ? RR_AT(racers, 0x18, void *) : 0;
+}
+
+static void list_insert(void *list, int at, void *object) {
+    list_append(list, object);
+    void **items = RR_AT(list, 0x20, void **);
+    for (int i = rr_count(list) - 1; i > at; i--) items[i] = items[i - 1];
+    items[at] = object;
+    game.release(object);                       /* (the list has it now) */
+}
+
+void runtime_replay_ghost_list(void *behavior, void *list) {
+    char *settings = rr_ptr(RR_D_RACE_SETTINGS);
+    void *map = settings ? rr_handle_object(&RR_AT(settings, 0x18, void *)) : 0, *drivers = ghost_drivers();
+    const char *level = map ? RR_AT(map, 0x10, const char *) : 0;
+    char path[800];
+    struct rr_header h;
+    ghost_picked = 0;                           /* as the game's own: nothing is ticked in a new list */
+    if (!game.ghost_item_new || !drivers || !rr_count(drivers) || !rr_count(list) ||
+        !runtime_ttrun_ghost(level, path, sizeof path, ghost_name, sizeof ghost_name)) return;
+    const int slot = ghost_header(path, &h);
+    if (slot < 0) return;
+    if (ghost_name[0] <= ' ' || ghost_name[0] == 127) {    /* (kept by the first test build, without its name) */
+        h.player[sizeof h.player - 1] = 0;
+        snprintf(ghost_name, sizeof ghost_name, "%s", h.player);
+    }
+    h.racer[slot].driver[sizeof h.racer[slot].driver - 1] = 0;
+    const char *driver = h.racer[slot].driver;
+    if (!game.find_driver(drivers, driver)) {   /* a mod's, not in this game: the first one, as the race does */
+        void *first = RR_AT(rr_item(drivers, 0), 0x10, void *);
+        driver = first ? RR_AT(first, 0x58, const char *) : 0;
+        if (!driver) return;
+    }
+    snprintf(ghost_driver, sizeof ghost_driver, "%s", driver);
+    void *item = game.ghost_item_new(0);
+    if (!item) return;
+    set_string(item, 0x80, driver);
+    set_string(item, 0x90, driver);
+    RR_AT(item, 0x88, float) = h.racer[slot].finish_time;
+    int ghosts = 0, own = -1;
+    for (int i = 0; i < rr_count(list); i++) {
+        void *other = rr_item(list, i);
+        if (!other || RR_AT(other, 0, void *) != RR_AT(item, 0, void *)) continue;
+        if (!ghosts++ && !RR_AT(other, 0xa0, uint8_t)) own = -1 - i;      /* only challenges: their first row */
+        if (RR_AT(other, 0xa0, uint8_t)) own = i;
+    }
+    int at = own >= 0 ? own + 1 : ghosts ? -1 - own - 1 : rr_count(list);
+    if (at < 0) at = 0;
+    if (own < 0) {                              /* no row of the player's own: its title goes with ours */
+        if (!ghosts && rr_count(list) > 1) {    /* "no ghosts" goes */
+            void *none = rr_item(list, rr_count(list) - 1);
+            RR_AT(list, 0xc, int32_t)--;
+            game.release(none);
+            at = rr_count(list);
+        }
+        void *title = game.ghost_header_new(0);
+        if (title) {
+            if (RR_AT(behavior, 0x30, const char *)) set_string(title, 0x80, RR_AT(behavior, 0x30, const char *));
+            RR_AT(title, 0x88, int32_t) = 1;
+            game.make_handle(&RR_AT(title, 0x10, void *), RR_AT(behavior, 0x10, void *));
+            RR_AT(title, 0x18, uint8_t) &= (uint8_t)~8;
+            list_insert(list, at++, title);
+        }
+    }
+    list_insert(list, at, item);
+    printf("Time Trial ghost: %s's %.3f s listed on %s (row %d of %d)\n", ghost_name, h.racer[slot].finish_time, level, at,
+           rr_count(list));
+    fflush(stdout);
+}
+
+/* A row shows its driver's name, read from the driver: for ours it reads the player's. */
+void runtime_replay_ghost_name(int on) {
+    static void *driver;
+    static char *was;
+    void *drivers = ghost_drivers();
+    if (on) {
+        driver = drivers && ghost_name[0] ? game.find_driver(drivers, ghost_driver) : 0;
+        if (!driver) return;
+        was = RR_AT(driver, 0x60, char *);
+        RR_AT(driver, 0x60, char *) = game.string(string_pool(), ghost_name);
+    } else if (driver) {
+        char *ours = RR_AT(driver, 0x60, char *);
+        RR_AT(driver, 0x60, char *) = was;
+        if (ours) game.string_release(string_pool(), ours - 0x10);
+        driver = 0;
+    }
+}
+
+void runtime_replay_ghost_pick(int on) {
+    ghost_picked = on;
+    printf("Time Trial ghost: %s's %s\n", ghost_name, on ? "picked" : "not picked");
+    fflush(stdout);
+}
+
+/* A Time Trial starts with the kept ghost picked in that list: it races too, as the
+ * game's own ghosts do. 0xf9bee0 makes a kart for a ghost (what the game calls for the player's own best one: a
+ * driver or kart this game does not have becomes the first one) and gives it its racer number; the ghost then goes in
+ * the manager's list, which the game empties with the level. Nothing else is told about it: the records, the rewards
+ * and the ghosts to beat are the game's own. */
+static void race_ghost(void *manager) {
+    char *g = rr_ptr(RR_D_GAME), *racers = rr_ptr(RR_D_RACER_MANAGER);
+    const char *level = rr_current_level();
+    void *list = manager ? RR_AT(manager, 0x40, void *) : 0;
+    char path[800], name[40];
+    if (!ghost_picked || !g || RR_AT(g, 0xd4c, int32_t) != 2 || !racers || !list || !game.ghost_racer || P.live || P.step != STEP_NONE ||
+        !runtime_ttrun_ghost(level, path, sizeof path, name, sizeof name)) return;
+    int slot = -1;
+    if (load(path) && !strcasecmp(P.header.level, level))
+        for (int i = 0; i < RR_RACERS && slot < 0; i++)
+            if (P.header.racer[i].kind == RR_LOCAL && P.header.racer[i].finished && P.header.racer[i].finish_time > 0.0f) slot = i;
+    const float seconds = slot >= 0 ? P.header.racer[slot].finish_time : 0.0f;
+    void *ghost = slot >= 0 ? build_ghost(slot, seconds + RACE_START) : 0;
+    if (ghost) {
+        game.ghost_racer(racers, RR_AT(ghost, 0x20, const char *), RR_AT(ghost, 0x18, const char *), ghost, 1);
+        if (RR_AT(ghost, 0x48, int32_t) >= 0) list_append(list, ghost);
+        else puts("Time Trial ghost: no place for it in this race");
+        game.release(ghost);
+    }
+    printf("Time Trial ghost: %s's %.3f s on %s%s\n", name, seconds, level, ghost ? "" : ": could not be used");
+    fflush(stdout);
+}
+
+/* Each racer's lap starts, in the frames not looked at yet: the race time of the frame its lap goes up in, then the
+ * exact one, which comes in the frames after it (RS_LAP_TIME; not in older recordings). */
+static void scan_laps(uint32_t frames) {
+    for (uint32_t i = P.laps_scanned > 0 ? P.laps_scanned : 1; i < frames; i++)
+        for (int r = 0; r < RR_RACERS; r++) {
+            const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
+            uint32_t ticks;
+            if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
+            if (!rr_lap_read(&P.lap_reader[r], P.frames[i].racer[r].flags, &ticks)) continue;
+            const int lap = ++P.laps_timed[r];
+            const float exact = (float)ticks / 8192.0f;
+            /* (another PC's racer: its time can come some seconds after its lap; a time far off is not this lap's) */
+            if (ticks && lap < MAX_LAPS && P.lap_start[r][lap] >= 0.0f && fabsf(P.lap_start[r][lap] - exact) < 5.0f)
+                P.lap_start[r][lap] = exact;
+        }
+    if (frames > P.laps_scanned) P.laps_scanned = frames;
+}
+
 /* The ghost manager's level start: in a replay, a ghost is made for every recorded racer */
 void ABI runtime_replay_level_start(void *manager) {
     if (!P.pending) {
         if (P.give_back) give_back();           /* not given back in the menus (no world there): now */
+        race_ghost(manager);
         return;
     }
     if (P.pending == 3) {                       /* the pause menu's Restart: the replay starts again */
@@ -1876,7 +2072,7 @@ void ABI runtime_replay_level_start(void *manager) {
     int ghosts = 0;
     P.ghosts_later = P.header.go_time < 0.0f;          /* live, before the friend's GO: made when it comes */
     for (int i = 0; i < RR_RACERS && !P.ghosts_later; i++)
-        if (P.kart_slot[i] >= 0) ghosts += !!(P.ghost[i] = build_ghost(i));
+        if (P.kart_slot[i] >= 0) ghosts += !!(P.ghost[i] = build_ghost(i, 0.0f));
     if (P.ghosts_later) puts("Replay: the friend's race has not reached GO yet: its racers come at GO");
     P.watch = P.player_slot >= 0 ? P.player_slot : 0;
     P.speed = NORMAL_SPEED;
@@ -1885,14 +2081,14 @@ void ABI runtime_replay_level_start(void *manager) {
     P.pad_root = P.pad_seen = 0;
     P.shown_speed = 0;
     racer_names();
-    for (int r = 0; r < RR_RACERS; r++) {      /* each racer's lap starts (race time when its lap goes up) */
+    for (int r = 0; r < RR_RACERS; r++) {
         for (int k = 0; k < MAX_LAPS; k++) P.lap_start[r][k] = -1.0f;
         P.lap_start[r][0] = 0.0f;
-        for (uint32_t i = 1; i < P.count; i++) {
-            const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
-            if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
-        }
     }
+    P.laps_scanned = 0;
+    memset(P.lap_reader, 0, sizeof P.lap_reader);
+    memset(P.laps_timed, 0, sizeof P.laps_timed);
+    scan_laps(P.count);
     printf("Replay: playing %s (%d racers)\n", P.header.track, ghosts);
     fflush(stdout);
 }
@@ -1990,12 +2186,7 @@ static void live_extend(void) {
         }
         RR_AT(ghost, 0x28, float) = end + 60.0f;        /* _duration */
     }
-    for (uint32_t i = P.laps_scanned > 0 ? P.laps_scanned : 1; i < n; i++)
-        for (int r = 0; r < RR_RACERS; r++) {
-            const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
-            if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
-        }
-    P.laps_scanned = n;
+    scan_laps(n);
 }
 
 static void *fn(size_t usa, int eu_moved, int eu);
@@ -2201,7 +2392,7 @@ static int next_spawned(int from, void **component_out) {
     void *gens = table ? RR_AT(table, 0x28, void *) : 0;
     void **entities = table ? RR_AT(table, 0x20, void **) : 0;
     uint16_t *generation = gens ? RR_AT(gens, 0x20, uint16_t *) : 0;
-    for (int i = from; entities && generation && spawned && i < rr_count(gens) && i < 4096; i++) {
+    for (int i = from; entities && generation && spawned && i < rr_count(gens) && i < 0x8000; i++) {
         void *list = (generation[i] & 0x8000) && entities[i] ? RR_AT(entities[i], 0x18, void *) : 0;
         for (int k = 0; k < rr_count(list); k++) {
             void *component = rr_item(list, k);
@@ -2229,14 +2420,19 @@ void rr_spawned_voice_effects(void *const *karts, int n, int *fx) {
     for (int i = next_spawned(0, &component); i >= 0; i = next_spawned(i + 1, &component)) {
         const int type = RR_AT(component, 0x34, int32_t);
         if (type == 5) {
-            /* N. Tropy's clock (ePT_NTropy): while its CSpawnedNTropy (meta global 0x2ad74b8) +0x80 _nTropyState is
-             * eSNTS_Active (1), every kart but its owner's is slowed */
+            /* An active clock can outlive a particular victim's recovery.
+             * Read its actual victim handles, as the clock's own exit does. */
             void *entity = entity_at(i);
             void *clock = entity ? rr_component(entity, 0x2ad74b8) : 0;
-            void *owner = rr_handle_object(&RR_AT(component, 0x28, void *));
-            if (!clock || RR_AT(clock, 0x80, int32_t) != 1) continue;
-            for (int k = 0; k < n; k++)
-                if (karts[k] != owner) fx[k] |= RUNTIME_VOICE_CLOCK;
+            if (!clock || RR_AT(clock, 0x80, int32_t) == 2) continue;
+            void *victims = RR_AT(clock, 0x78, void *);
+            int count = rr_count(victims);
+            void **handles = count > 0 && count <= 8 ? RR_AT(victims, 0x20, void **) : NULL;
+            for (int j = 0; handles && j < count; ++j) {
+                void *victim = rr_handle_object(handles+j);
+                for (int k = 0; victim && k < n; k++)
+                    if (karts[k] == victim) fx[k] |= RUNTIME_VOICE_CLOCK;
+            }
             continue;
         }
         void *kart = type == 8 ? rr_handle_object(&RR_AT(component, 0x28, void *))
@@ -2681,12 +2877,8 @@ void runtime_replay_play_frame(void) {
         P.ghosts_later = 0;
         int ghosts = 0;
         for (int i = 0; i < RR_RACERS; i++)
-            if (P.kart_slot[i] >= 0) ghosts += !!(P.ghost[i] = build_ghost(i));
-        for (int r = 0; r < RR_RACERS; r++)
-            for (uint32_t i = 1; i < P.count; i++) {
-                const int was = P.frames[i - 1].racer[r].lap, now = P.frames[i].racer[r].lap;
-                if (now > was && was >= 1 && now - 1 < MAX_LAPS) P.lap_start[r][now - 1] = P.frames[i].race_time;
-            }
+            if (P.kart_slot[i] >= 0) ghosts += !!(P.ghost[i] = build_ghost(i, 0.0f));
+        scan_laps(P.count);
         printf("Replay: the friend's race reached GO: %d racers\n", ghosts);
         fflush(stdout);
     }
@@ -2825,9 +3017,26 @@ static void invisible_look(int racing_now) {
     entity_visible(kart_part ? rr_handle_object(&RR_AT(kart_part, 0x30, void *)) : 0, 1);
 }
 
-static void *departed_blink_karts[8];
+/* A missile fired before a disconnect can still have a live handle to
+ * the abandoned kart. Only its authoritative simulator may release it.
+ * Use the engine's handle assignment so the old reference is released. */
+void rr_release_departed_missile(void *component) {
+    if (!component || !game.make_handle || runtime_replay_playing()) return;
+    void *entity=RR_AT(component,0x18,void *);
+    if (!entity || !(RR_AT(entity,0x3b,uint8_t)&1)) return;
+    void **slot=&RR_AT(component,0xb0,void *);
+    void *target=rr_handle_object(slot);
+    if (target && runtime_online_mode_departed_kart(target))
+        game.make_handle(slot,NULL);
+}
+
+/* Same _isGhost bit that drive() clears to let items target replay
+ * racers. Only restore a bit we set on the same live controller. Never
+ * dereference a kart or controller saved from a previous frame. */
+struct DepartedKart { void *kart, *racer, *owned_ghost; };
+static struct DepartedKart departed_blink_karts[8];
 static void departed_look(int racing_now, float seconds) {
-    void *next[8]={0};
+    struct DepartedKart next[8]={0};
     int used=0;
     void *manager=rr_ptr(RR_D_RACER_MANAGER);
     void *list=manager ? RR_AT(manager,0x10,void *) : NULL;
@@ -2837,9 +3046,19 @@ static void departed_look(int racing_now, float seconds) {
         void *kart=racer ? rr_handle_object(&RR_AT(racer,0x20,void *)) : NULL;
         if(!kart) continue;
         int dc=racing_now && !runtime_replay_playing() && runtime_online_mode_departed_kart(kart);
-        int was=0;
-        for(int j=0;j<8;++j) was|=departed_blink_karts[j]==kart;
+        const struct DepartedKart *was=NULL;
+        for(int j=0;j<8;++j)
+            if(departed_blink_karts[j].kart==kart && departed_blink_karts[j].racer==racer)
+                was=&departed_blink_karts[j];
         if(!dc && !was) continue;
+        void *move=rr_component(kart,RR_D_KART_CONTROLLER_META);
+        void *owned=was && was->owned_ghost==move ? move : NULL;
+        if (dc && move && !RR_AT(move,0x260,uint8_t)) {
+            RR_AT(move,0x260,uint8_t)=1;
+            owned=move;
+        } else if (!dc && owned && RR_AT(move,0x260,uint8_t)==1) {
+            RR_AT(move,0x260,uint8_t)=0;
+        }
         const int visible=!dc || !isfinite(seconds) || seconds<0 || fmodf(seconds,.8f)<.4f;
         entity_visible(kart,visible);
         void *part=rr_component(kart,0x2ac44e0);
@@ -2848,7 +3067,7 @@ static void departed_look(int racing_now, float seconds) {
         void *custom=rr_component(kart,0x2ac49b8);
         for(int wheel=0;custom && wheel<4;++wheel)
             entity_visible(RR_AT(custom,0xf0+8*wheel,void *),visible);
-        if(dc) next[used++]=kart;
+        if(dc) next[used++]=(struct DepartedKart){kart,racer,owned};
     }
     memcpy(departed_blink_karts,next,sizeof next);
 }
@@ -2908,12 +3127,12 @@ static void bench_tick(void) {
     }
     if (state < 0 || state == 4) return;
     ++frames;
-    if (state == 1 && frames % 60 == 0 && runtime_replay_play_file(file)) {
-        state = 2, frames = 0;
-        printf("Bench: replay %s asked\n", file);
-    } else if (state == 2 && P.pending) {
+    if (state <= 2 && P.pending) {          /* also after the wait below ran out: uncapped menus pass 600 frames in 2 s */
         state = 3;
         printf("Bench: start %s\n", file);
+    } else if (state == 1 && frames % 60 == 0 && runtime_replay_play_file(file)) {
+        state = 2, frames = 0;
+        printf("Bench: replay %s asked\n", file);
     } else if (state == 2 && frames > 600) {
         state = 1;                          /* not taken (the menus were not ready): again */
     } else if (state == 3 && (!P.pending || P.pending == 3 || (P.pending == 2 && ended()))) {
@@ -2932,6 +3151,11 @@ void ABI runtime_replay_tick(void) {
     STUTTER_TIMED("online menus and rooms", runtime_online_mode_note_frame());
     STUTTER_TIMED("Discord presence", runtime_presence_tick());
     STUTTER_TIMED("elimination", runtime_elimination_tick());
+    STUTTER_TIMED("grid limit", runtime_grid_limit_tick());
+    STUTTER_TIMED("crossworld", runtime_crossworld_tick());
+    STUTTER_TIMED("floor items", runtime_floor_items_tick());
+    runtime_lap_pieces_tick();
+    STUTTER_TIMED("save items", runtime_save_inventory_tick());
     STUTTER_TIMED("kart looks", (invisible_look(racing), departed_look(racing,rr_race_clock()), out_look(racing, rr_race_clock())));
     STUTTER_TIMED("item lead", runtime_item_lead_tick(racing && !runtime_replay_playing()));
     STUTTER_TIMED("loading tips", runtime_tips_tick());
@@ -3010,6 +3234,9 @@ void ABI runtime_replay_tick(void) {
                 if (P.header.racer[i].kind == RR_LOCAL && P.header.racer[i].driver[0]) P.player_slot = i;
             for (int i = 0; i < RR_RACERS && P.player_slot < 0; i++)
                 if (P.header.racer[i].kind && P.header.racer[i].driver[0]) P.player_slot = i;
+            /* a leaderboard time is one player's run: the ghosts they raced against are left out */
+            for (int i = 0; i < RR_RACERS && !live && runtime_ttrun_is_download(path); i++)
+                if (i != P.player_slot && P.player_slot >= 0) memset(&P.header.racer[i], 0, sizeof P.header.racer[i]);
             int next = 1;
             for (int i = 0; i < RR_RACERS; i++)
                 P.kart_slot[i] = i == P.player_slot ? 0 : P.header.racer[i].kind && P.header.racer[i].driver[0] && next < RR_RACERS ? next++ : -1;
@@ -3129,6 +3356,17 @@ int runtime_replay_play_install(int eu) {
             printf("Replay: player function %zu is not the expected code: no replays\n", i);
             return 0;
         }
+    /* push rbp; mov rbp, rsp; push r15, r14, r13, r12, rbx; sub rsp, 0x78 */
+    game.ghost_racer = fn(0xf9bee0, 1, eu);
+    if (memcmp(game.ghost_racer, "\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x83\xec\x78", 17)) {
+        puts("Replay: the ghost kart function is not the expected code: no leaderboard ghosts in Time Trial");
+        game.ghost_racer = 0;
+    }
+    game.ghost_item_new = fn(0x11047c0, 1, eu);
+    game.ghost_header_new = fn(0x11048b0, 1, eu);
+    if (!game.ghost_racer || memcmp(game.ghost_item_new, "\x55\x48\x89\xe5\x53\x50\x48\x89\xfb\x48\x8d\x3d", 12) ||
+        memcmp(game.ghost_header_new, "\x55\x48\x89\xe5\x53\x50\x48\x89\xfb\x48\x8d\x3d", 12))
+        game.ghost_item_new = 0;                /* (no row: it cannot be picked) */
     items_install(eu);
     unsigned char *input_fn_at = fn(0xbc3830, 0, eu);
     native_player_input = (player_input_fn *)input_fn_at;
@@ -3166,13 +3404,13 @@ static int menu_level(void) {
 
 static const char *start_blocked;              /* runtime_replay_can_start's last "why" */
 const char *runtime_replay_blocked_reason(void) { return __atomic_load_n(&start_blocked, __ATOMIC_RELAXED); }
-int runtime_replay_can_start(void) {
+static int can_start(int leaderboards) {
     PingPeer peers[PING_MAX_PEERS];
     const char *why = P.pending || P.step != STEP_NONE ? "a replay is on"
                       : !rr_game(0) ? "the game is not up"
                       : rr_kart_of(0, 0) && !menu_level() ? "the player has a kart"
                       : race_timer() ? "a race clock is on"
-                      : runtime_online_mode_lobby_open() ? "an online lobby is on screen"
+                      : runtime_online_mode_lobby_open() && !leaderboards ? "an online lobby is on screen"
                       : runtime_public_match_active() ? "a public match"
                       : runtime_private_match_active() || runtime_online_mode_room_on() ? "a private room"
                       : runtime_net_ping_view(peers, PING_MAX_PEERS) > 0 ? "players in the room"
@@ -3183,6 +3421,11 @@ int runtime_replay_can_start(void) {
         fflush(stdout);
     }
     return !why;
+}
+int runtime_replay_can_start(void) { return can_start(0); }
+int runtime_replay_can_start_from_leaderboards(void) {
+    const char *level = rr_current_level();
+    return can_start(level && has_word(level, "octane_startscreen"));
 }
 
 /* ---- live (runtime_replay.h): runtime_spectate.c's thread gives the frames ---- */

@@ -43,6 +43,25 @@ class BuiltinContentTests(unittest.TestCase):
             self.assertEqual(found, {'own-content': path})
             self.assertEqual(ensure.call_args.args[:2], (name, Path(tmp)))
 
+    def test_older_downloads_of_the_edition_are_deleted(self):
+        name = builtin_content.PACKAGES[USA]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / components.COMPONENTS[name][0][0]
+            path.parent.mkdir(parents=True)
+            others = ['octr-content-eu-1.0.0.zip', 'octr-content-usa-mine.zip', 'notes.txt']
+            for file in (path.name, 'octr-content-usa-1.0.0.zip', *others):
+                (path.parent / file).write_bytes(b'x')
+            with mock.patch.object(builtin_content, 'root', return_value=Path(tmp)), \
+                    mock.patch.object(components, 'ensure', return_value=True):
+                # a package that cannot be read: the older one is not touched
+                with mock.patch.object(builtin_content, 'package_id', side_effect=ValueError), \
+                        self.assertRaises(components.MissingComponent):
+                    builtin_content.active({}, tmp, USA, log=lambda s: None)
+                self.assertTrue((path.parent / 'octr-content-usa-1.0.0.zip').exists())
+                with mock.patch.object(builtin_content, 'package_id', return_value='own-content'):
+                    builtin_content.active({}, tmp, USA, log=lambda s: None)
+            self.assertEqual({p.name for p in path.parent.iterdir()}, {path.name, *others})
+
     def test_another_edition_or_version_gets_nothing(self):
         with mock.patch.object(components, 'ensure') as ensure:
             self.assertEqual(builtin_content.active({}, '.', 'CUSA00000', log=lambda s: None), {})

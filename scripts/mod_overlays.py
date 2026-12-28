@@ -23,7 +23,7 @@ def in_game(game, relative):
 def file_map(game, target, directories, replacements):
     """Map relative guest files directly to validated mod files, with no game view."""
     records=[];seen=[]
-    directories=Path(directories);directories.mkdir(parents=True,exist_ok=True)
+    directories=long_path(directories);directories.mkdir(parents=True,exist_ok=True)   # a folder stops at 247
     for relative,source in replacements:
         relative=relative.as_posix()
         if in_game(game,relative).is_dir():raise ValueError('File/directory conflict: '+relative)
@@ -79,6 +79,15 @@ def merged(original, base, mod):
     return runs_over({'original_sha256': sha_bytes(original), 'runs': runs}, original, mod)
 
 
+def combined(original, first, second):
+    """Two mods' copies of one asset as one, when each changes another part of it; ValueError otherwise"""
+    if first == second:
+        return first
+    if len(first) == len(original):
+        return merged(original, first, second)
+    return merged(original, second, first)
+
+
 def compose(game, out, records, base_patches):
     """Append validated mod entries to built-in patches, one patch per guest archive.
 
@@ -86,6 +95,7 @@ def compose(game, out, records, base_patches):
     systemData.igz gets the server's item-box rules over it afterwards: scripts/item_rules.py.)
     Runtime bounds are checked here because its parser would otherwise ignore them.
     """
+    from mod_file_paths import resolve
     made = dict(base_patches)
     groups = {}
     for op, folder in records:
@@ -98,9 +108,15 @@ def compose(game, out, records, base_patches):
         # under() resolves the link outside the view and refuses it ("Path escapes root"). The
         # name is still validated; the link itself was made by the launcher.
         path = Path(game).joinpath(*safe_path('archives/' + name).parts)
+        # An archive this copy of the game does not have (update_hub2.pak, as scripts/widescreen.py) is never
+        # loaded: there is nothing to change in it. It used to stop the preparation, which left out every one
+        # of the port's own packages (no Grand Prix, no new racers) for one icon of that archive.
+        if not resolve(path).is_file():
+            print(f'OCTR mods: {name} is not in this game: {len(items)} change(s) to it left out', flush=True)
+            continue
         archive = Archive(path)
         entries = {}
-        own = {op['index'] for op, folder in items if folder.name in (CNK_ID, LOADOUTS_ID)}
+        own ={op['index'] for op, folder in items if folder.name in (CNK_ID, LOADOUTS_ID)}
         texts = {}  # index -> {(object, field): text} of every package's localized_strings
         try:
             for op, folder in items:
@@ -117,9 +133,14 @@ def compose(game, out, records, base_patches):
                     if sha_bytes(archive.extract(entry)) != op['original_sha256']:
                         raise ValueError('Original content checksum mismatch: ' + op['asset'])
                     continue
-                if op['index'] in entries:
-                    raise ValueError('Duplicate mod archive entry: ' + op['asset'])
-                entries[op['index']] = payload_bytes(op, folder, archive.extract(entry))
+                original = archive.extract(entry)
+                data = payload_bytes(op, folder, original)
+                if op['index'] in entries:   # two mods: scripts/mod_content.py clashes() let only these through
+                    try:
+                        data = combined(original, entries[op['index']], data)
+                    except ValueError as error:
+                        raise ValueError(f"Duplicate mod archive entry: {op['asset']} ({error})") from error
+                entries[op['index']] = data
             for index, changes in texts.items():
                 if index in entries:
                     raise ValueError('Duplicate mod archive entry: ' + archive.files[index]['path'])

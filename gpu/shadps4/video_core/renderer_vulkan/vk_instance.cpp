@@ -288,7 +288,8 @@ bool Instance::CreateDevice() {
     const vk::StructureChain feature_chain = physical_device.getFeatures2<
         vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
         vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
-        vk::PhysicalDeviceRobustness2FeaturesEXT,
+        vk::PhysicalDeviceRobustness2FeaturesEXT, vk::PhysicalDevicePresentIdFeaturesKHR,
+        vk::PhysicalDeviceAntiLagFeaturesAMD,
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
         vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
@@ -360,6 +361,16 @@ bool Instance::CreateDevice() {
     // bbport: after a device loss the driver says what failed (Breadcrumbs::ReportDeviceLost).
     device_fault = feature_chain.get<vk::PhysicalDeviceFaultFeaturesEXT>().deviceFault &&
                    add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+    // SacredFire: low latency (bbport_low_latency.h); BB_LOW_LATENCY=disabled leaves it all out.
+    if (const char* env = std::getenv("BB_LOW_LATENCY"); !(env && std::string_view{env} == "disabled")) {
+        // (vk12_features is only filled further down)
+        low_latency = feature_chain.get<vk::PhysicalDeviceVulkan12Features>().timelineSemaphore &&
+                      feature_chain.get<vk::PhysicalDevicePresentIdFeaturesKHR>().presentId &&
+                      add_extension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME) &&
+                      add_extension(VK_KHR_PRESENT_ID_EXTENSION_NAME);
+        anti_lag = !low_latency && feature_chain.get<vk::PhysicalDeviceAntiLagFeaturesAMD>().antiLag &&
+                   add_extension(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+    }
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
         attachment_feedback_loop =
@@ -743,6 +754,12 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFaultFeaturesEXT{
             .deviceFault = true,
         },
+        vk::PhysicalDevicePresentIdFeaturesKHR{
+            .presentId = true,
+        },
+        vk::PhysicalDeviceAntiLagFeaturesAMD{
+            .antiLag = true,
+        },
     };
 
     if (!custom_border_color) {
@@ -816,6 +833,12 @@ bool Instance::CreateDevice() {
 
     if (!device_fault) {
         device_chain.unlink<vk::PhysicalDeviceFaultFeaturesEXT>();
+    }
+    if (!low_latency) {
+        device_chain.unlink<vk::PhysicalDevicePresentIdFeaturesKHR>();
+    }
+    if (!anti_lag) {
+        device_chain.unlink<vk::PhysicalDeviceAntiLagFeaturesAMD>();
     }
     auto [device_result, dev] = physical_device.createDeviceUnique(device_chain.get());
     if (device_result != vk::Result::eSuccess) {

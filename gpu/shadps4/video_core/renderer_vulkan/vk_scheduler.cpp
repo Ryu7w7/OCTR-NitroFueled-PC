@@ -16,6 +16,7 @@
 #endif
 #include <functional>
 
+#include "bbport_low_latency.h"
 #include "bbport_copy.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
 #include "bbport_toggles.h"
@@ -936,6 +937,10 @@ void Scheduler::AllocateWorkerCommandBuffers() {
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     ProducerScope producer{*this, "SubmitExecution"};
+    if (renders_frames && !info.present_id) {
+        info.present_id = BbLatency::PreparingFrame();
+        BbLatency::RenderStart(info.present_id);
+    }
     if (async_submit) {
         SubmitAsync(info);
         return;
@@ -992,7 +997,9 @@ void Scheduler::SubmitExecution(SubmitInfo& info) {
     std::array<vk::PipelineStageFlags, std::tuple_size_v<decltype(info.wait_semas)>> wait_stage_masks;
     wait_stage_masks.fill(vk::PipelineStageFlagBits::eAllCommands);
 
+    const vk::LatencySubmissionPresentIdNV latency_id{.presentID = info.present_id};
     const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+        .pNext = info.present_id && instance.HasLowLatency() ? &latency_id : nullptr,
         .waitSemaphoreValueCount = info.num_wait_semas,
         .pWaitSemaphoreValues = info.wait_ticks.data(),
         .signalSemaphoreValueCount = info.num_signal_semas,
@@ -1075,7 +1082,9 @@ void Scheduler::SubmitAsync(SubmitInfo& info) {
             vk::PipelineStageFlagBits::eAllCommands,
             vk::PipelineStageFlagBits::eAllCommands,
         };
+        const vk::LatencySubmissionPresentIdNV latency_id{.presentID = info.present_id};
         const vk::TimelineSemaphoreSubmitInfo timeline_si = {
+            .pNext = info.present_id && instance.HasLowLatency() ? &latency_id : nullptr,
             .waitSemaphoreValueCount = info.num_wait_semas,
             .pWaitSemaphoreValues = info.wait_ticks.data(),
             .signalSemaphoreValueCount = info.num_signal_semas,

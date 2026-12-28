@@ -130,6 +130,55 @@ int main(void) {
     assert(cache_get(1000 + last, ~(uint64_t)last, sizeof(back), back));
     assert(!memcmp(back, &last, sizeof(last)) && back[sizeof(back) - 1] == (last & 0xff));
     assert(!cache_get(1000 + last, ~(uint64_t)last, 16384, back)); /* the size is part of the key */
+    /* Decoded ahead: the block is found in an archive, decoded, and then the game's call has it already */
+    {
+        static unsigned char pak[56 + 21 + 2048 * 40];
+        const unsigned head[] = {0x1a414749, 13, 0, 1, 2048};
+        memcpy(pak, head, sizeof head);
+        const unsigned one_table[] = {0, 0, 1}, entry_[] = {2048, 0, sizeof(plain), 2u << 28};
+        memcpy(pak + 28, one_table, sizeof one_table);
+        memcpy(pak + 60, entry_, sizeof entry_);
+        pak[76] = 0x80 | 1; /* compressed, in the sector after the file's first */
+        for (size_t i = 0; i < sizeof(plain); ++i) plain[i] = (unsigned char)(i * 5 ^ i / 77);
+        lzma_options_lzma options = {0};
+        assert(!lzma_lzma_preset(&options, 1));
+        options.dict_size = 32768;
+        lzma_filter filters[] = {{LZMA_FILTER_LZMA1, &options}, {LZMA_VLI_UNKNOWN, NULL}};
+        encoded_size = 0;
+        assert(lzma_raw_buffer_encode(filters, NULL, plain, sizeof(plain), encoded, &encoded_size, sizeof(encoded)) == LZMA_OK);
+        assert(encoded_size < 2048 * 30);
+        const unsigned length = (unsigned)encoded_size, dictionary = 32768;
+        memcpy(pak + 4096, &length, 4);
+        pak[4100] = (unsigned char)(options.lc + 9 * (options.lp + 5 * options.pb));
+        memcpy(pak + 4101, &dictionary, 4);
+        memcpy(pak + 4105, encoded, encoded_size);
+        FILE *f = tmpfile();
+        assert(f && fwrite(pak, 1, sizeof pak, f) == sizeof pak);
+        rewind(f);
+        AheadBlock *blocks;
+        int blocks_count, version;
+        uint64_t all;
+        assert(ahead_index(f, &blocks, &blocks_count, &version, &all));
+        assert(blocks_count == 1 && version == 13 && all == sizeof(plain) && blocks[0].at == 4096 && blocks[0].size == sizeof(plain));
+        assert(!ahead_block(pak + 4096, 100, version, blocks[0].size, output)); /* cut: left to the game */
+        assert(ahead_block(pak + 4096, sizeof pak - 4096, version, blocks[0].size, output));
+        assert(!ahead_block(pak + 4096, sizeof pak - 4096, version, blocks[0].size, output)); /* there already */
+        const unsigned long found = atomic_load(&cached_blocks);
+        unsigned state[] = {options.lc, options.lp, options.pb, dictionary};
+        size_t given = encoded_size, wanted = sizeof(plain);
+        memset(output, 0, sizeof(output));
+        assert(run(state, output, &wanted, encoded, &given, &status) == 0 && !memcmp(output, plain, sizeof(plain)));
+        assert(atomic_load(&cached_blocks) == found + 1);
+        free(blocks);
+        pak[0] = 0; /* not a plain archive */
+        rewind(f), fwrite(pak, 1, 56, f), rewind(f);
+        assert(!ahead_index(f, &blocks, &blocks_count, &version, &all));
+        fclose(f);
+        const char *none[] = {"/none/a.pak", "/none/b.pak"}; /* files that are not there, and its end */
+        cache_budget = 512u << 20;
+        runtime_lzma_ahead(none, 2);
+        runtime_lzma_ahead_at(2);
+    }
     runtime_lzma_report();
     unmap(image, size);
     unmap((void *)original_decode, 4096);

@@ -131,6 +131,23 @@ typedef struct {
 } VSocket;
 
 static VSocket g_sockets[MAX_VIRTUAL_SOCKETS];
+
+/* A tunnel peek has to consume control packets and unwrap the first game
+ * packet. Keep that packet readable on its own socket until the real read.
+ * The lock covers only the copy, never the native receive or select. */
+typedef struct {
+    unsigned generation;
+    int ready, len;
+    struct sockaddr_in from;
+    uint8_t data[2048 + TUN_HEADER_LEN];
+} TunnelPeek;
+static TunnelPeek g_peeks[MAX_VIRTUAL_SOCKETS];
+static pthread_mutex_t g_peek_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int tunnel_peek_ready(const VSocket *vs) {
+    return vs->tunnel && __atomic_load_n(&g_peeks[vs - g_sockets].ready, __ATOMIC_ACQUIRE);
+}
+
 static uint64_t now_ms(void);
 static int tunnel_server(struct sockaddr_in *out);
 static int from_server(const struct sockaddr_in *from, const struct sockaddr_in *server);
@@ -180,6 +197,13 @@ static VSocket *vsocket_get(int fd) {
 static void vsocket_free(int fd) {
     int idx = fd - 1;
     if (idx >= 0 && idx < MAX_VIRTUAL_SOCKETS) {
+        if (g_sockets[idx].tunnel) {
+            /* A late peek must not repopulate a reused handle after a handoff. */
+            pthread_mutex_lock(&g_peek_lock);
+            __atomic_add_fetch(&g_peeks[idx].generation, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_peeks[idx].ready, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_peek_lock);
+        }
         g_sockets[idx].in_use = 0;
         g_sockets[idx].s = INVALID_SOCKET;
     }
@@ -431,6 +455,7 @@ int runtime_net_peer_stats(char *out, size_t cap) {
     return peers;
 }
 
+static int home_tunnel;
 /* The server's NAT port (UDP 3074, BB_ONLINE_NAT_PORT); 0 when the tunnel is off
  * (BB_ONLINE_TUNNEL=0, offline, or the server's address does not resolve). */
 static int tunnel_server(struct sockaddr_in *out) {
@@ -447,6 +472,8 @@ static int tunnel_server(struct sockaddr_in *out) {
                 server.sin_family = AF_INET;
                 server.sin_addr.s_addr = server_ip;
                 server.sin_port = htons(net_server_nat_port());
+                const char *home = getenv("BB_HOME_TUNNEL");
+                home_tunnel = home && !strcmp(home, "1") && !net_bridge_active();
                 state = 1;
                 runtime_net_trace("Tunnel: through %s:%u for peers without a direct path%s",
                                   inet_ntoa(server.sin_addr), ntohs(server.sin_port),
@@ -682,9 +709,35 @@ int runtime_net_ping_view(PingPeer *out, int max) {
     return ping_view(now_ms(), out, max);
 }
 
+/* A tunneled home player's advertised address belongs to the server's LAN,
+ * not ours. Return only to the configured server, never to an unrelated
+ * device on our LAN or to a third-party relay. Its normal registration,
+ * destination expiry and per-sender limits still apply. */
+static int home_reply_path(VSocket *vs, const struct sockaddr_in *to, struct sockaddr_in *server) {
+    return vs->tunnel && tunnel_server(server) && home_tunnel &&
+           tun_home_reply(to->sin_addr.s_addr, ntohs(to->sin_port),
+                          server->sin_addr.s_addr, ntohs(server->sin_port), now_ms());
+}
+
+static int home_reply_send(VSocket *vs, const void *msg, size_t len, int flags,
+                           const struct sockaddr_in *to, const struct sockaddr_in *server) {
+    uint8_t wrapped[2048 + TUN_HEADER_LEN];
+    tunnel_keepalive(vs, server);
+    size_t n = tun_wrap(wrapped, sizeof wrapped, ping_enabled() ? TUN_FLAG_PING : 0,
+                        to->sin_addr.s_addr, ntohs(to->sin_port), msg, len);
+    if (!n) return -1;
+    int sent = net_sendto(vs->s, wrapped, n, flags, server);
+    return sent == (int)n ? (int)len : -1;
+}
+
 /* A ping packet the way the game's packets to that peer go: direct, and through the tunnel
  * while the direct path is not proven. */
 static void ping_send(VSocket *vs, const uint8_t *packet, size_t n, const struct sockaddr_in *to) {
+    struct sockaddr_in server;
+    if (home_reply_path(vs, to, &server)) {
+        if (n && n <= 2048) home_reply_send(vs, packet, n, 0, to, &server);
+        return;
+    }
     if (!bridge_skips_direct(vs, to)) net_sendto(vs->s, packet, n, 0, to);
     peer_copies(vs, packet, n, to);
 }
@@ -705,7 +758,7 @@ static void ping_after_send(VSocket *vs, const struct sockaddr_in *to) {
     if (from_server(to,&server) || tun_relay_index(to->sin_addr.s_addr,ntohs(to->sin_port))>=0) return;
     const int direct=catchup_direct_peer(to->sin_addr.s_addr);
     if (!tun_candidate(to->sin_addr.s_addr,server.sin_addr.s_addr) &&
-        !(direct && runtime_ai_catchup_discovery())) return;
+        !(direct && runtime_ai_catchup_discovery()) && !home_reply_path(vs, to, &server)) return;
     const uint64_t now = now_ms();
     if (direct && runtime_ai_catchup_discovery()) ping_on_capable(to->sin_addr.s_addr,ntohs(to->sin_port),now);
     ping_on_game_send(to->sin_addr.s_addr, ntohs(to->sin_port), now);
@@ -959,7 +1012,13 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
     }
 
     int ret;
-    if (to && bridge_skips_direct(vs, &sin)) ret = (int)len; /* its copy goes through the tunnel below */
+    struct sockaddr_in home_server;
+    const int home = to && home_reply_path(vs, &sin, &home_server);
+    if (home) {
+        if (!msg || !len || len > 2048) return ORBIS_NET_EINVAL;
+        ret = home_reply_send(vs, msg, len, win_flags, &sin, &home_server);
+    }
+    else if (to && bridge_skips_direct(vs, &sin)) ret = (int)len; /* its copy goes through the tunnel below */
     else if (to) ret = net_sendto(vs->s, msg, len, win_flags, &sin);
     else ret = sendto(vs->s, (const char *)msg, (int)len, win_flags, NULL, 0);
     if (ret < 0) {
@@ -974,6 +1033,7 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
     }
     note_game_peer(vs, to ? &sin : NULL);
     if (to && vs->tunnel) {
+        eosp_on_game_send(sin.sin_addr.s_addr, ntohs(sin.sin_port), now_ms());
         /* the game's own rate to its peers, every 10 s while it sends (not to the server) */
         static uint64_t since;
         static unsigned sent, bytes;
@@ -990,7 +1050,7 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
             }
             peer_stat(sin.sin_addr.s_addr, ntohs(sin.sin_port), 0, (unsigned)len, 0);
         }
-        peer_copies(vs, msg, len, &sin);
+        if (!home) peer_copies(vs, msg, len, &sin);
         ping_after_send(vs, &sin);
     }
     return ret;
@@ -999,6 +1059,7 @@ int32_t runtime_net_sendto(int s, const void *msg, size_t len, int flags, const 
 int32_t runtime_net_recv(int s, void *buf, size_t len, int flags) {
     VSocket *vs = vsocket_get(s);
     if (!vs) return ORBIS_NET_EBADF;
+    if (tunnel_peek_ready(vs)) return runtime_net_recvfrom(s, buf, len, flags, NULL, NULL);
 
     int win_flags = 0;
     if (flags & 0x1) win_flags |= MSG_OOB;
@@ -1039,26 +1100,31 @@ int32_t runtime_net_recvfrom(int s, void *buf, size_t len, int flags, OrbisNetSo
     NativeSockLen sin_len = sizeof(sin);
     struct sockaddr_in server;
     const int tunnel = vs->tunnel && tunnel_server(&server);
-    /* The game socket reads into a buffer with room for a tunnel header, which is stripped.
-     * A peek there takes the datagram and keeps it, unwrapped, for the next read. */
-    static struct { int fd; int len; struct sockaddr_in from; uint8_t data[2048]; } peeked;
-    if (tunnel && peeked.fd == s) {
-        int ret = peeked.len > (int)len ? (int)len : peeked.len;
-        memcpy(buf, peeked.data, (size_t)ret);
-        sin = peeked.from;
-        if (!(win_flags & MSG_PEEK)) peeked.fd = 0;
-        if (from) {
-            OrbisNetSockaddrIn *out = (OrbisNetSockaddrIn *)from;
-            out->sin_len = sizeof(OrbisNetSockaddrIn);
-            out->sin_family = (uint8_t)sin.sin_family;
-            out->sin_port = sin.sin_port;
-            memcpy(&out->sin_addr, &sin.sin_addr, sizeof(out->sin_addr));
-            memset(out->sin_zero, 0, sizeof(out->sin_zero));
+    TunnelPeek *peek = &g_peeks[s - 1];
+    const unsigned generation = tunnel && (win_flags & MSG_PEEK)
+        ? __atomic_load_n(&peek->generation, __ATOMIC_ACQUIRE) : 0;
+    if (tunnel && tunnel_peek_ready(vs)) {
+        pthread_mutex_lock(&g_peek_lock);
+        if (tunnel_peek_ready(vs)) {
+            const int copied = (size_t)peek->len > len ? (int)len : peek->len;
+            if (copied) memcpy(buf, peek->data, (size_t)copied);
+            sin = peek->from;
+            if (!(win_flags & MSG_PEEK)) __atomic_store_n(&peek->ready, 0, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_peek_lock);
+            if (from) {
+                OrbisNetSockaddrIn *out = (OrbisNetSockaddrIn *)from;
+                out->sin_len = sizeof(OrbisNetSockaddrIn);
+                out->sin_family = (uint8_t)sin.sin_family;
+                out->sin_port = sin.sin_port;
+                memcpy(&out->sin_addr, &sin.sin_addr, sizeof(out->sin_addr));
+                memset(out->sin_zero, 0, sizeof(out->sin_zero));
+            }
+            if (fromlen) *fromlen = sizeof(OrbisNetSockaddrIn);
+            return copied;
         }
-        if (fromlen) *fromlen = sizeof(OrbisNetSockaddrIn);
-        return ret;
+        pthread_mutex_unlock(&g_peek_lock);
     }
-    uint8_t wrapped[2048 + TUN_HEADER_LEN];
+    uint8_t wrapped[sizeof(peek->data)];
     char *into = tunnel ? (char *)wrapped : (char *)buf;
     const int cap = tunnel ? (int)sizeof(wrapped) : (int)len;
     int ret;
@@ -1122,6 +1188,7 @@ next_datagram: /* after a tunnel control packet, which is not the game's */
             if (tun_on_offer(wrapped, (size_t)ret, now_ms())) goto next_datagram;
             /* The server's own NAT replies (0x15, 0x1F, 0x0B...) go to the game unchanged. */
             if (tun_unwrap(wrapped, (size_t)ret, &tflags, &ip, &port)) {
+                if (home_tunnel && ret <= TUN_HEADER_LEN) goto next_datagram;
                 via = 'T';
                 tun_on_tunnelled(ip, port, tflags, 0, now_ms());
                 if (tflags & TUN_FLAG_PING) ping_on_capable(ip, port, now_ms());
@@ -1177,14 +1244,20 @@ next_datagram: /* after a tunnel control packet, which is not the game's */
             }
         }
         if (ping_take(vs, payload, ret, &sin)) goto next_datagram;
-        if ((win_flags & MSG_PEEK) && ret <= (int)sizeof(peeked.data)) {
-            peeked.fd = s;
-            peeked.len = ret;
-            peeked.from = sin;
-            memcpy(peeked.data, payload, (size_t)ret);
+        if (win_flags & MSG_PEEK) {
+            pthread_mutex_lock(&g_peek_lock);
+            if (generation != __atomic_load_n(&peek->generation, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&g_peek_lock);
+                return ORBIS_NET_EBADF;
+            }
+            peek->len = ret;
+            peek->from = sin;
+            memcpy(peek->data, payload, (size_t)ret);
+            __atomic_store_n(&peek->ready, 1, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&g_peek_lock);
         }
         if ((size_t)ret > len) ret = (int)len; /* a datagram longer than the buffer is cut, as recvfrom does */
-        memcpy(buf, payload, (size_t)ret);
+        if (ret) memcpy(buf, payload, (size_t)ret);
     }
 
     if (from) {
@@ -1415,10 +1488,14 @@ int32_t runtime_net_epoll_wait(int eid, OrbisNetEpollEvent *events, int maxevent
     FD_ZERO(&except_fds);
 
     SOCKET max_sock = 0;
+    int cached_read = 0;
     for (int i = 0; i < ep->entry_count; i++) {
         VSocket *vs = vsocket_get(ep->entries[i].socket_fd);
         if (vs) {
-            if (ep->entries[i].events & ORBIS_NET_EPOLLIN) FD_SET(vs->s, &read_fds);
+            if (ep->entries[i].events & ORBIS_NET_EPOLLIN) {
+                FD_SET(vs->s, &read_fds);
+                if (tunnel_peek_ready(vs)) cached_read = 1;
+            }
             if (ep->entries[i].events & (ORBIS_NET_EPOLLOUT | 0x00000004)) FD_SET(vs->s, &write_fds);
             FD_SET(vs->s, &except_fds);
             if (vs->s > max_sock) max_sock = vs->s;
@@ -1427,6 +1504,8 @@ int32_t runtime_net_epoll_wait(int eid, OrbisNetEpollEvent *events, int maxevent
 
     struct timeval tv;
     struct timeval *ptv = NULL;
+    /* Still poll the kernel for simultaneous events on all other sockets. */
+    if (cached_read) timeout_usec = 0;
     if (timeout_usec >= 0) {
         tv.tv_sec = timeout_usec / 1000000;
         tv.tv_usec = timeout_usec % 1000000;
@@ -1434,7 +1513,7 @@ int32_t runtime_net_epoll_wait(int eid, OrbisNetEpollEvent *events, int maxevent
     }
 
     int ret = select((int)(max_sock + 1), &read_fds, &write_fds, &except_fds, ptv);
-    if (ret <= 0) return 0;
+    if (ret < 0 || (ret == 0 && !cached_read)) return 0;
 
     int out_count = 0;
     for (int i = 0; i < ep->entry_count && out_count < maxevents; i++) {
@@ -1442,7 +1521,9 @@ int32_t runtime_net_epoll_wait(int eid, OrbisNetEpollEvent *events, int maxevent
         if (!vs) continue;
 
         uint32_t revents = 0;
-        if (FD_ISSET(vs->s, &read_fds)) revents |= ORBIS_NET_EPOLLIN;
+        if (FD_ISSET(vs->s, &read_fds) ||
+            ((ep->entries[i].events & ORBIS_NET_EPOLLIN) && tunnel_peek_ready(vs)))
+            revents |= ORBIS_NET_EPOLLIN;
         if (FD_ISSET(vs->s, &write_fds)) {
             revents |= ORBIS_NET_EPOLLOUT;
             if (ep->entries[i].events & 0x00000004) revents |= 0x00000004;

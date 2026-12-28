@@ -51,6 +51,9 @@ int runtime_ryunet_request(const char *method, const char *target, char *body, s
 /* This thread's last runtime_ryunet_request: when its request went out, once connected (CLOCK_MONOTONIC ms;
  * 0 none). A round trip timed from here leaves out a slow connect, for placing the server's clock. */
 uint64_t runtime_ryunet_last_sent_ms(void);
+/* Milliseconds to add to CLOCK_MONOTONIC for track cycles, 0 if unavailable. */
+int64_t runtime_track_offset(int private_room,uint64_t now);
+int64_t runtime_track_epoch(int private_room,uint64_t since);
 /* The item-box rules id the game plays with since it applied rules while running (runtime_item_lead.c,
  * GET /ryunet/items/live): logins say it (X-RyuNET-Items) instead of the startup's BB_ITEM_RULES_ID. */
 void runtime_items_id_set(const char *id);

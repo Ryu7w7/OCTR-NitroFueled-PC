@@ -41,12 +41,13 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from graphics_tab import Archive  # noqa: E402
+from graphics_tab import Archive, fnv1a  # noqa: E402
 from igz_file import Igz  # noqa: E402
 from racer_registry import Copier, File  # noqa: E402
 
@@ -59,6 +60,11 @@ LISTS = {GUI: ('CGuiOctaneLevelData', 'CGuiOctaneAreaLevelList'),
          SELECT: ('CGuiOctaneLevelSelectData', 'CGuiOctaneLevelSelectDataList')}
 PREFIX = 'temporary/octane/data/ps4/output/'
 ID = re.compile(r'[a-z0-9_]{1,40}\Z')
+# Tracks whose package changed its id (19/12): {the old one: the new one}. Only one of the two is used.
+RENAMED = {'neo_bowser_city': 'neo_cortex_city'}
+# Tracks taken out of the game for good: not downloaded nor used, whatever a server's list or a folder left here says,
+# and what the server sent of them is deleted (baku_christmas: Sugar Village took its place, 2026-12-27).
+RETIRED = {'baku_christmas'}
 
 
 def content_root():
@@ -75,11 +81,39 @@ def packages(root=None):
     for folder in sorted(p for p in tracks.iterdir() if p.is_dir()):
         try:
             manifest = json.loads((folder / 'track.json').read_text(encoding='utf-8'))
+            if manifest['id'] in RETIRED:
+                continue
             check(folder, manifest)
             found.append((folder, manifest))
         except (OSError, ValueError, KeyError, TypeError) as error:
             print(f'Content: a package skipped ({error})')
+    ids = {m['id'] for _folder, m in found}
+    try:
+        listed = {t.get('id') for t in known_tracks(json.loads((tracks.parent / MANIFEST_COPY).read_text(encoding='utf-8')))}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        listed = set()
+    for old, new in RENAMED.items():
+        if {old, new} <= ids:
+            # both folders here (the update, or a server that still has the old one): the one its list names
+            drop = new if old in listed and new not in listed else old
+            found = [(folder, m) for folder, m in found if m['id'] != drop]
+    if listed:
+        # a track the server took away: the other players no longer have it. Its files stay (SYNC_STATE says
+        # they came from the server); a track put here by hand has no such file and stays in the game.
+        found = [(folder, m) for folder, m in found if m['id'] in listed or m['id'] in RENAMED
+                 or not (folder / SYNC_STATE).is_file()]
     return found
+
+
+def newer_zones(root=None):
+    """The zones of the tracks here that the server's list keeps for the newer versions (known_tracks): a private
+    room with an older game in it must not start one (src/runtime_online_mode.c)."""
+    root = Path(root or content_root())
+    try:
+        newer = {t.get('id') for t in json.loads((root / MANIFEST_COPY).read_text(encoding='utf-8')).get('newer') or []}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+    return sorted(zone(m) for _folder, m in packages(root) if m['id'] in newer)
 
 
 def check(folder, m):
@@ -141,9 +175,11 @@ def newest(game, wanted):
         pattern = wanted
         wanted = type('Matching', (), {'__contains__': lambda _self, low: bool(pattern.match(low))})()
     found, mods = {}, mod_assets()
-    from mod_file_paths import extra_updates
+    from mod_file_paths import extra_updates, resolve
     for name in list(reversed(extra_updates(game))) + list(NEWEST):   # a track mod's own lists first
-        path = Path(game) / 'archives' / name
+        # A mod's archive is in the launch's file map, not in the game folder (Colonel420 and el3asheq):
+        # without resolve() its track lists were skipped and only the port's tracks showed.
+        path = resolve(Path(game) / 'archives' / name)
         if not path.is_file():
             continue
         archive = Archive(path)
@@ -188,6 +224,23 @@ def copy_level(t, source, level, item):
     return Copier(s, t).object(found[0])
 
 
+AREA_TITLE_TEXT = 0x28   # CGuiOctaneLevelSelectDataList: a title written in the menu itself (a mod's own area)
+
+
+def join_area(t, path, area, items):
+    """A track mod's own area of the same title made the new tracks' area: items first, then the mod's tracks. Two
+    areas of one title showed otherwise."""
+    _root, names, named = t.roots()
+    at = t.ref(names + 0x20) + 16 * [o for _n, o in named].index(area)
+    t.set_u64(at, t.string_index(AREAS[path][4]))        # its name: with_area_title's texts find it by it
+    t.set_u32(at + 8, fnv1a(AREAS[path][4]))
+    t.grow(area, items)
+    data, count = t.ref(area + 0x20), t.u32(area + 0xC)
+    values = [t.u64(data + 8 * i) for i in range(count)]
+    for i, value in enumerate(values[count - len(items):] + values[:count - len(items)]):
+        t.set_u64(data + 8 * i, value)
+
+
 def add_area(t, path, items):
     """t (a File) with the new tracks' area (AREAS[path]) holding items, after the race areas."""
     listlist_kind, owner_kind, field, area_kind, name = AREAS[path]
@@ -195,6 +248,11 @@ def add_area(t, path, items):
         raise ValueError(f'{path} has a {name} already')
     owner = t.find(owner_kind)
     areas = t.ref(owner + field)
+    if path == SELECT:
+        for area in t.items(areas):
+            if ('RSTT', area + AREA_TITLE_TEXT) in set(t.sites_in(area, t.size(area))) \
+                    and t.string_at(area + AREA_TITLE_TEXT) == AREA_TITLE:
+                return join_area(t, path, area, items)
     if t.typed.get(areas) != listlist_kind:
         raise ValueError(f'{path}: no {listlist_kind} at {owner_kind}+{field:#x}')
     template = t.items(areas)[0]
@@ -250,7 +308,7 @@ def add_chunks(base, pairs):
     """The global package with (kind, path) pairs added at its end, those it already has skipped."""
     g, chunk, have = chunk_pairs(base)
     known = {p.lower() for _k, p in have}
-    new = [(k, p.lower()) for k, p in pairs if p.lower() not in known]
+    new = list({p.lower(): (k, p.lower()) for k, p in pairs if p.lower() not in known}.values())   # each one once
     if not new:
         return base
     count, items = g.u32(chunk + 0x28), g.u64(chunk + 0x38)
@@ -573,10 +631,16 @@ def zone_info_path(m):
 # time and lap (server boards 1000 + id) and the Ring Challenge (id). A track built from another zone
 # keeps that zone's (Neo Bowser City: Sewer Speedway's 7, 8, 92: its times went on Sewer Speedway's
 # board). Fixed here, not in track.json, so a package cannot post on another track's board; ids no
-# zone of the game uses (65..76 and 130..133: their boards are empty on the servers).
+# zone of the game uses (65..76 and 130..133: their boards are empty on the servers). The servers take no
+# more ring boards than these: t905_custom_map is given one that no published track has
+# (t901_matsurimap needs another before it is published). 67, 68 and 131 were Baku Christmas's (RETIRED): not for a new
+# track while a server has its records.
 STATISTICS = {
     't929_neo_bowser_city': (65, 66, 130),
-    't927_bakuxmas': (67, 68, 131),
+    't929_neo_cortex_city': (65, 66, 130),     # the same track, its level renamed (RENAMED)
+    't901_matsurimap': (69, 70, 132),
+    't906_custom_map': (71, 72, 133),
+    't905_custom_map': (73, 74, 132),
 }
 STATISTIC_ID = 0xc
 
@@ -666,7 +730,8 @@ def own_texts_and_files(game, m, reg, folder=None, pictures=True):
 # level, and something kept using the freed ones (crash at guest 0x1504095, an object reference into
 # freed memory, after many Neo races: TachoGHC, 25/11). With them hidden the game's own stay.
 HIDDEN_FILES = {
-    't929_neo_bowser_city': ('shaders/standard.igz', 'loosedata/presets/cutscenepresets.igz'),
+    zone_name: ('shaders/standard.igz', 'loosedata/presets/cutscenepresets.igz')
+    for zone_name in ('t929_neo_bowser_city', 't929_neo_cortex_city')
 }
 INDEX = 0x38
 WIDE_RULE = 2   # game_wide_files: 2 = only the archives every level reads (GLOBAL_ARCHIVE), 01/12
@@ -952,7 +1017,10 @@ def level_archives(root=None):
 # manifest.json and <id>/<file>), and each start brings what is missing or changed, file by file,
 # checked by SHA256. No server, no answer: the tracks already here stay as they are.
 # manifest.json: {"format": 1, "tracks": [{"id": ..., "version": ..., "name": ...,
-#                 "files": [{"path": "track.json", "size": N, "sha256": "..."}, ...]}]}
+#                 "files": [{"path": "track.json", "size": N, "sha256": "..."}, ...]}],
+#                 "newer": [{... the same, and "zone": "t905_custom_map"}]}
+# "newer": tracks that only the versions made for them use. v0.9.13 and older read "tracks" alone: they do not download
+# them, and do not send their times to another track's leaderboard.
 FILE_PATH = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.\-]*(/[A-Za-z0-9_][A-Za-z0-9_.\-]*)*\Z')
 SYNC_STATE = '.sync.json'
 
@@ -1023,18 +1091,34 @@ def sources(manifest, base):
     return out
 
 
-def manifest_of(root, mirrors=()):
+def known_tracks(manifest):
+    """The entries of a list that this version uses: all of "tracks", and those of "newer" whose track has its
+    leaderboards here (STATISTICS)."""
+    return list(manifest.get('tracks') or []) + [t for t in manifest.get('newer') or [] if t.get('zone') in STATISTICS]
+
+
+def manifest_of(root, mirrors=(), newer=()):
     """The manifest of a content folder's track packages (for the server's web folder); mirrors: other
-    places holding the same files, tried before the server (sources)."""
+    places holding the same files, tried before the server (sources); newer: the ids that older versions must not see."""
     tracks = []
+    later = []
     for folder, m in packages(root):
         files = []
         for path in sorted(p for p in folder.rglob('*') if p.is_file() and p.name != SYNC_STATE):
             relative = path.relative_to(folder).as_posix()
             files.append({'path': relative, 'size': path.stat().st_size, 'sha256': file_sha(path)})
-        tracks.append({'id': m['id'], 'version': m.get('version', ''), 'name': m.get('names', {}).get('en', m['id']),
-                       'files': files})
+        entry = {'id': m['id'], 'version': m.get('version', ''), 'name': m.get('names', {}).get('en', m['id']), 'files': files}
+        if m['id'] in newer:
+            if zone(m) not in STATISTICS:
+                raise ValueError(f'{m["id"]} has no leaderboards: no version would use it')
+            later.append({**entry, 'zone': zone(m)})
+        else:
+            tracks.append(entry)
+    if len(later) != len(set(newer)):
+        raise ValueError('a track for the newer versions is not here')
     out = {'format': 1, 'tracks': tracks}
+    if later:
+        out['newer'] = later
     mirrors = [m if m.endswith('/') else m + '/' for m in mirrors]
     if mirrors:
         bad = [m for m in mirrors if not mirror_ok(m)]
@@ -1091,7 +1175,8 @@ def verify(settings=None, root=None, log=print, timeout=4):
     root = Path(root) if root else content_root()
     manifest, fetched, _base = fetch_manifest(settings, root, log, timeout)
     rows = []
-    tracks = [t for t in manifest.get('tracks', []) if track_entry_ok(str(t.get('id', '')), t.get('files') or [])]
+    tracks = [t for t in known_tracks(manifest) if track_entry_ok(str(t.get('id', '')), t.get('files') or [])
+              and t['id'] not in RETIRED]
     total = sum(f['size'] for t in tracks for f in t.get('files') or []) or 1
     done = shown = 0
     for track in tracks:
@@ -1148,9 +1233,11 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
     manifest, fetched, base = fetch_manifest(settings, root, log, timeout)
     version = components.update_version(manifest)
     changed, problems, work = [], [], []
-    for track in manifest.get('tracks', []):
+    for track in known_tracks(manifest):
         tid = str(track.get('id', ''))
         files = track.get('files') or []
+        if tid in RETIRED:
+            continue
         if not track_entry_ok(tid, files):
             log('Content: an entry of the server\'s list skipped (bad)')
             continue
@@ -1222,7 +1309,9 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
                                 advance(-got)
                                 if i + 1 == len(urls):
                                     raise
-                                log(f'Content: {source}: {getattr(error, "reason", error)}; trying the next source')
+                                # a mirror need not hold every file (only the tracks a version changed): not worth a line
+                                if getattr(error, 'code', None) != 404:
+                                    log(f'Content: {source}: {getattr(error, "reason", error)}; trying the next source')
                                 continue
                             os.replace(part, path)
                             st = path.stat()
@@ -1247,6 +1336,15 @@ def sync(settings=None, root=None, log=print, timeout=4, attempts=2):
             components.progress(log, None)
     if changed:
         log('Content: update ready')
+    if fetched and not problems:
+        # the folder a renamed track had before: its new one is whole, so the old one only takes space
+        here = {tid for tid, _files, _folder, _state in work}
+        for old, new in RENAMED.items():
+            if new in here and old not in here and (root / 'tracks' / old).is_dir():
+                shutil.rmtree(root / 'tracks' / old, ignore_errors=True)
+        for old in RETIRED:
+            if (root / 'tracks' / old / SYNC_STATE).is_file():      # the server's, not one put here by hand
+                shutil.rmtree(root / 'tracks' / old, ignore_errors=True)
     if problems:
         raise RequiredContent(f'{sum(problems)} file(s) missing or damaged')
     return changed
@@ -1284,6 +1382,8 @@ def main():
     p.add_argument('--mirror', action='append', default=[],
                    help='with --manifest: another place with the same files (e.g. the R2 bucket\'s public '
                         'address), tried before the server; repeatable, in order')
+    p.add_argument('--newer', action='append', default=[],
+                   help='with --manifest: the id of a track that the versions made before it must not see; repeatable')
     p.add_argument('--update-version', default='',
                    help='with --manifest: the version the launcher names while it downloads ("Downloading OCTR '
                         'update v1.0.3"); without it, the player\'s own package version')
@@ -1296,7 +1396,7 @@ def main():
             sys.exit(3)
         return
     if a.manifest:
-        out = manifest_of(a.content, a.mirror)
+        out = manifest_of(a.content, a.mirror, a.newer)
         if a.update_version:
             out['version'] = a.update_version.lstrip('vV')
         a.manifest.write_text(json.dumps(out, indent=1), encoding='utf-8')
