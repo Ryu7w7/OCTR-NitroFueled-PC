@@ -119,6 +119,8 @@ static int recovery_pin(void *pin, size_t type, const char *expected) {
     return name && !strcmp(name,expected);
 }
 
+#include "runtime_beaker_flight.h"
+
 static int recovery_cloud_node(void *args) {
     /* The native node itself reads 0..4, including the result in slot 4.
      * Check both accessor types and the generated field names. */
@@ -153,7 +155,8 @@ static int recovery_cloud_cleanup(void *falling, int reset) {
 static void ABI recovery_vfx_spawn(void *victim, void *other, void *def, void *params,
                                    void **output, void *args) {
     recovery_spawn(victim,other,def,params,output);
-    if (!victim || other || params || !*output || !recovery_cloud_node(args) ||
+    if (flight_count && !other && !params && output) flight_spawned(victim,args,*output);
+    if (!victim || other || params || !output || !*output || !recovery_cloud_node(args) ||
         runtime_replay_playing()) return;
     recovery_cloud_cleanup(NULL,0);
     if (recovery_cloud_count >= (int)(sizeof recovery_clouds/sizeof *recovery_clouds)) return;
@@ -194,6 +197,7 @@ static int recovery_cloud_install(unsigned char *image, size_t shift, unsigned c
     recovery_spawn = (RecoverySpawn)(image+0x1073350-shift);
     recovery_kill = (RecoveryKill)(image+0x1073f60-shift);
     if (!write_code(stub,bridge,sizeof bridge) || !write_code(entry,site,sizeof site)) return 0;
+    flight_install(image,shift);
     puts("Kart recovery: watching red beaker cloud lifetime");
     return 1;
 }
@@ -222,6 +226,7 @@ static int recovery_rescuing(void *respawn) {
 static void *recovery_pending[8];
 static int recovery_pending_count;
 static void recovery_tick(void) {
+    flight_tick();
     if (!recovery_cloud_count && !recovery_pending_count) return;
     const int live = runtime_replay_race_active();
     if (recovery_cloud_count) recovery_cloud_cleanup(NULL,!live);

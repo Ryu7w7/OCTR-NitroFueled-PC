@@ -1354,7 +1354,10 @@ static void *ABI odds_table(void *weights, int position, int mode, int flag) {
             position = spread;
         }
     }
-    return native_odds_table(weights, position, mode, flag);
+    void *table = native_odds_table(weights, position, mode, flag);
+    unsigned char **every;
+    runtime_item_draw_note(table, position, racers(&every), flag);
+    return table;
 }
 
 static void install_item_odds(unsigned char *image) {

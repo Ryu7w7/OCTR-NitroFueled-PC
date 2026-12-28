@@ -455,3 +455,6 @@ void runtime_thread_attach_host(const char *name);
 void runtime_hof_native_ready(void *project);
 void runtime_hof_focus_list(void *placeable);
 #endif
+/* An item drawn online: the odds table and place it was drawn with, to the log (runtime_item_lead.c). */
+void runtime_item_draw_note(void *table, int place, int racers, int local);
+

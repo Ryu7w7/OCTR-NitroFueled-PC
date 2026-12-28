@@ -1,5 +1,6 @@
-/* Online: other players' missiles and bombs drawn ahead, where they really are (v0.8.6), and a log of
- * the race's timing on each PC.
+/* Online: remote bombs use a bounded offset on their existing visual
+ * component. BB_ITEM_LEAD_BOMB=0 disables it. No change to hit resolution.
+ * The older shared-transform experiment is opt-in and missile-only.
  *
  * How the game plays them (USA 1.21, read 2026-11-12): only the PC that threw a missile or a bomb
  * simulates it. Its init (missile 0xf2a9f0, bomb 0xf1a4e0) makes the collision trigger
@@ -9,21 +10,8 @@
  * and the thrower's PC decides the hit. So at 200 ms a missile hits while it still looks far away,
  * and a shield comes too late when it is raised on sight.
  *
- * Here, this PC's copies of other players' missiles and bombs are drawn ahead along their own velocity
- * (capped at the missile's data speed: a spawn or removal teleport is no velocity). How far: what the
- * hits measured — when one of this thrower's missiles hits this PC's kart, how far behind the network
- * still had it, in seconds of its speed (the network's delay plus the game's smoothing, ~0.1 s more
- * than the round trip in tests) — and before the first hit, the round trip to the thrower (the RyuNET
- * ping, runtime_net_ping.c) plus BB_ITEM_LEAD_EXTRA ms (default 100). A missile chasing this PC's kart
- * goes toward it and stops just behind it until the hit comes. This writes the shared entity transform
- * until the start of the next frame (the pad read, runtime_replay_tick), so it stays off by default.
- *   where:  after the item's own per-frame update (CEntityUpdateMessage handlers missile 0xf28bc0,
- *           bomb 0xf1b990: their registrations are pointed here, runtime_replay.c rr_redirect_lea)
- *   items:  the entity's position is entity + 0x20 (what replays' item guide moves as well)
- * BB_ITEM_LEAD=1 turns it on; BB_ITEM_LEAD_MS=n draws them n ms ahead whatever the ping.
- *
- * Race timing: when the race clock starts and when each racer's finish shows up on this PC, with
- * this PC's wall clock, so that two PCs' logs say whose clock started late ("Race timing:"). */
+ * See runtime_bomb_view.h. BB_ITEM_LEAD=1 opts in to the older missile
+ * experiment. BB_ITEM_LEAD_MS gives a fixed test delay in milliseconds. */
 #include "runtime_replay_internal.h"
 #include "runtime_net_ping.h"
 #include "runtime_http.h"
@@ -43,25 +31,12 @@
 
 #define D_ENTITY_TABLE 0x2a92880
 #define TRACKED 32
-#define SAMPLES 16
+#define SAMPLES 64
 #define MAX_LEAD 0.8f      /* seconds */
 #define EASE_IN 0.15       /* seconds: the lead grows in, no jump when an item appears */
 #define KART_GAP 150.0f    /* a missile chasing this kart stops this far behind it (game units: cm) */
 #define RECENT 8
 #define THROWERS 8
-/* Bombs (players' report 2026-11-17: "the bomb lags online, the missile is fine"): they were led like
- * missiles, by the thrower's missile calibration (300-500 ms, plus up to 200 ms of a stale network
- * position) along a velocity capped only at 6400 while a bomb rolls at ~4000, and logs showed the
- * estimate pinned at that cap: drawn 20-34 m ahead, jumping by half that whenever the estimate
- * moved. Now a bomb rolls at its own speed (CSpawnedLargeBowlingBombComponent +0x8c, set from its
- * data +0x48 at 0xf1c9cc; negative when thrown backwards), along a direction taken over a longer
- * stretch, by the round trip + BOMB_EXTRA_MS (no missile calibration), and the drawn offset follows
- * smoothly. BB_ITEM_LEAD_BOMB=0 draws bombs where the network has them (tests: compare). */
-#define BOMB_MAX_LEAD 0.35f    /* seconds */
-#define BOMB_EXTRA_MS 50
-#define BOMB_STALE 0.1         /* seconds: no further on a network position older than this */
-#define BOMB_WINDOW 0.2        /* seconds of network positions its direction is taken over */
-#define BOMB_SMOOTH 0.08       /* seconds: how quickly the drawn offset follows a new one */
 #define BOMB_FALLBACK_CAP 5200.0f   /* a bomb's speed unknown: no faster than this (juiced ~4600) */
 
 typedef void ABI update_fn(void *component, void *a, void *b, void *c);
@@ -83,6 +58,9 @@ typedef struct {
     float speed;                /* its usual speed (units/s), 0 not known yet */
     float cap;                  /* a missile's top speed from its data (x1.6, juiced), 0 none */
     float rolls;                /* a bomb's own speed (+0x8c), 0 not known */
+    void *model, *checked_model;
+    float prior[3], adjusted[3];
+    int missing_model;
     float shown[3];             /* a bomb's drawn offset, following the wanted one smoothly */
     int has_shown;
     char owner[PING_NAME];
@@ -158,10 +136,8 @@ static int enabled(void) {
         cfg.bombs = !(bombs && *bombs == '0');
         if (fixed && *fixed) cfg.fixed_ms = atoi(fixed);
         if (extra && *extra) cfg.extra_ms = atoi(extra);
-        if (cfg.on && !cfg.bombs) puts("Item lead: bombs drawn where the network has them (BB_ITEM_LEAD_BOMB=0)");
-        if (cfg.on && cfg.fixed_ms >= 0) printf("Item lead: other players' missiles and bombs drawn %d ms ahead (BB_ITEM_LEAD_MS)\n", cfg.fixed_ms);
-        else if (cfg.on) printf("Item lead: other players' missiles and bombs drawn ahead by the round trip + %d ms\n", cfg.extra_ms);
-        else puts("Item lead: off (set BB_ITEM_LEAD=1 to enable)");
+        printf("Item lead: render-only bombs %s, experimental missiles %s\n",
+               cfg.bombs ? "on" : "off", cfg.on ? "on" : "off");
         fflush(stdout);
     }
     return cfg.on;
@@ -228,10 +204,7 @@ static void finish(Tracked *t, const char *why) {
                KIND[t->kind], t->owner[0] ? t->owner : "?", why, t->last_seen - t->first, t->rtt, t->lead_ms, t->speed,
                t->updates, t->moves, t->jumps, t->kept, t->checks, t->chasing ? "chased this kart" : "not at this kart",
                t->farthest);
-    if (t->updates > 1 && t->kind == BOMB)
-        printf("Item lead: that bomb rolled at %.0f (its own speed%s)\n", t->rolls > 0.0f ? t->rolls : t->cap,
-               t->rolls > 0.0f ? "" : " unknown: capped");
-    if (t->has_base && t->speed > 0.0f) {
+    if (t->has_base && t->speed > 0.0f) { /* experimental missiles only */
         __typeof__(recent[0]) *r = &recent[recent_next++ % RECENT];
         memcpy(r->owner, t->owner, sizeof r->owner);
         r->kind = t->kind, r->speed = t->speed, r->cap = t->cap, r->lead_ms = t->lead_ms, r->last_seen = t->last_seen;
@@ -240,10 +213,14 @@ static void finish(Tracked *t, const char *why) {
     memset(t, 0, sizeof *t);
 }
 
+static float bomb_rtt(const char *owner);
 static Tracked *track(void *component, void *entity, int kind, double now) {
     Tracked *free_slot = 0;
     for (int i = 0; i < TRACKED; i++) {
-        if (items[i].component == component && items[i].entity == entity) return &items[i];
+        if (items[i].component == component && items[i].entity == entity) {
+            if (items[i].kind==kind && (kind!=BOMB || alive(&items[i]))) return &items[i];
+            memset(&items[i],0,sizeof items[i]);
+        }
         if (!items[i].component && !free_slot) free_slot = &items[i];
     }
     if (!free_slot) return 0;
@@ -252,14 +229,14 @@ static Tracked *track(void *component, void *entity, int kind, double now) {
     const int n = table_of(&entities, &generation);
     int slot = -1;
     for (int i = 0; i < n && slot < 0; i++)
-        if (entities[i] == entity) slot = i;
+        if ((generation[i]&0x8000) && entities[i] == entity) slot = i;
     if (slot < 0) return 0;
     Tracked *t = free_slot;
     memset(t, 0, sizeof *t);
     t->component = component, t->entity = entity, t->kind = kind, t->slot = slot, t->generation = generation[slot];
     t->first = t->last_seen = now;
     owner_name(component, t->owner);
-    t->rtt = round_trip(t->owner);
+    t->rtt = kind == BOMB ? bomb_rtt(t->owner) : round_trip(t->owner);
     t->rtt_at = now;
     /* a tracking missile's speed is its data's +0x14 (the thrower's update moves it by that, 0xf2a200) */
     void *data = RR_AT(component, 0x10, void *);
@@ -326,7 +303,10 @@ static int velocity(const Tracked *t, double now, double window, float v[3], dou
     return 1;
 }
 
+#include "runtime_bomb_view.h"
+
 static void lead_item(void *component, int kind) {
+    if (kind != MISSILE) return;
     void *entity = component ? RR_AT(component, 0x18, void *) : 0;
     if (!entity || (RR_AT(entity, 0x3b, uint8_t) & 1) || !enabled() || runtime_replay_playing()) return;
     const double now = now_s();
@@ -346,61 +326,27 @@ static void lead_item(void *component, int kind) {
     t->written = 0;
     if (!t->has_base) return;
     memcpy(at, t->base, sizeof t->base);    /* drawn where the network has it, unless led below */
-    const int bomb = kind == BOMB;
-    if (bomb && !cfg.bombs) return;
-    if (bomb) {
-        const float rolls = bomb_speed(component);
-        if (rolls > 0.0f) t->rolls = rolls, t->cap = rolls * 1.15f;
-    }
     float v[3];
     double stale = 0.0;
-    if (!velocity(t, now, bomb ? BOMB_WINDOW : 0.08, v, &stale)) {
-        /* no velocity this frame (its samples started again): a bomb keeps the offset it was drawn
-         * at for a moment instead of falling back onto the network's position and jumping ahead again */
-        if (bomb && t->has_shown && now - t->first > EASE_IN) {
-            for (int c = 0; c < 3; c++) t->lead[c] = t->base[c] + t->shown[c];
-            memcpy(at, t->lead, sizeof t->lead);
-            t->written = 1;
-        }
-        return;
-    }
-    /* a rolling bomb goes at its own speed: the network's steps give only the direction (a slowing or
-     * stopped one, about to go off, keeps what they show) */
-    const float moving = norm(v);
-    if (bomb && t->rolls > 0.0f && moving > t->rolls * 0.3f)
-        for (int c = 0; c < 3; c++) v[c] *= t->rolls / moving;
+    if (!velocity(t, now, 0.08, v, &stale)) return;
     /* Preserve the 30 FPS response when item updates arrive more often. */
     const float blend = dt >= 0.0 && dt < 1.0 / 30.0 ? (float)(1.0 - pow(0.8, dt * 30.0)) : 0.2f;
     t->speed = t->speed > 0.0f ? t->speed + (norm(v) - t->speed) * blend : norm(v);
     if (now - t->rtt_at > 0.5) t->rtt = round_trip(t->owner), t->rtt_at = now;
-    const float measured = bomb ? 0.0f : calibrated(t->owner);   /* missile hits measure missiles only */
-    const int extra_ms = bomb ? BOMB_EXTRA_MS : cfg.extra_ms;
+    const float measured = calibrated(t->owner);   /* missile hits measure missiles only */
+    const int extra_ms = cfg.extra_ms;
     float lead = cfg.fixed_ms >= 0 ? cfg.fixed_ms / 1000.0f
                : measured > 0.0f ? measured
                : t->rtt > 0.0f ? (t->rtt + extra_ms) / 1000.0f : 0.0f;
-    const float most = bomb ? BOMB_MAX_LEAD : MAX_LEAD;
+    const float most = MAX_LEAD;
     if (lead > most) lead = most;
     if (lead <= 0.0f) return;
     t->lead_ms = lead * 1000.0f;
     const double age = now - t->first;
     if (age < EASE_IN) lead *= (float)(age / EASE_IN);
-    if (bomb && stale > BOMB_STALE) stale = BOMB_STALE;
     lead += (float)stale;               /* the network's newest position is that old already */
     float off[3], length = 0.0f;
     for (int c = 0; c < 3; c++) off[c] = v[c] * lead;
-    if (bomb) {
-        /* the drawn offset follows the wanted one over ~BOMB_SMOOTH s: a network correction or a turn
-         * bends the bomb's path instead of moving it at once */
-        if (!t->has_shown) {
-            memcpy(t->shown, off, sizeof t->shown);
-            t->has_shown = 1;
-        } else {
-            const double step = dt > 0.0 ? (dt < 0.1 ? dt : 0.1) : 0.0;
-            const float follow = (float)(1.0 - exp(-step / BOMB_SMOOTH));
-            for (int c = 0; c < 3; c++) t->shown[c] += (off[c] - t->shown[c]) * follow;
-        }
-        memcpy(off, t->shown, sizeof off);
-    }
     for (int c = 0; c < 3; c++) length += off[c] * off[c];
     length = sqrtf(length);
     /* a missile after this PC's kart (the tracking missile's target, +0xb0) goes at it and waits just behind */
@@ -432,7 +378,7 @@ static void ABI missile_update(void *component, void *a, void *b, void *c) {
 
 static void ABI bomb_update(void *component, void *a, void *b, void *c) {
     original_bomb(component, a, b, c);
-    lead_item(component, BOMB);
+    if (bomb_view_racing) bomb_view(component,now_s());
 }
 
 /* ---- race timing ---- */
@@ -661,48 +607,128 @@ static void net_config_tick(void) {
  * mode=ranked, and asks again at once when it enters or leaves one (checked every second), so the rules of the
  * mode it plays are in before its next race. */
 #define LIVE_EMPTY 0xFFFFFFFFu
+#define LIVE_LIMIT 32768
+enum { LIVE_CLOCK = 9, LIVE_ORB = 10, LIVE_ITEMS = 13, LIVE_ROWS = 10, LIVE_COOLDOWN = LIVE_ROWS };
+static const char *const live_names[LIVE_ITEMS] = {
+    "Beaker", "Bomb", "Explosive Crate", "Invincibility Mask", "Missile", "Power Shield",
+    "Triple Bomb", "Triple Missile", "Turbo Boost", "N'Tropy Clock", "Warp Orb", "Invisibility", "Super Engine"
+};
+typedef struct {
+    char id[48];
+    float values[LIVE_ROWS + 1][LIVE_ITEMS];
+} LiveRules;
+
 static struct {
     pthread_mutex_t lock;
-    char *pending;              /* the server's answer, applied by the game's thread */
     char id[48];                /* the rules applied while running ("" the startup's) */
-    int asked;
-    int ranked;                 /* in a Ranked room now (the game's thread, live_items_tick) */
-} LIVE = {PTHREAD_MUTEX_INITIALIZER, 0, "", 0, 0};
+    int asked, pending;
+    unsigned epoch, pending_epoch; /* low bit: Ranked. A->B->A also invalidates a reply. */
+    LiveRules rules;
+    time_t retry_at;
+} LIVE = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+/* handleItemsLive sends the complete base tables plus any preset additions. Check the
+ * entire reply on the worker, even when HTTP delivered only a prefix ending in LF.
+ * Optional items omitted in a later preset must return to zero, not retain old odds. */
+static int live_parse(char *body, size_t size, LiveRules *out) {
+    if (!body || size < 8 || size > LIVE_LIMIT || body[size - 1] != '\n' || memchr(body, 0, size) ||
+        strncmp(body, "id ", 3)) return 0;
+    char *line = strchr(body, '\n');
+    *line++ = 0;
+    const char *id = body + 3;
+    if (strcmp(id, "none") && (strlen(id) != 16 || strspn(id, "0123456789abcdef") != 16)) return 0;
+    memset(out, 0, sizeof *out);
+    memcpy(out->id, id, strlen(id) + 1);
+    unsigned seen[LIVE_ROWS + 1] = {0};
+    const unsigned cooldowns = (1u << LIVE_CLOCK) | (1u << LIVE_ORB);
+    const unsigned common = (1u << LIVE_CLOCK) - 1;
+    for (char *next; *line; line = next) {
+        next = strchr(line, '\n');
+        if (!next) return 0;
+        *next++ = 0;
+        char *pos = strchr(line, '\t');
+        if (!pos) return 0;
+        *pos++ = 0;
+        if (!pos[0] || pos[1] != '\t') return 0;
+        int row;
+        if (!strcmp(line, "race") && pos[0] >= '1' && pos[0] <= '8') row = pos[0] - '1';
+        else if (pos[0] != '0') return 0;
+        else if (!strcmp(line, "battle")) row = 8;
+        else if (!strcmp(line, "bacon")) row = 9;
+        else if (!strcmp(line, "cooldown")) row = LIVE_COOLDOWN;
+        else return 0;
+        char *number = pos + 2, *end;
+        const float value = strtof(number, &end);
+        if (end == number || *end != '\t' || !isfinite(value) || value < 0 ||
+            value > (row == LIVE_COOLDOWN ? 3600.0f : 1e6f)) return 0;
+        int item = 0;
+        while (item < LIVE_ITEMS && strcmp(live_names[item], end + 1)) ++item;
+        if (item == LIVE_ITEMS || (seen[row] & (1u << item))) return 0;
+        seen[row] |= 1u << item;
+        out->values[row][item] = value;
+    }
+    if (seen[LIVE_COOLDOWN] != cooldowns) return 0;
+    for (int row = 0; row < LIVE_ROWS; ++row) {
+        const unsigned required = common | (row < 8 ? cooldowns : (3u << 11));
+        if ((seen[row] & required) != required) return 0;
+        int positive = 0;
+        for (int item = 0; item < LIVE_ITEMS; ++item) positive |= out->values[row][item] > 0;
+        if (!positive) return 0;
+    }
+    return 1;
+}
+
+static unsigned live_epoch(void) {
+    return __atomic_load_n(&LIVE.epoch, __ATOMIC_ACQUIRE);
+}
+
+static void live_fetch(unsigned epoch) {
+    char have[48];
+    pthread_mutex_lock(&LIVE.lock);
+    snprintf(have, sizeof have, "%s", LIVE.id);
+    pthread_mutex_unlock(&LIVE.lock);
+    if (!have[0]) {
+        const char *start = getenv("BB_ITEM_RULES_ID");
+        snprintf(have, sizeof have, "%s", start && *start ? start : "-");
+    }
+    for (char *c = have; *c; c++)
+        if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || *c == '-')) *c = '-';
+    char target[96], *body = NULL;
+    size_t size = 0;
+    snprintf(target, sizeof target, "/ryunet/items/live?have=%s%s", have, epoch & 1u ? "&mode=ranked" : "");
+    /* Go can chunk full rule sets. transfer returns decoded, NUL-terminated bytes. */
+    const int status = runtime_ryunet_transfer("GET", target, NULL, 0, &body, &size, LIVE_LIMIT);
+    if (status == 200 && live_epoch() == epoch) {
+        const int same = body && size == 5 && !memcmp(body, "same\n", 5);
+        LiveRules next;
+        if (same || live_parse(body, size, &next)) {
+            pthread_mutex_lock(&LIVE.lock);
+            if (live_epoch() == epoch) {
+                LIVE.pending = !same;
+                if (!same) LIVE.rules = next;
+                LIVE.pending_epoch = epoch;
+                LIVE.retry_at = 0;
+            }
+            pthread_mutex_unlock(&LIVE.lock);
+        } else {
+            puts("Live item rules: incomplete or invalid reply; keeping current rules");
+        }
+    }
+    free(body);
+}
 
 static void *ask_items(void *unused) {
     (void)unused;
-    int asked_ranked = 0;
     for (;;) {
-        /* every 20 s, at once when the mode changes */
-        for (int second = 0; second < 20 && __atomic_load_n(&LIVE.ranked, __ATOMIC_ACQUIRE) == asked_ranked; ++second) {
+        const unsigned epoch = live_epoch();
+        live_fetch(epoch);
+        for (int second = 0; second < 20 && live_epoch() == epoch; ++second) {
 #ifdef _WIN32
             Sleep(1000);
 #else
             sleep(1);
 #endif
         }
-        asked_ranked = __atomic_load_n(&LIVE.ranked, __ATOMIC_ACQUIRE);
-        char have[48] = "";
-        pthread_mutex_lock(&LIVE.lock);
-        snprintf(have, sizeof have, "%s", LIVE.id);
-        pthread_mutex_unlock(&LIVE.lock);
-        if (!have[0]) {
-            const char *start = getenv("BB_ITEM_RULES_ID");
-            snprintf(have, sizeof have, "%s", start && *start ? start : "-");
-        }
-        for (char *c = have; *c; c++)
-            if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'z') || *c == '-')) *c = '-';
-        char target[96], *body = malloc(32768);
-        if (!body) continue;
-        snprintf(target, sizeof target, "/ryunet/items/live?have=%s%s", have, asked_ranked ? "&mode=ranked" : "");
-        const int status = runtime_ryunet_request("GET", target, body, 32768);
-        if (status == 200 && !strncmp(body, "id ", 3) && asked_ranked == __atomic_load_n(&LIVE.ranked, __ATOMIC_ACQUIRE)) {
-            pthread_mutex_lock(&LIVE.lock);
-            free(LIVE.pending);
-            LIVE.pending = body, body = 0;
-            pthread_mutex_unlock(&LIVE.lock);
-        }
-        free(body);
     }
     return NULL;
 }
@@ -739,82 +765,131 @@ static char *live_weights(char *online, int mode, int index) {
     return items ? items[index] : 0;
 }
 
-/* A weight into a table: in its slot, or (an item the table lacks, weight above 0) in an empty one, as
- * item_rules.py does (experimental). 1 written, 0 not. */
-static int live_put(char *table, int key, float weight, int *added) {
-    float *slot = (float *)live_slot(table, (uint32_t)key, 4);
-    if (slot) {
-        *slot = weight;
-        return 1;
+/* Resolve all slots before changing any odds, cooldown or advertised id. Empty slots
+ * are reserved in the plan only, so even a full last table cannot split the preset. */
+typedef struct {
+    char *table;
+    int row, slot[LIVE_ITEMS];
+} LivePlan;
+
+static int live_plan(LivePlan *plan, char *table, int row, const int *keys, const float *weights) {
+    const uint32_t n = RR_AT(table, 0x20, uint32_t) / 4;
+    uint32_t *ids = RR_AT(table, 0x28, uint32_t *);
+    if (!n || n > 4096 || !ids || !RR_AT(table, 0x18, float *)) return 0;
+    plan->table = table;
+    plan->row = row;
+    uint32_t empty = 0;
+    for (int i = 0; i < LIVE_ITEMS; ++i) {
+        uint32_t k = 0;
+        while (k < n && ids[k] != (uint32_t)keys[i]) ++k;
+        if (k == n && weights[i] > 0) {
+            while (empty < n && ids[empty] != LIVE_EMPTY) ++empty;
+            if (empty == n) return 0;
+            k = empty++;
+        }
+        plan->slot[i] = k == n ? -1 : (int)k;
     }
-    if (weight <= 0.0f) return 1;
-    float *free_value = (float *)live_slot(table, LIVE_EMPTY, 4);
-    uint32_t *keys = RR_AT(table, 0x28, uint32_t *);
-    char *values = RR_AT(table, 0x18, char *);
-    if (!free_value || !keys || !values) return 0;
-    keys[((char *)free_value - values) / 4] = (uint32_t)key;
-    *free_value = weight;
-    RR_AT(table, 0x30, uint32_t) += 1;
-    ++*added;
     return 1;
 }
 
-static void live_apply(char *text) {
+static int live_apply(const LiveRules *rules) {
     char *system = rr_ptr(RR_D_SYSTEM_DATA);
     char *data = system ? RR_AT(system, 0xf8, char *) : 0;
     char *network = rr_ptr(D_NETWORK);
     char *config = network ? RR_AT(network, 0x40, char *) : 0;
     char *online[2] = {data ? RR_AT(data, 0x18, char *) : 0, config ? RR_AT(config, 0x138, char *) : 0};
+    if (!data || !online[0]) return 0;
     if (online[1] == online[0]) online[1] = 0;
-    if (!data || !online[0] || !live_weights(online[0], 1, 7)) {
-        puts("Live item rules: the game's item tables are not there; asked again in 20 s");
-        return;
+    int keys[LIVE_ITEMS];
+    for (int i = 0; i < LIVE_ITEMS; ++i) {
+        keys[i] = live_item_key(data, live_names[i]);
+        if (keys[i] < 0) return 0;
     }
-    char id[48] = "";
-    int written = 0, added = 0, failed = 0;
-    for (char *line = text, *next; line && *line; line = next) {
-        next = strchr(line, '\n');
-        if (next) *next++ = 0;
-        if (!strncmp(line, "id ", 3)) {
-            snprintf(id, sizeof id, "%s", line + 3);
-            continue;
-        }
-        char section[16];
-        int position = 0, consumed = 0;
-        float value = 0.0f;
-        if (sscanf(line, "%15[a-z]\t%d\t%f\t%n", section, &position, &value, &consumed) != 3 || !consumed) continue;
-        const char *name = line + consumed;
-        const int key = live_item_key(data, name);
-        if (key < 0 || !(value >= 0.0f && value <= 1e6f)) {
-            failed++;
-            continue;
-        }
-        if (!strcmp(section, "cooldown")) {
-            float *slot = (float *)live_slot(RR_AT(data, 0x20, char *), (uint32_t)key, 4);
-            if (slot) *slot = value, written++;
-            else failed++;
-            continue;
-        }
-        const int mode = !strcmp(section, "race") ? 1 : !strcmp(section, "battle") ? 9 : !strcmp(section, "bacon") ? 12 : -1;
-        const int index = mode == 1 ? position - 1 : 0;
-        for (int t = 0; t < 2 && mode >= 0; t++) {
-            char *table = online[t] ? live_weights(online[t], mode, index) : 0;
-            if (!table) continue;
-            if (live_put(table, key, value, &added)) written += t == 0;
-            else failed++;
+    char *cooldowns = RR_AT(data, 0x20, char *);
+    float *clock = (float *)live_slot(cooldowns, (uint32_t)keys[LIVE_CLOCK], 4);
+    float *orb = (float *)live_slot(cooldowns, (uint32_t)keys[LIVE_ORB], 4);
+    if (!clock || !orb) return 0;
+    LivePlan plans[2 * LIVE_ROWS];
+    int count = 0;
+    for (int t = 0; t < 2 && online[t]; ++t) {
+        for (int row = 0; row < LIVE_ROWS; ++row) {
+            const int mode = row < 8 ? 1 : row == 8 ? 9 : 12;
+            char *table = live_weights(online[t], mode, row < 8 ? row : 0);
+            if (t && !table) continue;   /* the network config may mirror only some modes */
+            if (!table || !live_plan(&plans[count++], table, row, keys, rules->values[row])) return 0;
         }
     }
+    for (int p = 0; p < count; ++p) {
+        LivePlan *plan = &plans[p];
+        uint32_t *ids = RR_AT(plan->table, 0x28, uint32_t *);
+        float *values = RR_AT(plan->table, 0x18, float *);
+        for (int i = 0; i < LIVE_ITEMS; ++i) {
+            const int slot = plan->slot[i];
+            if (slot < 0) continue;
+            if (ids[slot] == LIVE_EMPTY) {
+                ids[slot] = (uint32_t)keys[i];
+                RR_AT(plan->table, 0x30, uint32_t) += 1;
+            }
+            values[slot] = rules->values[plan->row][i];
+        }
+    }
+    *clock = rules->values[LIVE_COOLDOWN][LIVE_CLOCK];
+    *orb = rules->values[LIVE_COOLDOWN][LIVE_ORB];
+    return 1;
+}
+
+/* The online weight table of a race position (0..7): the network config's, which the draw reads, else systemData's. */
+static char *race_weights(int row) {
+    char *system = rr_ptr(RR_D_SYSTEM_DATA), *network = rr_ptr(D_NETWORK);
+    char *data = system ? RR_AT(system, 0xf8, char *) : 0, *config = network ? RR_AT(network, 0x40, char *) : 0;
+    char *table = config ? live_weights(RR_AT(config, 0x138, char *), 1, row) : 0;
+    return table ? table : data ? live_weights(RR_AT(data, 0x18, char *), 1, row) : 0;
+}
+
+static float mask_weight(char *table) {
+    char *system = rr_ptr(RR_D_SYSTEM_DATA), *data = system ? RR_AT(system, 0xf8, char *) : 0;
+    const int key = data ? live_item_key(data, "Invincibility Mask") : -1;
+    float *weight = key >= 0 ? (float *)live_slot(table, (uint32_t)key, 4) : 0;
+    return weight ? *weight : 0.0f;
+}
+
+/* Once per online race: the odds it plays with, as the tables in memory hold them. */
+static void race_odds_note(int racing) {
+    static int was;
+    if (racing == was) return;
+    was = racing;
+    if (!racing || !runtime_net_is_online()) return;
+    char id[48];
     pthread_mutex_lock(&LIVE.lock);
-    snprintf(LIVE.id, sizeof LIVE.id, "%s", id);
+    snprintf(id, sizeof id, "%s", LIVE.id);
     pthread_mutex_unlock(&LIVE.lock);
-    runtime_items_id_set(id);
-    printf("Live item rules: %s applied while running (%d values%s, %d added, %d not taken)\n", id, written,
-           online[1] ? ", the network config's tables too" : "", added, failed);
+    const char *start = getenv("BB_ITEM_RULES_ID"), *from = "the server's, while running";
+    if (!id[0]) {
+        snprintf(id, sizeof id, "%s", start && *start ? start : "none");
+        from = start && *start ? "the server's, at startup" : "THE GAME'S OWN: the server's never came";
+    }
+    char masks[96] = "";
+    for (int row = 0, n = 0; row < 8 && n < (int)sizeof masks; row++)
+        n += snprintf(masks + n, sizeof masks - (size_t)n, " %g", mask_weight(race_weights(row)));
+    printf("Item odds of this race: %s (%s); mask weight by place:%s\n", id, from, masks);
     fflush(stdout);
 }
 
+/* Each item drawn online on this PC (runtime_elimination.c, odds_table): the place it was drawn at, and whether a
+ * mask could come out. */
+void runtime_item_draw_note(void *table, int place, int racers, int local) {
+    static int told;
+    if (!table || told >= 400 || !runtime_net_is_online()) return;
+    told++;
+    printf("Item draw: place %d of %d%s, mask weight %g\n", place, racers, local ? "" : " (not this player)",
+           mask_weight(table));
+}
+
 static void live_items_tick(int racing) {
-    __atomic_store_n(&LIVE.ranked, runtime_ranked_active(), __ATOMIC_RELEASE);
+    race_odds_note(racing);
+    unsigned epoch = live_epoch();
+    if ((epoch & 1u) != (unsigned)!!runtime_ranked_active())
+        __atomic_store_n(&LIVE.epoch, ++epoch, __ATOMIC_RELEASE);
     if (!LIVE.asked && runtime_net_is_online() && getenv("BB_ONLINE_SERVER")) {
         const char *off = getenv("BB_LIVE_ITEM_RULES");
         LIVE.asked = 1;
@@ -823,12 +898,20 @@ static void live_items_tick(int racing) {
     }
     if (racing) return;                     /* a race keeps the odds it started with */
     pthread_mutex_lock(&LIVE.lock);
-    char *text = LIVE.pending;
-    LIVE.pending = 0;
+    if (LIVE.pending && LIVE.pending_epoch != epoch) LIVE.pending = 0;
+    if (LIVE.pending && (!LIVE.retry_at || time(NULL) >= LIVE.retry_at)) {
+        if (live_apply(&LIVE.rules)) {
+            LIVE.pending = 0;
+            snprintf(LIVE.id, sizeof LIVE.id, "%s", LIVE.rules.id);
+            runtime_items_id_set(LIVE.id);
+            printf("Live item rules: %s applied (%s)\n", LIVE.id, epoch & 1u ? "ranked" : "public");
+            fflush(stdout);
+        } else {
+            if (!LIVE.retry_at) puts("Live item rules: tables unavailable; keeping current rules and retrying");
+            LIVE.retry_at = time(NULL) + 1;
+        }
+    }
     pthread_mutex_unlock(&LIVE.lock);
-    if (!text) return;
-    live_apply(text);
-    free(text);
 }
 
 /* ---- voice chat's karts (gpu/shim/bbport_voice.cpp): where each player of the race is, copied
@@ -850,7 +933,7 @@ static int voice_kart_count;
  *              eKDT_Crushed 8 / eKDT_CrushedAndStopped 9; squashed also while the kart controller's +0xa8 object
  *              +0x64 (set to 1.0 for damage types 8 and 9 at 0xe3aa90, back at 0xe3abd0) is up. The clock's
  *              voice lasts at least kClockHold after it was last seen (the hit alone is ~4 s). */
-static int voice_effects(void *kart) {
+static int voice_effects(void *kart,int *exploding) {
     int fx = 0;
     void *shield = rr_component(kart, 0x2ad1b60);
     if (shield) {
@@ -864,6 +947,7 @@ static int voice_effects(void *kart) {
     void *effects = rr_component(kart, 0x2ac5438);
     if (effects && RR_AT(effects, 0x48, int32_t) != -1) fx |= RUNTIME_VOICE_INVISIBLE;
     void *damage = rr_component(kart, RR_D_DAMAGE_META);
+    *exploding=damage && RR_AT(damage,0x40,int32_t)==2;
     for (int k = 0; damage && k < 2; k++) {
         const int type = RR_AT(damage, k ? 0x4c : 0x40, int32_t);
         if (type == 7) fx |= RUNTIME_VOICE_CLOCK;
@@ -888,7 +972,10 @@ static void voice_karts_tick(int racing) {
         snprintf(now[n].name, sizeof now[n].name, "%s", name);
         memcpy(now[n].pos, &RR_AT(kart, 0x20, float), sizeof now[n].pos);
         now[n].here = (uint32_t)RR_AT(player, 0x20, int32_t) <= 7;
-        now[n].effects = voice_effects(kart);
+        int exploding;
+        now[n].effects = voice_effects(kart,&exploding);
+        if (now[n].here && cfg.bombs)
+            bomb_compare_hit(i,kart,exploding,exploding ? now_s() : 0);
         karts[n++] = kart;
     }
     /* the spawned power-ups (TNT on a head, a bubble up): every PC has them for every kart; a few times a second */
@@ -945,6 +1032,13 @@ int runtime_voice_karts(struct RuntimeVoiceKart *out, int max) {
 /* ---- every frame, and the install ---- */
 
 void runtime_item_lead_tick(int racing) {
+    bomb_view_racing=racing && !runtime_replay_playing();
+    if (!bomb_view_racing) memset(bomb_damage,0,sizeof bomb_damage);
+    if (!bomb_view_racing && bomb_tracked) {
+        printf("Item view: remote bombs=%u adjusted=%u bounces/gaps=%u stale=%u no_model=%u\n",
+               bomb_tracked,bomb_shown,bomb_turns,bomb_stale,bomb_missing);
+        bomb_tracked=bomb_shown=bomb_turns=bomb_stale=bomb_missing=0;
+    }
     net_config_tick();
     live_items_tick(racing);
     timing_tick(racing);
@@ -954,6 +1048,16 @@ void runtime_item_lead_tick(int racing) {
     for (int i = 0; i < TRACKED; i++) {
         Tracked *t = &items[i];
         if (!t->component) continue;
+        if (t->kind==BOMB) {
+            /* The renderer can present more often than an item updates.
+             * Keep a fresh model offset until the next native update. */
+            if (!bomb_view_racing || !alive(t) || now-t->last_seen>0.10 ||
+                (RR_AT(t->entity,0x3b,uint8_t)&1)) {
+                bomb_restore(t);
+                memset(t,0,sizeof *t);
+            }
+            continue;
+        }
         if (!racing || !alive(t)) {
             finish(t, "gone");
             continue;
@@ -981,16 +1085,21 @@ void runtime_item_lead_tick(int racing) {
 }
 
 void runtime_item_lead_install(int eu) {
-    (void)eu;
-    const char *on = getenv("BB_ITEM_LEAD");
-    if (!on || *on != '1') return;
-    void *missile = 0, *bomb = 0;
-    /* the remote copy's registration (0xf2adee) and the thrower's (0xf28493); bombs 0xf1b07c, 0xf1cf75 */
-    int ok = rr_redirect_lea(0xf2adee, 0xf28bc0, (void (*)(void))missile_update, &missile);
-    ok += rr_redirect_lea(0xf28493, 0xf28bc0, (void (*)(void))missile_update, &missile);
-    original_missile = (update_fn *)missile;
-    int bombs = rr_redirect_lea(0xf1b07c, 0xf1b990, (void (*)(void))bomb_update, &bomb);
-    bombs += rr_redirect_lea(0xf1cf75, 0xf1b990, (void (*)(void))bomb_update, &bomb);
-    original_bomb = (update_fn *)bomb;
+    int ok=0, bombs=0;
+    void *missile=NULL,*bomb=NULL;
+    if (enabled()) {
+        ok = rr_redirect_lea(0xf2adee,0xf28bc0,(void (*)(void))missile_update,&missile);
+        ok += rr_redirect_lea(0xf28493,0xf28bc0,(void (*)(void))missile_update,&missile);
+        original_missile=(update_fn *)missile;
+    }
+    if (cfg.bombs && !bomb_layout(eu ? 16 : 0)) {
+        cfg.bombs=0;
+        puts("Item view: unrecognized bomb render code, native only");
+    }
+    if (cfg.bombs) {
+        bombs = rr_redirect_lea(0xf1b07c,0xf1b990,(void (*)(void))bomb_update,&bomb);
+        bombs += rr_redirect_lea(0xf1cf75,0xf1b990,(void (*)(void))bomb_update,&bomb);
+        original_bomb=(update_fn *)bomb;
+    }
     printf("Item lead: %d of 2 missile and %d of 2 bomb update sites hooked\n", ok, bombs);
 }
