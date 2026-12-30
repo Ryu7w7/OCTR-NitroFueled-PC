@@ -1,6 +1,10 @@
 /* CPU-only complete linear-motion caller; no world, contacts or graphics API. */
 #define _GNU_SOURCE
 #include "../src/runtime_race_options.c"
+/* runtime_cup_stars.c is not part of this test */
+void runtime_cup_stars_start(unsigned char *image, size_t size) { (void)image; (void)size; }
+const void *runtime_cup_stars_record_site(void) { return NULL; }
+void runtime_cup_stars_won(int level) { (void)level; }
 #include "../src/runtime_text.c"
 #include <assert.h>
 #include <elf.h>
