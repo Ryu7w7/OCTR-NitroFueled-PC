@@ -127,6 +127,10 @@ void Set(Values& v, const std::string& key, const std::string& value) {
         v.async_pipelines = i != 0;
     } else if (key == "msaa") {
         v.msaa = i != 0;
+    } else if (key == "downscale") {
+        v.downscale_area = value != "bilinear";
+    } else if (key == "shadow_quality") {
+        v.shadow_quality = std::clamp(i, 0, 2);
     } else if (key == "graphics_tab") {
         v.graphics_tab = i != 0;
     } else if (key == "fullscreen") {
@@ -598,6 +602,8 @@ static std::vector<std::pair<std::string, std::string>> Snapshot(const Values& v
     put("fps_limit", std::to_string(v.fps_limit.load()));
     put("async_pipelines", flag(v.async_pipelines));
     put("msaa", flag(v.msaa));
+    put("downscale", v.downscale_area ? "area" : "bilinear");
+    put("shadow_quality", std::to_string(v.shadow_quality.load()));
     put("graphics_tab", flag(v.graphics_tab));
     put("fullscreen", flag(v.fullscreen));
     put("borderless", flag(v.borderless));
@@ -804,6 +810,24 @@ const char* PresetName(int preset) {
 const char* UpscalerName(int upscaler) {
     static constexpr const char* names[UpscalerCount] = {"off", "fsr3", "fsr4", "fsr411", "taa"};
     return names[std::clamp(upscaler, 0, UpscalerCount - 1)];
+}
+
+bool DownscaleArea() {
+    static const char* env = std::getenv("BB_DOWNSCALE");
+    if (env && env[0]) return env[0] != '0';
+    return Get().downscale_area.load(std::memory_order_relaxed);
+}
+
+float ShadowScale() {
+    static const float value = [] {
+        int quality = Get().shadow_quality.load();
+        if (const char* env = std::getenv("BB_SHADOW_QUALITY"); env && env[0]) {
+            quality = std::clamp(std::atoi(env), 0, 2);
+        }
+        static constexpr float scales[] = {0.5f, 1.0f, 2.0f};
+        return scales[quality];
+    }();
+    return value;
 }
 
 } // namespace BbSettings

@@ -145,6 +145,21 @@ left as drawn` says what happened. On an RTX 5080 at 3840x2160: DLAA ~225 fps; 2
 2160p (Quality) 260-326 fps. Rendering at 2160p for a 1440p display is already supersampled,
 so there DLSS off is faster and looks as good.
 
+**Supersampling to the screen** (launcher: Downscale to the screen; `downscale=area|bilinear`,
+`BB_DOWNSCALE=1/0`): when the picture is larger than the output (2160p on a 1440p screen, or a
+4K DLSS output), the presenter skips FSR and the post-process pass used to read one bilinear tap
+per pixel, which at 1.5 texels a pixel leaves parts of the picture unread (shimmer on thin
+edges). `area` averages every texel the pixel covers, weighted by its overlap, in linear light
+(PQ decoded to nits with HDR, the 10-bit sRGB buffer decoded) and encodes the result again.
+Pictures not larger than the output keep the single tap.
+
+**Shadow resolution** (launcher: Shadow resolution; `shadow_quality=0|1|2`,
+`BB_SHADOW_QUALITY`): the 16-bit depth targets (the 2048x8192 cascade atlas and the smaller
+shadow maps) are made at half, the game's or double size, within the device's largest image.
+The game keeps seeing its own size: viewports and scissors follow the depth target's scale,
+texel loads and texture sizes the texture's (`ctr_tscale`), copies theirs. The D3D11 renderer's
+ShadowQuality reads the same setting.
+
 **HDR** (launcher: The game's HDR; or `BB_HDR=1`, with Windows HDR on) is the game's own HDR10
 output: the scene before the HUD becomes R16G16B16A16Sfloat (DLSS takes it as linear HDR) and
 the display buffers A2B10G10R10 (PQ). The game asks the system for no HDR calibration, so the

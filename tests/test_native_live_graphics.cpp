@@ -137,6 +137,7 @@ void TestBlurPixels(const Vulkan::Instance& gpu, const std::filesystem::path& ro
 
 int main(int argc, char** argv) {
     using namespace BbNativeVk;
+    setenv("BB_SHADOW_QUALITY", "2", 1); // before anything reads BbSettings::ShadowScale
     Vulkan::Instance gpu(0, false);
     static vk::detail::DynamicLoader loader;
     live_test_dispatch.init(loader.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
@@ -173,6 +174,18 @@ int main(int argc, char** argv) {
     settings.startup_ultrawide = false;
     settings.temporal = BbSettings::TemporalOff;
     Vulkan::FrameCapture::AddDisplayBuffer(0x200000);
+
+    // shadow_quality 2: shadow maps (D16) at twice the game's size, the game's size kept; other
+    // depth targets untouched by it
+    {
+        Target* atlas = MakeTarget(0x300000, 2048, 8192, vk::Format::eD16Unorm, true, 0, "test shadow atlas");
+        assert(atlas && atlas->native_w == 2048 && atlas->native_h == 8192 && atlas->scale == 2.0f);
+        assert(atlas->img.width == 4096 && atlas->img.height == 16384);
+        Target* again = MakeTarget(0x300000, 2048, 8192, vk::Format::eD16Unorm, true, 0, "test shadow atlas");
+        assert(again == atlas); // kept, not remade every pass
+        Target* depth = MakeTarget(0x380000, 1024, 1024, vk::Format::eD32Sfloat, true, 0, "test depth");
+        assert(depth && depth->scale == 1.0f && depth->img.width == 1024);
+    }
 
     VkBuffer readback{};
     VmaAllocation memory{};
@@ -243,7 +256,7 @@ int main(int argc, char** argv) {
         }
     }
     }
-    std::puts("PASS: live resize for 16:9/16:10/21:9/32:9, fixed display, split-color resampling");
+    std::puts("PASS: live resize for 16:9/16:10/21:9/32:9, fixed display, split-color resampling, shadow maps x2");
     std::fflush(nullptr);
     std::_Exit(0); // Native recorder resources normally live until process exit.
 }

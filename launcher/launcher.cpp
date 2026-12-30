@@ -3742,6 +3742,27 @@ void GraphicsSettings() {
         }
         if (ImGui::IsItemDeactivatedAfterEdit()) SaveGameIni();
     }
+    static constexpr Choice kShadows[] = {{"Mitad (más rápido)", "Half (faster)", "0"},
+                                          {"Como en PS4", "As on PS4", "1"},
+                                          {"Doble (más nítidas)", "Double (sharper)", "2"}};
+    if (GameChoiceCombo(T("Resolución de sombras", "Shadow resolution"), "shadow_quality", kShadows, "1", 16.0f))
+        SaveGameIni();
+    HelpMarker(T("El tamaño de los mapas de sombras (Vulkan nativo y Direct3D 11). Doble: el atlas de cascadas pasa de "
+                 "2048 x 8192 a 4096 x 16384, bordes de sombra más definidos a cambio de algo de GPU y unos 100 MB de "
+                 "VRAM. Requiere reiniciar.",
+                 "The size of the shadow maps (native Vulkan and Direct3D 11). Double: the cascade atlas goes from "
+                 "2048 x 8192 to 4096 x 16384, crisper shadow edges for some GPU time and about 100 MB of VRAM. "
+                 "Needs a restart."));
+    static constexpr Choice kDownscale[] = {{"Promedio por área (recomendado)", "Area average (recommended)", "area"},
+                                            {"Bilineal (como antes)", "Bilinear (as before)", "bilinear"}};
+    if (GameChoiceCombo(T("Reducción a la pantalla", "Downscale to the screen"), "downscale", kDownscale, "area", 16.0f))
+        SaveGameIni();
+    HelpMarker(T("Cuando la resolución interna es mayor que la de salida (por ejemplo 2160p en una pantalla de 1440p), "
+                 "cada píxel promedia toda el área que cubre, en luz lineal: menos parpadeo en bordes finos. Bilineal "
+                 "lee solo los 4 puntos más cercanos.",
+                 "When the internal resolution is above the output (for example 2160p on a 1440p screen), each pixel "
+                 "averages the whole area it covers, in linear light: less shimmer on thin edges. Bilinear reads only "
+                 "the 4 nearest points."));
     GameFlag("msaa", T("MSAA del juego (2x)", "Game MSAA (2x)"), false,
              T("El antialiasing 2x de la PS4: bordes más limpios en la vegetación. En NVIDIA ya no dibuja "
                "líneas punteadas en el cielo; en otras gráficas puede que sí. Cuesta algo de "

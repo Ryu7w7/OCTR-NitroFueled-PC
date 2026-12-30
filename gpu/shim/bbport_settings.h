@@ -201,6 +201,15 @@ struct Values {
     /// and GPUs with neither extension (Intel) would draw the lines again. Read once at start;
     /// BB_NO_MSAA=1/0 overrides it. AmdGpu::BbNoMsaa() is the switch the renderer reads.
     std::atomic<bool> msaa{false};
+    /// A picture larger than the output (render resolution above it: supersampling, or a DLSS
+    /// output above it) is averaged over each output pixel's area in linear light
+    /// (post_process.frag); off: one bilinear tap per pixel, as before. Applies at once;
+    /// BB_DOWNSCALE=0/1 overrides it.
+    std::atomic<bool> downscale_area{true};
+    /// Shadow map resolution in the native Vulkan renderer: 0 half, 1 the game's (the cascade
+    /// atlas is 2048x8192), 2 double, as the D3D11 renderer's ShadowQuality. Read once at start;
+    /// BB_SHADOW_QUALITY=0/1/2 overrides it.
+    std::atomic<int> shadow_quality{1};
     /// The game's Options menu gets a "Graphics" tab (the hidden Language Select tab, relabelled
     /// by scripts/graphics_tab.py) with the port's settings. Read once at start.
     std::atomic<bool> graphics_tab{true};
@@ -352,6 +361,11 @@ void Save();
 
 /// Render resolution divisor of a preset (1.0 native, 1.5 quality, ...).
 float PresetScale(int preset);
+/// The presenter's filter for a picture larger than the output (downscale_area, BB_DOWNSCALE).
+bool DownscaleArea();
+/// Shadow map scale in the native Vulkan renderer: 0.5, 1 or 2 (shadow_quality,
+/// BB_SHADOW_QUALITY; fixed at the first call).
+float ShadowScale();
 const char* PresetName(int preset);
 const char* UpscalerName(int upscaler);
 
