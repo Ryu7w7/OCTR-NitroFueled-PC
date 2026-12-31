@@ -1269,6 +1269,20 @@ Target* MakeTarget(u64 base, u32 w, u32 h, vk::Format format, bool depth, u32 co
         w = BbLiveGraphics::Extent(w, scale);
         h = BbLiveGraphics::Extent(h, scale);
     }
+    if (format == vk::Format::eD16Unorm) {
+        // shadow maps at shadow_quality's scale (half, the game's, double: the cascade atlas
+        // 2048x8192 becomes 4096x16384), within the device's largest image. As for the scaled
+        // scene targets, the game sees its own size: viewports and scissors follow the depth
+        // target's scale, texel reads its own (InfoConstants tscale), copies theirs.
+        const float wanted = BbSettings::ShadowScale();
+        static const u32 largest =
+            inst->GetPhysicalDevice().getProperties().limits.maxImageDimension2D;
+        scale = std::min(wanted, float(largest) / float(std::max(w, h)));
+        if (scale != 1.0f) {
+            w = BbLiveGraphics::Extent(w, scale);
+            h = BbLiveGraphics::Extent(h, scale);
+        }
+    }
     std::unique_ptr<Target>& slot = targets[base];
     if (slot && slot->img.width == w && slot->img.height == h && slot->img.format == format &&
         slot->native_w == native_w && slot->native_h == native_h && slot->scale == scale) {

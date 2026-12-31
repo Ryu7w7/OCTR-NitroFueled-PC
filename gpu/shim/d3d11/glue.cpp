@@ -11,6 +11,7 @@
 
 #include "../bbport_low_latency.h"
 #include "../bbport_native_memory.h"
+#include "../bbport_settings.h"
 #include "core/libraries/kernel/process.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
@@ -157,6 +158,10 @@ int ConfigInt(const char* name, int fallback) {
     if (key == "Anisotropy") {
         const char* v = std::getenv("BB_ANISO"); // as the native Vulkan renderer: 0 or 1, the game's
         return v ? std::atoi(v) : fallback;
+    }
+    if (key == "ShadowQuality") { // shadow_quality / BB_SHADOW_QUALITY, as native Vulkan's
+        const float scale = BbSettings::ShadowScale();
+        return scale < 1.0f ? 0 : scale > 1.0f ? 2 : 1;
     }
     if (key == "MotionBlur") {
         const char* off = std::getenv("BB_NO_MOTION_BLUR"); // patch_no_motion_blur, run.py

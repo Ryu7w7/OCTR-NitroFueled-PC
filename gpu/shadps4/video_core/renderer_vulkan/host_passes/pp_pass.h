@@ -22,6 +22,9 @@ public:
         // picture as it is) and a brightness factor
         float hdr_peak = 0.0f;
         float hdr_gain = 1.0f;
+        // bbport: 1 averages a picture larger than the output over each pixel's area
+        // (BbSettings::DownscaleArea, set by Render)
+        u32 downscale = 0;
     };
 
     void Create(vk::Device device, vk::Format surface_format);
