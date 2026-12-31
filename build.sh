@@ -145,8 +145,18 @@ EOF
 else
     echo "Content key: none (encrypted content files will not open)"
 fi
-"$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-format-truncation -Wno-stringop-truncation -pthread -no-pie "${includes[@]}" "${content_key[@]}" "-DSACREDFIRE_RELEASE=\"$release\"" -I. -Isrc src/probe.c "${runtime[@]}" src/cpu_check.c src/vulkan_smoke.c out/isa_emulate.o src/isa_rewrite.c out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/sacredfire
-echo "Built $PWD/out/sacredfire"
+# Skip the game link when nothing it reads changed: run.sh calls this on every launch.
+# out/isa_emulate.o is rebuilt every run, so its source (src/isa_emulate.c) is what counts.
+stamp=out/.sacredfire-stamp
+identity="$release|$CC|${includes[*]}|${libraries[*]}|${content_key[*]}"
+if [[ -x out/sacredfire && -f $stamp && $(<"$stamp") == "$identity" ]] &&
+   [[ -z $(find src build.sh out/libatrac9.a out/gpu/libbbgpu.so ${key_file:+"$key_file"} -newer out/sacredfire -print -quit 2>/dev/null) ]]; then
+    echo "Up to date: $PWD/out/sacredfire ($release)"
+else
+    "$CC" -std=c11 -O2 -g -Wall -Wextra -Werror -Wno-format-truncation -Wno-stringop-truncation -pthread -no-pie "${includes[@]}" "${content_key[@]}" "-DSACREDFIRE_RELEASE=\"$release\"" -I. -Isrc src/probe.c "${runtime[@]}" src/cpu_check.c src/vulkan_smoke.c out/isa_emulate.o src/isa_rewrite.c out/libatrac9.a -lm "${gpu[@]}" "${libraries[@]}" -o out/sacredfire
+    printf '%s\n' "$identity" > "$stamp"
+    echo "Built $PWD/out/sacredfire"
+fi
 bash launcher/build.sh
 # Embed and package the same platform-independent release/build identity.
 version=$release
